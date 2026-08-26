@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.1
+
+### Wheels
+
+- MJCF models removed from main RBS wheel
+
 ## v1.3.0
 
 ### Dynamic motion primitives
