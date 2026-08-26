@@ -41,6 +41,7 @@ class ati_ft_ros(force_torque_sensor):
         **kwargs : Any
             Additional keyword arguments reserved for future use.
         """
+        force_torque_sensor.__init__(self, **kwargs)
         self.Name = "ATI_FT:ROS"
         self._namespace = namespace
         self._verbose = 1
@@ -49,7 +50,7 @@ class ati_ft_ros(force_torque_sensor):
 
         self._FT_subscriber = rospy.Subscriber(self._topic_FT, Wrench, self._joint_states_callback)
 
-        self.Message("Created", 2)
+        self.DebugMessage("Created")
 
     def _joint_states_callback(self, data: Wrench) -> None:
         """

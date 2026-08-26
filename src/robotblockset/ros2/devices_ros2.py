@@ -21,14 +21,14 @@ try:
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy")
+    raise RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy") from None
 
 try:
     from std_msgs.msg import String, Bool
     from std_srvs.srv import Trigger, SetBool
     from diagnostic_msgs.msg import DiagnosticArray
 except Exception as e:
-    raise e from RuntimeError("Problems with importing ROS2 messages. Check if all are installed.")
+    raise RuntimeError("Problems with importing ROS2 messages. Check if all are installed.") from None
 
 from robotblockset.tools import rbs_object
 
@@ -45,7 +45,7 @@ class device_ros2(Node, rbs_object):
         Namespace for the device, by default "".
     """
 
-    def __init__(self, name: str = "device", namespace: str = "") -> None:
+    def __init__(self, name: str = "device", namespace: str = "", **kwargs: Any) -> None:
         """Initialize the node.
 
         Parameters
@@ -74,7 +74,7 @@ class device_ros2(Node, rbs_object):
         self._spinning = False
         self._spin_thread = None
 
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     def __del__(self) -> None:
         """Clean up resources on object destruction.

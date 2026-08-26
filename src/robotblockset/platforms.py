@@ -24,102 +24,22 @@ from enum import Enum
 from robotblockset.tools import rbs_object, _eps, rbs_type, check_option, vector, isvector, isscalar, wrap_to_pi
 from robotblockset.transformations import map_pose, q2rpy, x2t, t2x, r2q, v2s, xerr, terr, qerr, rot_z, q2r
 from robotblockset.trajectories import jtraj
-from robotblockset.rbs_typing import ArrayLike, JointConfigurationType, JointVelocityType, JointTorqueType, Pose3DType, QuaternionType, RotationMatrixType, HomogeneousMatrixType, Velocity3DType, Vector2DType, Vector3DType, WrenchType, JacobianType
-from robotblockset.robots import robot, CommandModeCodes
-
+from robotblockset.rbs_typing import ArrayLike, JointConfigurationType, JointVelocityType, JointTorqueType, Pose3DType, Pose3DErrorType, QuaternionType, RotationMatrixType, HomogeneousMatrixType, Velocity3DType, Vector2DType, Vector3DType, WrenchType, JacobianType
+from robotblockset.robots import robot, MotionResultCodes, MotionResultStr, CommandModeCodes, CommandModeStr
 
 flag = True
 
 
-def _dummy():
-    global flag
-    flag = False
-
-
-class MotionResultCodes(Enum):
+def _dummy() -> None:
     """
-    Result codes returned by platform motion commands.
-
-    Attributes
-    ----------
-    MOTION_SUCCESS : int
-        ``0``. Motion completed successfully.
-    MOTION_FAILURE : int
-        ``1``. Motion failed.
-    MOTION_ABORTED : int
-        ``2``. Motion was aborted.
-    JOINT_LIMITS : int
-        ``3``. A joint or configuration limit was reached.
-    CLOSE_TO_TARGET : int
-        ``4``. The platform is already close to the requested target.
-    ACTIVE_THREADS : int
-        ``5``. Active worker threads prevent execution of the command.
-    WRONG_STRATEGY : int
-        ``6``. The selected motion strategy is not valid for the requested command.
-    NOT_FEASIBLE : int
-        ``7``. The requested motion is not feasible.
-    NO_ROBOT_ATTACHED : int
-        ``8``. No robot is attached to the platform.
-    RTDE_ERROR : int
-        ``9``. A communication error occurred in the backend interface.
-    NO_RESPONSE : int
-        ``10``. No response was received from the platform or controller.
-    NOT_READY : int
-        ``11``. The platform is not ready to execute motion.
-    """
-
-    MOTION_SUCCESS = 0
-    MOTION_FAILURE = 1
-    MOTION_ABORTED = 2
-    JOINT_LIMITS = 3
-    CLOSE_TO_TARGET = 4
-    ACTIVE_THREADS = 5
-    WRONG_STRATEGY = 6
-    NOT_FEASIBLE = 7
-    NO_ROBOT_ATTACHED = 8
-    RTDE_ERROR = 9
-    NO_RESPONSE = 10
-    NOT_READY = 11
-
-
-MOTION_RESULT_DESC = {
-    MotionResultCodes.MOTION_SUCCESS: "Motion completed successfully",
-    MotionResultCodes.MOTION_FAILURE: "Motion failed",
-    MotionResultCodes.MOTION_ABORTED: "Motion was aborted",
-    MotionResultCodes.JOINT_LIMITS: "Joint limits reached",
-    MotionResultCodes.CLOSE_TO_TARGET: "Already close to target",
-    MotionResultCodes.ACTIVE_THREADS: "Active threads prevent execution",
-    MotionResultCodes.WRONG_STRATEGY: "Wrong motion strategy selected",
-    MotionResultCodes.NOT_FEASIBLE: "Requested motion is not feasible",
-    MotionResultCodes.NO_ROBOT_ATTACHED: "No robot attached",
-    MotionResultCodes.RTDE_ERROR: "RTDE communication error",
-    MotionResultCodes.NO_RESPONSE: "No response from robot/controller",
-    MotionResultCodes.NOT_READY: "System not ready for motion",
-}
-
-
-def MotionResultStr(code: Union[MotionResultCodes, int]) -> str:
-    """
-    Convert motion result code to a descriptive human-readable string.
-
-    Parameters
-    ----------
-    code : Union[MotionResultCodes, int]
-        Result code to describe.
+    Clear the module-level dummy flag.
 
     Returns
     -------
-    str
-        Human-readable description of the result code.
+    None
     """
-    # Allow raw int inputs
-    if not isinstance(code, MotionResultCodes):
-        try:
-            code = MotionResultCodes(code)
-        except ValueError:
-            return f"Unknown motion result ({code})"
-
-    return MOTION_RESULT_DESC.get(code, f"Unknown motion result ({code.name} = {code.value})")
+    global flag
+    flag = False
 
 
 class _actual:
@@ -142,7 +62,7 @@ class _actual:
         Actual force/torque data associated with the platform.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         """
         Initialize the container for the measured platform state.
 
@@ -187,7 +107,7 @@ class _command:
         Command mode identifier.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         """
         Initialize the container for commanded platform values.
 
@@ -227,7 +147,7 @@ class _default:
     TaskFTForm : str
         Default force/torque form
     Refresh : bool
-        Whether to refresh the robot's state or not.
+        Whether to refresh the platform state.
     Traj : str
         Default trajectory type
     VelFac : float
@@ -262,7 +182,7 @@ class _default:
         Update time interval
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         """
         Initialize the default platform configuration parameters.
 
@@ -277,7 +197,7 @@ class _default:
         self.TaskOriForm: str = "Theta"  # Default orientation form
         self.TaskVelForm: str = "Twist"  # Default velocity form
         self.TaskFTForm: str = "Wrench"  # Default force/torque form
-        self.Refresh: bool = True  # Whether to refresh the robot's state or not
+        self.Refresh: bool = True  # Whether to refresh the platform state
         self.Traj: str = "Poly"  # Default trajectory type
         self.VelFac: float = 0.25  # Default velocity scaling factor
         self.PosErr: float = 0.01  # Default position error tolerance
@@ -326,6 +246,10 @@ class platform(rbs_object):
         ----------
         **kwargs : Any
             Optional arguments for custom configuration or parameters.
+
+        Returns
+        -------
+        None
         """
         rbs_object.__init__(self)
         self.Name: str = "Platform"  # Platform name
@@ -350,6 +274,7 @@ class platform(rbs_object):
         self._capture_callback: Optional[Any] = None  # Callback function in Update
         self._do_motion_check: bool = False  # Flag to enable motion checks
         self._motion_check_callback: Optional[Any] = None  # Callback during motion
+        self._motion_error: Optional[Any] = None  # Motion controller error status (can used to stop motion)
         self._last_status: int = 0  # Last motion command status
         self._platform_autonomous_motion: Optional[Any] = None  # Autonomous motion callback
         self._abort_autonomous_motion: bool = False  # Flag to abort autonomous motion
@@ -371,7 +296,7 @@ class platform(rbs_object):
         -------
         None
         """
-        self._semaphore._value = 1
+        self._semaphore = Semaphore(1)
 
     def jointvar(self, x: ArrayLike) -> JointConfigurationType:
         """
@@ -393,8 +318,8 @@ class platform(rbs_object):
         TypeError
             If the input `x` does not have the proper shape.
 
-        Note
-        ----
+        Notes
+        -----
         Assuming 'nj' represents the number of joints, defined elsewhere in the class
         """
         x = np.asarray(x)
@@ -462,6 +387,10 @@ class platform(rbs_object):
         ----------
         time : float
             Time in seconds to sleep.
+
+        Returns
+        -------
+        None
         """
         sleep(time)
 
@@ -524,6 +453,8 @@ class platform(rbs_object):
         None
             This method does not return any value.
         """
+        if tsamp <= 0:
+            raise ValueError("Sample time must be positive")
         self.tsamp = tsamp
         self._default.Wait = tsamp
 
@@ -543,6 +474,17 @@ class platform(rbs_object):
         self._t0 = self.simtime()
         self._tt0 = copy.deepcopy(self._tt)
         self.Update()
+
+    def isConnected(self) -> bool:
+        """
+        Checks if the platform is connected.
+
+        Returns
+        -------
+        bool
+            True if the platform is connected, False otherwise.
+        """
+        return self._connected
 
     def isReady(self) -> bool:
         """
@@ -598,6 +540,18 @@ class platform(rbs_object):
             A list containing non-active status entries and descriptions.
         """
         return []
+
+    def HasError(self) -> bool:
+        """
+        Check whether the platform reports any errors.
+
+        Returns
+        -------
+        bool
+            ``True`` if :meth:`Check` returns at least one error entry,
+            otherwise ``False``.
+        """
+        return len(self.Check(silent=True)) > 0
 
     @property
     def Time(self) -> float:
@@ -859,7 +813,7 @@ class platform(rbs_object):
         Returns
         -------
         np.ndarray
-            Desired end-effector pose (7,).
+            Desired platform pose (7,).
         """
         return copy.deepcopy(self._command.x)
 
@@ -871,7 +825,7 @@ class platform(rbs_object):
         Returns
         -------
         np.ndarray
-            Desired end-effector position (2,).
+            Desired platform position (2,).
         """
         return copy.deepcopy(self._command.x[:2])
 
@@ -883,7 +837,7 @@ class platform(rbs_object):
         Returns
         -------
         np.ndarray
-            Desired end-effector quaternion (4,).
+            Desired platform quaternion (4,).
         """
         return copy.deepcopy(self.GetPose(state="Command", task_space="World", out="Q"))
 
@@ -895,7 +849,7 @@ class platform(rbs_object):
         Returns
         -------
         np.ndarray
-            Desired end-effector rotation matrix (3, 3).
+            Desired platform rotation matrix (3, 3).
         """
         return copy.deepcopy(self.GetPose(state="Command", task_space="World", out="R"))
 
@@ -907,7 +861,7 @@ class platform(rbs_object):
         Returns
         -------
         np.ndarray
-            Desired end-effector transformation matrix (4, 4).
+            Desired platform transformation matrix (4, 4).
         """
         return copy.deepcopy(self.GetPose(state="Command", task_space="World", out="T"))
 
@@ -933,7 +887,7 @@ class platform(rbs_object):
         np.ndarray
             Commanded platform velocity (6,).
         """
-        return q2rpy(copy.deepcopy(self._command.v))
+        return copy.deepcopy(self.GetVel(state="Commanded", task_space="World", out="Twist"))
 
     @property
     def pdot_ref(self) -> Vector2DType:
@@ -945,7 +899,7 @@ class platform(rbs_object):
         np.ndarray
             Commanded platform linear velocity (2,).
         """
-        return q2rpy(copy.deepcopy(self._command.v[:2]))
+        return copy.deepcopy(self._command.v[:2])
 
     @property
     def w_ref(self) -> Vector3DType:
@@ -955,9 +909,9 @@ class platform(rbs_object):
         Returns
         -------
         np.ndarray
-            Desired end-effector angular velocity (3,) or (..., 3).
+            Desired platform angular velocity (3,) or (..., 3).
         """
-        return q2rpy(copy.deepcopy(self._command.v[3:]))
+        return copy.deepcopy(self._command.v[3:])
 
     @property
     def FT_ref(self) -> WrenchType:
@@ -1020,62 +974,62 @@ class platform(rbs_object):
         return self.qdot_ref - self.qdot
 
     @property
-    def x_err(self) -> Pose3DType:
+    def x_err(self) -> Pose3DErrorType:
         """
-        Get the error in end-effector pose.
+        Get the platform pose error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector pose (7,).
+            Platform pose error (6,).
         """
         return xerr(self.x_ref, self.x)
 
     @property
     def p_err(self) -> Vector2DType:
         """
-        Get the error in end-effector position.
+        Get the platform position error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector position (2,).
+            Platform position error (2,).
         """
         return self.p_ref - self.p
 
     @property
-    def Q_err(self) -> QuaternionType:
+    def Q_err(self) -> Vector3DType:
         """
-        Get the error in end-effector quaternion.
+        Get the platform quaternion error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector quaternion (4,).
+            Platform quaternion error (3,).
         """
         return qerr(self.Q_ref, self.Q)
 
     @property
     def R_err(self) -> RotationMatrixType:
         """
-        Get the error in end-effector rotation matrix.
+        Get the platform rotation matrix error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector rotation matrix (3, 3).
+            Platform rotation matrix error (3, 3).
         """
         return self.R_ref @ self.R.T
 
     @property
-    def T_err(self) -> HomogeneousMatrixType:
+    def T_err(self) -> Pose3DErrorType:
         """
-        Get the error in end-effector transformation matrix.
+        Get the platform transformation matrix error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector transformation matrix (4, 4).
+            Platform transformation matrix error (6, ).
         """
         return terr(self.T_ref, self.T)
 
@@ -1094,57 +1048,59 @@ class platform(rbs_object):
     @property
     def v_err(self) -> Velocity3DType:
         """
-        Get the error in end-effector velocity.
+        Get the platform velocity error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector velocity (6,).
+            Platform velocity error (6,).
         """
         return self.v_ref - self.v
 
     @property
     def pdot_err(self) -> Vector2DType:
         """
-        Get the error in end-effector linear velocity.
+        Get the platform linear velocity error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector linear velocity (2,).
+            Platform linear velocity error (2,).
         """
         return self.pdot_ref - self.pdot
 
     @property
     def w_err(self) -> Vector3DType:
         """
-        Get the error in end-effector angular velocity.
+        Get the platform angular velocity error.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector angular velocity (3,).
+            Platform angular velocity error (3,).
         """
         return self.w_ref - self.w
 
     # Initialization and update
     def InitObject(self) -> None:
         """
-        Initializes the platforms's command and actual state with zeros, and sets default values for various attributes.
+        Initialize the platform command and actual state with zeros.
 
-        This method sets the initial values for joint positions, joint velocities, joint torques, end-effector pose,
-        velocities, force/torque sensor data, control inputs, and other state variables.
+        This method sets the initial values for joint positions, joint
+        velocities, joint torques, platform pose, velocities, force/torque
+        sensor data, control inputs, and other state variables.
 
         Returns
         -------
         None
-            This method does not return any value. It modifies the internal state of the robot object.
+            This method modifies the internal state of the platform object.
         """
         self._command.q = np.zeros(self.nj)
         self._command.qdot = np.zeros(self.nj)
         self._command.trq = np.zeros(self.nj)
         self._command.u = np.zeros(self.nj)
-        self._command.x = np.zeros(7)
+        self._command.x = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
+        self._command.rx = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
         self._command.v = np.zeros(6)
         self._command.FT = np.zeros(6)
         self._command.ux = np.zeros(2)
@@ -1153,7 +1109,7 @@ class platform(rbs_object):
         self._actual.q = np.zeros(self.nj)
         self._actual.qdot = np.zeros(self.nj)
         self._actual.trq = np.zeros(self.nj)
-        self._actual.x = np.zeros(7)
+        self._actual.x = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
         self._actual.v = np.zeros(6)
         self._actual.FT = np.zeros(6)
         self.Js = self.Kinmodel()[-1][[0, 5], :]
@@ -1161,34 +1117,34 @@ class platform(rbs_object):
 
     def Init(self) -> None:
         """
-        Initializes the robot by setting up the object, state, current target, time, and logging a message.
+        Initialize the platform state, current target, timing, and log message.
 
-        This method calls the following functions to initialize the robot:
+        This method calls the following functions to initialize the platform:
         1. `InitObject()` - Initializes the command and actual states with default values.
-        2. `GetState()` - Retrieves the current state of the robot.
+        2. `GetState()` - Retrieves the current state of the platform.
         3. `ResetCurrentTarget()` - Resets the current target position.
-        4. `ResetTime()` - Resets the robot's internal time.
+        4. `ResetTime()` - Resets the platform internal time.
 
         Returns
         -------
         None
-            This method does not return any value. It modifies the robot's internal state and logs a message.
+            This method modifies the platform internal state and logs a message.
         """
         self.InitObject()
         self.GetState()
         self.ResetCurrentTarget()
         self.ResetTime()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     def GetState(self) -> None:
         """
-        Abstract method to updates the platforms's state.
+        Update the platform state.
 
-        It has to be reimplemented in actual platforms class!
+        It has to be reimplemented in a concrete platform class.
 
         It has to set:
-        - Actual platforms joint and task space states
-        - Read all platforms sensors
+        - Actual platform joint and task-space states
+        - Platform sensor readings
 
         This method sets the following attributes:
         - `_tt`: The current time, can be retrieved using `simtime()`.
@@ -1197,7 +1153,7 @@ class platform(rbs_object):
         Returns
         -------
         None
-            This method does not return any value. It modifies the internal state of the platforms.
+            This method modifies the internal state of the platform.
         """
         self._tt = self.simtime()
         self._last_update = self.simtime()
@@ -1298,9 +1254,10 @@ class platform(rbs_object):
         ----------
         state : str, optional
             The state from which to retrieve joint positions. Can be 'Actual' or 'Commanded'.
-            If `None`, the default state defined in the robot class is used.
+            If ``None``, the default state defined in the platform class is used.
         refresh : bool, optional
-            If `True`, the robot's state is updated before retrieving joint positions. Default is `True`.
+            If ``True``, update the platform state before retrieving joint
+            positions.
 
         Returns
         -------
@@ -1333,9 +1290,10 @@ class platform(rbs_object):
         ----------
         state : str, optional
             The state from which to retrieve joint velocities. Can be 'Actual' or 'Commanded'.
-            If `None`, the default state defined in the robot class is used.
+            If ``None``, the default state defined in the platform class is used.
         refresh : bool, optional
-            If `True`, the robot's state is updated before retrieving joint velocities. Default is `True`.
+            If ``True``, update the platform state before retrieving joint
+            velocities.
 
         Returns
         -------
@@ -1368,9 +1326,10 @@ class platform(rbs_object):
         ----------
         state : str, optional
             The state from which to retrieve joint torques. Can be 'Actual' or 'Commanded'.
-            If `None`, the default state defined in the robot class is used.
+            If ``None``, the default state defined in the platform class is used.
         refresh : bool, optional
-            If `True`, the robot's state is updated before retrieving joint torques. Default is `True`.
+            If ``True``, update the platform state before retrieving joint
+            torques.
 
         Returns
         -------
@@ -1408,7 +1367,7 @@ class platform(rbs_object):
         state : str, optional
             Variable state, by default "Actual"
         refresh : bool, optional
-            If `True`, the robot's state is updated before retrieving the pose. Default is `True`.
+            If ``True``, update the platform state before retrieving the pose.
 
         Returns
         -------
@@ -1426,9 +1385,10 @@ class platform(rbs_object):
 
         if refresh:
             self.GetState()
+        elif (self.simtime() - self._last_update) > (self.tsamp * 0.9):
+            self.GetState()
 
         if check_option(state, "Actual"):
-            self.GetState()
             _x = copy.deepcopy(self._actual.x)
         elif check_option(state, "Commanded"):
             _x = copy.deepcopy(self._command.x)
@@ -1489,7 +1449,7 @@ class platform(rbs_object):
         """
         if out is None:
             out = self._default.TaskOriForm
-        if out in ["2d", "theta"]:
+        if out in ["2d", "Theta"]:
             _x = self.GetPose(out="Q", task_space=task_space, state=state)
             return q2rpy(_x)[0]
         elif out in ["Quaternion", "Q", "RotationMatrix", "R", "Angle"]:
@@ -1509,7 +1469,7 @@ class platform(rbs_object):
         state : str, optional
             Variable state, by default "Actual"
         refresh : bool, optional
-            If `True`, the robot's state is updated before retrieving the velocity. Default is `True`.
+            If ``True``, update the platform state before retrieving the velocity.
 
         Returns
         -------
@@ -1524,8 +1484,13 @@ class platform(rbs_object):
             task_space = self._default.TaskSpace
         if refresh is None:
             refresh = self._default.Refresh
-        if check_option(state, "Actual"):
+
+        if refresh:
             self.GetState()
+        elif (self.simtime() - self._last_update) > (self.tsamp * 0.9):
+            self.GetState()
+
+        if check_option(state, "Actual"):
             _vv = copy.deepcopy(self._actual.v)
         elif check_option(state, "Commanded"):
             _vv = copy.deepcopy(self._command.v)
@@ -1553,28 +1518,34 @@ class platform(rbs_object):
 
     def GetFT(self, out: Optional[str] = None, task_space: Optional[str] = None, state: Optional[str] = None, avg_time: float = 0, refresh: Optional[bool] = None) -> WrenchType:
         """
-        Get the platforms's end-effector pose.
+        Get the platform force/torque data.
 
         Parameters
         ----------
         out : str, optional
-            Output form for the pose. The default is "x" ("Pose").
+            Output form for the wrench. Supported values are ``"Wrench"``,
+            ``"Force"``, ``"Torque"``, and ``"2d"``.
         task_space : str, optional
-            Task space frame to use. Options are "World", "Object", and "Platform". The default is "World".
+            Task space frame to use. Supported values are ``"World"``,
+            ``"Object"``, and ``"Platform"``.
         state : str, optional
-            The state of the robot to use. Options are "Actual" or "Commanded". The default is "Actual".
+            Platform state to use. Supported values are ``"Actual"`` and
+            ``"Commanded"``.
+        avg_time : float, optional
+            Averaging time in seconds. This base implementation accepts the
+            argument for API compatibility but does not apply averaging.
         refresh : bool, optional
-            If `True`, the platforms's state is updated before retrieving the pose. Default is `True`.
+            If ``True``, update the platform state before retrieving the data.
 
         Returns
         -------
-        np.ndarray
-            The end-effector pose in the specified form, shape varies depending on `out` value.
+        WrenchType
+            Force/torque data in the requested output form.
 
         Raises
         ------
         ValueError
-            If the `state`, or `task_space` options are invalid.
+            If ``state``, ``task_space``, or ``out`` is not supported.
         """
         if out is None:
             out = self._default.TaskFTForm
@@ -1584,8 +1555,13 @@ class platform(rbs_object):
             task_space = self._default.TaskSpace
         if refresh is None:
             refresh = self._default.Refresh
-        if check_option(state, "Actual"):
+
+        if refresh:
             self.GetState()
+        elif (self.simtime() - self._last_update) > (self.tsamp * 0.9):
+            self.GetState()
+
+        if check_option(state, "Actual"):
             _FT = self._actual.FT  # in EE (tool) CS
         elif check_option(state, "Commanded"):
             _FT = self._command.FT  # in robot CS
@@ -1614,6 +1590,23 @@ class platform(rbs_object):
 
     # Task space motion
     def Set_vel(self, v: ArrayLike, wait: Optional[float] = None) -> int:
+        """
+        Command a planar platform velocity for one control interval.
+
+        Parameters
+        ----------
+        v : ArrayLike
+            Planar velocity command ``[linear_velocity, angular_velocity]``.
+        wait : float, optional
+            Time in seconds to hold the command. If ``None``, :attr:`tsamp` is
+            used.
+
+        Returns
+        -------
+        int
+            Motion result code. The base implementation returns
+            :attr:`MotionResultCodes.MOTION_SUCCESS.value`.
+        """
         if wait is None:
             wait = self.tsamp
         v = vector(v, dim=2)
@@ -1624,8 +1617,40 @@ class platform(rbs_object):
         return MotionResultCodes.MOTION_SUCCESS.value
 
     def CMoveToOri(self, rtheta: float, task_space: Optional[str] = None, wait: Optional[float] = None, vel_fac: Optional[float] = None, ori_err: Optional[float] = None, k_rot: Optional[float] = None, asynchronous: bool = False) -> Union[Thread, int]:
+        """
+        Move the platform to a target planar orientation.
+
+        Parameters
+        ----------
+        rtheta : float
+            Target yaw angle in radians.
+        task_space : str, optional
+            Frame in which ``rtheta`` is expressed. Supported values are
+            ``"World"``, ``"Object"``, and ``"Platform"``. If ``None``, the
+            default task space is used.
+        wait : float, optional
+            Maximum motion duration in seconds. If ``None``, the default wait
+            value is used and may be expanded based on the target distance.
+        vel_fac : float, optional
+            Velocity scaling factor. If ``None``, the default value is used.
+        ori_err : float, optional
+            Orientation tolerance in radians. If ``None``, the default value is
+            used.
+        k_rot : float, optional
+            Proportional orientation-control gain. If ``None``, the default
+            value is used.
+        asynchronous : bool, optional
+            If ``True``, execute the motion in a daemon thread and return that
+            thread.
+
+        Returns
+        -------
+        Thread or int
+            The worker thread for asynchronous execution, otherwise a motion
+            result code.
+        """
         if asynchronous:
-            self.Message("ASYNC CMoveToOri", 2)
+            self.DebugMessage("ASYNC CMoveToOri")
             _th = Thread(target=self._CMoveToOri, args=(rtheta,), kwargs={"task_space": task_space, "wait": wait, "vel_fac": vel_fac, "ori_err": ori_err, "k_rot": k_rot}, daemon=True)
             _th.start()
             return _th
@@ -1633,11 +1658,35 @@ class platform(rbs_object):
             return self._CMoveToOri(rtheta, task_space=task_space, wait=wait, vel_fac=vel_fac, ori_err=ori_err, k_rot=k_rot)
 
     def _CMoveToOri(self, rtheta: float, task_space: Optional[str] = None, wait: Optional[float] = None, vel_fac: Optional[float] = None, ori_err: Optional[float] = None, k_rot: Optional[float] = None) -> int:
-        if self._semaphore._value <= 0:
-            self.WarningMessage("CMoveToOri not executed due to active threads!")
-            return MotionResultCodes.ACTIVE_THREADS.value
+        """
+        Execute a blocking planar orientation move.
 
-        self._semaphore.acquire()
+        Parameters
+        ----------
+        rtheta : float
+            Target yaw angle in radians.
+        task_space : str, optional
+            Frame in which ``rtheta`` is expressed. Supported values are
+            ``"World"``, ``"Object"``, and ``"Platform"``.
+        wait : float, optional
+            Maximum motion duration in seconds.
+        vel_fac : float, optional
+            Velocity scaling factor.
+        ori_err : float, optional
+            Orientation tolerance in radians.
+        k_rot : float, optional
+            Proportional orientation-control gain.
+
+        Returns
+        -------
+        int
+            Motion result code.
+
+        Raises
+        ------
+        ValueError
+            If ``task_space`` is not supported.
+        """
         if task_space is None:
             task_space = self._default.TaskSpace
         if wait is None:
@@ -1662,8 +1711,13 @@ class platform(rbs_object):
             _eo = rtheta - self.theta
             wait = max(_eo / self.v_max[1], _eo / self.v_min[1]) * 10
 
-        self.Message(f"CMoveToOri started: theta={rtheta:.3f}", 2)
+        if not self._semaphore.acquire(blocking=False):
+            self.WarningMessage("CMoveToOri not executed due to active threads!")
+            return MotionResultCodes.ACTIVE_THREADS.value
+
+        self.DebugMessage(f"CMoveToOri started: theta={rtheta:.3f}")
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.PLANAR_ORI.value
         self._command.x = copy.deepcopy(self._actual.x)
@@ -1685,7 +1739,7 @@ class platform(rbs_object):
                 break
 
         self.Stop()
-        self.Message("CMoveToOri finished", 2)
+        self.DebugMessage("CMoveToOri finished")
         return self._last_status
 
     def CMoveToLocation(
@@ -1708,6 +1762,60 @@ class platform(rbs_object):
         reach_check_fn: Optional[Callable[..., bool]] = None,
         **kwargs: Any,
     ) -> Union[Thread, int]:
+        """
+        Move the platform to a planar target location.
+
+        Parameters
+        ----------
+        rp : Vector2DType
+            Target planar position ``[x, y]``. A three-element vector is also
+            accepted, in which case the third element is used as ``rtheta`` when
+            ``rtheta`` is ``None``.
+        rtheta : float, optional
+            Target yaw angle in radians.
+        task_space : str, optional
+            Frame in which ``rp`` and ``rtheta`` are expressed. Supported values
+            are ``"World"``, ``"Object"``, and ``"Platform"``.
+        robot_as_a_sensor : bool, optional
+            If ``True``, use the attached robot pose to estimate the platform
+            approach state.
+        min_dist : float, optional
+            Distance threshold at which the approach path shaping starts.
+        approach_dist : float, optional
+            Distance used to shape the final approach direction.
+        final_orientation_correction : bool, optional
+            If ``True`` and ``rtheta`` is provided, run a final orientation
+            correction after reaching the position.
+        wait : float, optional
+            Maximum motion duration in seconds.
+        vel_fac : float, optional
+            Velocity scaling factor.
+        pos_err : float, optional
+            Position tolerance in meters.
+        ori_err : float, optional
+            Orientation tolerance in radians.
+        k_dist : float, optional
+            Proportional distance-control gain.
+        k_dir : float, optional
+            Proportional heading-control gain.
+        asynchronous : bool, optional
+            If ``True``, execute the motion in a daemon thread and return that
+            thread.
+        allow_backward : bool, optional
+            If ``True``, allow the controller to drive backward when the goal is
+            behind the platform.
+        reach_check_fn : Callable, optional
+            Callback used to stop the motion early. The callback receives the
+            attached robot and ``**kwargs``.
+        **kwargs : Any
+            Additional arguments passed to ``reach_check_fn``.
+
+        Returns
+        -------
+        Thread or int
+            The worker thread for asynchronous execution, otherwise a motion
+            result code.
+        """
         rp = vector(rp)
         if isvector(rp, dim=2):
             pass
@@ -1715,11 +1823,27 @@ class platform(rbs_object):
             rtheta = rp[2] if rtheta is None else rtheta
             rp = rp[:2]
         if asynchronous:
-            self.Message("ASYNC CMoveToLocation", 2)
+            self.DebugMessage("ASYNC CMoveToLocation")
             _th = Thread(
                 target=self._CMoveToLocation,
                 args=(rp,),
-                kwargs={"rtheta": rtheta, "task_space": task_space, "min_dist": min_dist, "approach_dist": approach_dist, "wait": wait, "vel_fac": vel_fac, "pos_err": pos_err, "ori_err": ori_err, "k_dist": k_dist, "k_dir": k_dir},
+                kwargs={
+                    "rtheta": rtheta,
+                    "task_space": task_space,
+                    "robot_as_a_sensor": robot_as_a_sensor,
+                    "min_dist": min_dist,
+                    "approach_dist": approach_dist,
+                    "final_orientation_correction": final_orientation_correction,
+                    "wait": wait,
+                    "vel_fac": vel_fac,
+                    "pos_err": pos_err,
+                    "ori_err": ori_err,
+                    "k_dist": k_dist,
+                    "k_dir": k_dir,
+                    "allow_backward": allow_backward,
+                    "reach_check_fn": reach_check_fn,
+                    **kwargs,
+                },
                 daemon=True,
             )
             _th.start()
@@ -1764,11 +1888,62 @@ class platform(rbs_object):
         reach_check_fn: Optional[Callable[..., bool]] = None,
         **kwargs: Any,
     ) -> int:
-        if self._semaphore._value <= 0:
-            self.WarningMessage("CMoveToLocation not executed due to active threads!")
-            return MotionResultCodes.ACTIVE_THREADS.value
+        """
+        Execute a blocking planar location move.
 
-        self._semaphore.acquire()
+        Parameters
+        ----------
+        rp : Vector2DType
+            Target planar position ``[x, y]``.
+        rtheta : float, optional
+            Target yaw angle in radians.
+        task_space : str, optional
+            Frame in which ``rp`` and ``rtheta`` are expressed. Supported values
+            are ``"World"``, ``"Object"``, and ``"Platform"``.
+        robot_as_a_sensor : bool, optional
+            If ``True``, use the attached robot pose to estimate the platform
+            approach state.
+        min_dist : float, optional
+            Distance threshold at which the approach path shaping starts.
+        approach_dist : float, optional
+            Distance used to shape the final approach direction.
+        final_orientation_correction : bool, optional
+            If ``True`` and ``rtheta`` is provided, run a final orientation
+            correction after reaching the position.
+        wait : float, optional
+            Maximum motion duration in seconds.
+        vel_fac : float, optional
+            Velocity scaling factor.
+        pos_err : float, optional
+            Position tolerance in meters.
+        ori_err : float, optional
+            Orientation tolerance in radians.
+        k_dist : float, optional
+            Proportional distance-control gain.
+        k_dir : float, optional
+            Proportional heading-control gain.
+        min_vel : float, optional
+            Velocity threshold used to detect that the platform has effectively
+            stopped near the target.
+        allow_backward : bool, optional
+            If ``True``, allow the controller to drive backward when the goal is
+            behind the platform.
+        reach_check_fn : Callable, optional
+            Callback used to stop the motion early. The callback receives the
+            attached robot and ``**kwargs``.
+        **kwargs : Any
+            Additional arguments passed to ``reach_check_fn``.
+
+        Returns
+        -------
+        int
+            Motion result code.
+
+        Raises
+        ------
+        ValueError
+            If ``task_space`` is not supported.
+        """
         if task_space is None:
             task_space = self._default.TaskSpace
         if wait is None:
@@ -1809,13 +1984,12 @@ class platform(rbs_object):
         _ee = rp - self._actual.x[:2]
         if approach_dist == 0:
             _beta = np.arctan2(_ee[1], _ee[0])
-            self.Message("CMoveToLocation -> CMoveToOri", 2)
+            self.DebugMessage("CMoveToLocation -> CMoveToOri")
             self._semaphore.release()
             self._CMoveToOri(_beta, ori_err=ori_err)
-            if self._semaphore._value <= 0:
+            if not self._semaphore.acquire(blocking=False):
                 self.WarningMessage("CMoveToLocation not executed due to active threads!")
                 return MotionResultCodes.ACTIVE_THREADS.value
-            self._semaphore.acquire()
 
         if (wait == self._default.Wait) and (pos_err < np.inf):
             wait = 100 * max(np.linalg.norm(_ee) / self.v_max[0] / vel_fac, 1)
@@ -1823,8 +1997,13 @@ class platform(rbs_object):
         _ang0 = None
         _in_range = False
 
-        # self.Message(f"CMoveToLocation started: xy={rp} theta={rtheta:.3f}", 2) TODO
+        if not self._semaphore.acquire(blocking=False):
+            self.WarningMessage("CMoveToLocation not executed due to active threads!")
+            return MotionResultCodes.ACTIVE_THREADS.value
+
+        # self.DebugMessage(f"CMoveToLocation started: xy={rp} theta={rtheta:.3f}") TODO
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.PLANAR_LOCATION.value
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
@@ -1906,44 +2085,84 @@ class platform(rbs_object):
             self.Set_vel(_ux)
             if (_dist < pos_err) or ((np.linalg.norm(_ee) < 0.1 * _distance_to_target) and (np.linalg.norm(self._actual.v[:2]) < min_vel)):
                 if rtheta is not None and final_orientation_correction:
-                    self.Message("CMoveToLocation -> CMoveToOri", 2)
+                    self.DebugMessage("CMoveToLocation -> CMoveToOri")
                     self._semaphore.release()
                     self._CMoveToOri(rtheta, ori_err=ori_err)
-                    if self._semaphore._value <= 0:
+                    if not self._semaphore.acquire(blocking=False):
                         self.WarningMessage("CMoveToLocation not executed due to active threads!")
                         return MotionResultCodes.ACTIVE_THREADS.value
-
-                    self._semaphore.acquire()
                 break
             if robot_as_a_sensor and reach_check_fn is not None:
                 if reach_check_fn(self.Robot, **kwargs):
-                    self.Message("CMoveToLocation aborted by reach_check_fn", 2)
+                    self.DebugMessage("CMoveToLocation aborted by reach_check_fn")
                     break
 
         self.Stop()
-        self.Message("CMoveToLocation finished", 2)
+        self.DebugMessage("CMoveToLocation finished")
         return self._last_status
 
-    def PForward(self, d: float, t: float = 1, traj: Optional[str] = None, asynchronous: bool = False) -> Union[Thread, int]:
+    def PForward(self, d: float, t: float = 1, traj: Optional[str] = None, asynchronous: bool = False) -> Optional[Union[Thread, int]]:
+        """
+        Move the platform forward by a relative distance.
+
+        Parameters
+        ----------
+        d : float
+            Relative forward distance in meters.
+        t : float, optional
+            Nominal motion duration in seconds.
+        traj : str, optional
+            Trajectory profile name. If ``None``, the default trajectory profile
+            is used.
+        asynchronous : bool, optional
+            If ``True``, execute the motion in a daemon thread and return that
+            thread.
+
+        Returns
+        -------
+        Thread or int or None
+            The worker thread for asynchronous execution, otherwise a motion
+            result code. ``None`` may be returned if the move is infeasible in
+            the base implementation.
+        """
         if asynchronous:
-            self.Message("ASYNC PForward", 2)
+            self.DebugMessage("ASYNC PForward")
             _th = Thread(target=self._PForward, args=(d,), kwargs={"t": t, "traj": traj}, daemon=True)
             _th.start()
             return _th
         else:
             return self._PForward(d, t, traj=traj)
 
-    def _PForward(self, d: float, t: float = 1, traj: Optional[str] = None) -> int:
-        if self._semaphore._value <= 0:
+    def _PForward(self, d: float, t: float = 1, traj: Optional[str] = None) -> Optional[int]:
+        """
+        Execute a blocking relative forward move.
+
+        Parameters
+        ----------
+        d : float
+            Relative forward distance in meters.
+        t : float, optional
+            Nominal motion duration in seconds.
+        traj : str, optional
+            Trajectory profile name. If ``None``, the default trajectory profile
+            is used.
+
+        Returns
+        -------
+        int or None
+            Motion result code. ``None`` may be returned if the requested motion
+            is infeasible.
+        """
+        if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("PForward not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
 
-        self._semaphore.acquire()
         if traj is None:
             traj = self._default.Traj
 
-        self.Message("PForward started", 2)
+        self.DebugMessage("PForward started")
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.PLANAR_FORWARD.value
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
@@ -1957,7 +2176,7 @@ class platform(rbs_object):
         _fac = max(np.max(_vi, axis=0) / self.v_max[0], np.min(_vi, axis=0) / self.v_min[0])
         if _fac > 1000:
             self.Stop()
-            self.Message("PForward not possible", 0)
+            self.WarningMessage("PForward not possible")
             return
         elif _fac > 1:
             time = np.arange(self.tsamp, t * _fac + self.tsamp, self.tsamp)
@@ -1966,40 +2185,82 @@ class platform(rbs_object):
         for _xt, _vt in zip(_di, _vi):
             if self._do_motion_check and self._motion_check_callback is not None:
                 self._last_status = self._motion_check_callback(self)
-                if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                     self.WarningMessage("Motion abborted")
-                    self._semaphore.release()
-                    return self._last_status
+                    break
             self._command.x[:2] = p0 + R0 @ np.array([_xt, 0.0])
             self._command.v[:2] = R0 @ np.array([_vt, 0.0])
             self.Set_vel([_vt, 0])
             if self._abort_motion:
+                self._last_status = MotionResultCodes.MOTION_ABORTED.value
                 break
 
         self.Stop()
-        self.Message("PForward finished", 2)
+        self.DebugMessage("PForward finished")
         return self._last_status
 
-    def PTurn(self, ang: float, t: float = 1, traj: Optional[str] = None, asynchronous: bool = False) -> Union[Thread, int]:
+    def PTurn(self, ang: float, t: float = 1, traj: Optional[str] = None, asynchronous: bool = False) -> Optional[Union[Thread, int]]:
+        """
+        Rotate the platform by a relative planar angle.
+
+        Parameters
+        ----------
+        ang : float
+            Relative rotation angle in radians.
+        t : float, optional
+            Nominal motion duration in seconds.
+        traj : str, optional
+            Trajectory profile name. If ``None``, the default trajectory profile
+            is used.
+        asynchronous : bool, optional
+            If ``True``, execute the motion in a daemon thread and return that
+            thread.
+
+        Returns
+        -------
+        Thread or int or None
+            The worker thread for asynchronous execution, otherwise a motion
+            result code. ``None`` may be returned if the turn is infeasible in
+            the base implementation.
+        """
         if asynchronous:
-            self.Message("ASYNC PTurn", 2)
+            self.DebugMessage("ASYNC PTurn")
             _th = Thread(target=self._PTurn, args=(ang,), kwargs={"t": t, "traj": traj}, daemon=True)
             _th.start()
             return _th
         else:
             return self._PTurn(ang, t, traj=traj)
 
-    def _PTurn(self, ang: float, t: float = 1, traj: Optional[str] = None) -> int:
-        if self._semaphore._value <= 0:
+    def _PTurn(self, ang: float, t: float = 1, traj: Optional[str] = None) -> Optional[int]:
+        """
+        Execute a blocking relative planar turn.
+
+        Parameters
+        ----------
+        ang : float
+            Relative rotation angle in radians.
+        t : float, optional
+            Nominal motion duration in seconds.
+        traj : str, optional
+            Trajectory profile name. If ``None``, the default trajectory profile
+            is used.
+
+        Returns
+        -------
+        int or None
+            Motion result code. ``None`` may be returned if the requested motion
+            is infeasible.
+        """
+        if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("PTurn not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
 
-        self._semaphore.acquire()
         if traj is None:
             traj = self._default.Traj
 
-        self.Message("PTurn started", 2)
+        self.DebugMessage("PTurn started")
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.PLANAR_TURN.value
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
@@ -2012,7 +2273,7 @@ class platform(rbs_object):
         _fac = max(np.max(_wi, axis=0) / self.v_max[1], np.min(_wi, axis=0) / self.v_min[1])
         if _fac > 1000:
             self.Stop()
-            self.Message("PTurn not possible", 0)
+            self.WarningMessage("PTurn not possible")
             return
         elif _fac > 1:
             time = np.arange(self.tsamp, t * _fac + self.tsamp, self.tsamp)
@@ -2021,7 +2282,7 @@ class platform(rbs_object):
         for _xt, _vt in zip(_ai, _wi):
             if self._do_motion_check and self._motion_check_callback is not None:
                 self._last_status = self._motion_check_callback(self)
-                if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                     self.WarningMessage("Motion abborted")
                     self._semaphore.release()
                     return self._last_status
@@ -2030,23 +2291,42 @@ class platform(rbs_object):
             self.Set_vel([0, _vt])
 
         self.Stop()
-        self.Message("PTurn finished", 2)
+        self.DebugMessage("PTurn finished")
         return self._last_status
 
-    def AutonomousMotion(self, callback: Optional[Callable[..., int]] = None, asynchronous: bool = True, **kwargs: Any) -> Union[Thread, int]:
+    def AutonomousMotion(self, callback: Optional[Callable[..., int]] = None, asynchronous: bool = True, **kwargs: Any) -> Optional[Union[Thread, int]]:
+        """
+        Execute an autonomous platform motion callback.
+
+        Parameters
+        ----------
+        callback : Callable, optional
+            Function that performs the autonomous motion and returns a motion
+            result code.
+        asynchronous : bool, optional
+            If ``True``, execute the callback in a daemon thread and return that
+            thread.
+        **kwargs : Any
+            Additional keyword arguments passed to ``callback``.
+
+        Returns
+        -------
+        Thread or int or None
+            The worker thread for asynchronous execution, the callback result
+            code for blocking execution, or ``None`` if the callback cannot be
+            started.
+        """
         if callback is None:
-            self.Message("No callback for autonomous motion defined!", 0)
+            self.ErrorMessage("No callback for autonomous motion defined!")
             return
         elif not callable(callback):
-            self.Message("Parameter for autonomous motion is not a function!", 0)
+            self.ErrorMessage("Parameter for autonomous motion is not a function!")
             return
-        elif self.Robot is None:
-            self.Message("No robot attached to platform!", 0)
-            return
+
         self._abort_autonomous_motion = False
 
         if asynchronous:
-            self.Message("ASYNC AutonmousMotion", 2)
+            self.DebugMessage("ASYNC AutonmousMotion")
             _th = Thread(target=self._AutonomousMotion, args=(), kwargs={"callback": callback, **kwargs}, daemon=True)
             _th.start()
             return _th
@@ -2054,13 +2334,29 @@ class platform(rbs_object):
             return self._AutonomousMotion(callback=callback, **kwargs)
 
     def _AutonomousMotion(self, callback: Optional[Callable[..., int]] = None, **kwargs: Any) -> int:
-        if self._semaphore._value <= 0:
+        """
+        Execute a blocking autonomous motion callback.
+
+        Parameters
+        ----------
+        callback : Callable, optional
+            Function that performs the autonomous motion and returns a motion
+            result code.
+        **kwargs : Any
+            Additional keyword arguments passed to ``callback``.
+
+        Returns
+        -------
+        int
+            Motion result code.
+        """
+        if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("AutonomousMotion not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
 
-        self._semaphore.acquire()
-        self.Message("AutonmousMotion started", 2)
+        self.DebugMessage("AutonmousMotion started")
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.AUTONOMOUS.value
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
@@ -2068,23 +2364,30 @@ class platform(rbs_object):
         self._last_status = callback(**kwargs)
 
         self.Stop()
-        self.Message("AutonmousMotion finished", 2)
+        self.DebugMessage("AutonmousMotion finished")
         return self._last_status
 
     def AbortAutonomousMotion(self) -> None:
+        """
+        Request termination of the active autonomous motion.
+
+        Returns
+        -------
+        None
+        """
         self._abort_autonomous_motion = True
 
     # Transformations
     def PlatformToWorld(self, x: ArrayLike, typ: Optional[str] = None) -> np.ndarray:
         """Map from platform base frame to world frame
 
-        Supported arguments: pose (7,), Homogenous matrix (4, 4), rotation matrix (3, 3),
+        Supported arguments: pose (7,), homogeneous matrix (4, 4), rotation matrix (3, 3),
         position (3,), twist (6,) and JacobianType (6, nj)
 
         Parameters
         ----------
         x : ArrayLike
-            argument to map:
+            Value to map:
             - pose (7,) or (4, 4)
             - position (3, )
             - orientation (4,) or (3, 3)
@@ -2098,15 +2401,15 @@ class platform(rbs_object):
         Returns
         -------
         array of floats
-            mapped argument
+            Mapped value.
 
         Raises
         ------
         ValueError
             Parameter shape not supported
 
-        Note
-        ----
+        Notes
+        -----
         2D position and scalar rotation can be used only if `z`-axis of both frames are colinear
         """
         R0 = q2r(self._actual.x[3:])
@@ -2114,7 +2417,7 @@ class platform(rbs_object):
         x = np.asarray(x)
         if x.shape == (4, 4):
             p, R = map_pose(T=x, out="pR")
-            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
+            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="T")
         elif isvector(x, dim=7):
             p, R = map_pose(x=x, out="pR")
             return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
@@ -2139,15 +2442,15 @@ class platform(rbs_object):
             raise ValueError(f"Parameter shape {x.shape} not supported")
 
     def WorldToPlatform(self, x: ArrayLike, typ: Optional[str] = None) -> np.ndarray:
-        """Map from world frame to robot base frame
+        """Map from world frame to platform base frame
 
-        Supported arguments: pose (7,), Homogenous matrix (4, 4), rotation matrix (3, 3),
+        Supported arguments: pose (7,), homogeneous matrix (4, 4), rotation matrix (3, 3),
         position (3,), twist (6,) and JacobianType (6, nj)
 
         Parameters
         ----------
         x : ArrayLike
-            argument to map:
+            Value to map:
             - pose (7,) or (4, 4)
             - position (3, )
             - orientation (4,) or (3, 3)
@@ -2161,15 +2464,15 @@ class platform(rbs_object):
         Returns
         -------
         array of floats
-            mapped argument
+            Mapped value.
 
         Raises
         ------
         ValueError
             Parameter shape not supported
 
-        Note
-        ----
+        Notes
+        -----
         2D position and scalar rotation can be used only if `z`-axis of both frames are colinear
         """
         R0 = q2r(self._actual.x[3:]).T
@@ -2177,7 +2480,7 @@ class platform(rbs_object):
         x = np.asarray(x)
         if x.shape == (4, 4):
             p, R = map_pose(T=x, out="pR")
-            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
+            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="T")
         elif isvector(x, dim=7):
             p, R = map_pose(x=x, out="pR")
             return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
@@ -2206,13 +2509,13 @@ class platform(rbs_object):
     def ObjectToWorld(self, x: ArrayLike, typ: Optional[str] = None) -> np.ndarray:
         """Map from object frame to world frame
 
-        Supported arguments: pose (7,), Homogenous matrix (4, 4), rotation matrix (3, 3),
+        Supported arguments: pose (7,), homogeneous matrix (4, 4), rotation matrix (3, 3),
         position (3,), twist (6,) and JacobianType (6, nj)
 
         Parameters
         ----------
         x : ArrayLike
-            argument to map:
+            Value to map:
             - pose (7,) or (4, 4)
             - position (3, )
             - orientation (4,) or (3, 3)
@@ -2226,15 +2529,15 @@ class platform(rbs_object):
         Returns
         -------
         array of floats
-            mapped argument
+            Mapped value.
 
         Raises
         ------
         ValueError
             Parameter shape not supported
 
-        Note
-        ----
+        Notes
+        -----
         2D position and scalar rotation can be used only if `z`-axis of both frames are colinear
         """
         R0 = self.TObject[:3, :3]
@@ -2242,7 +2545,7 @@ class platform(rbs_object):
         x = np.asarray(x)
         if x.shape == (4, 4):
             p, R = map_pose(T=x, out="pR")
-            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
+            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="T")
         elif isvector(x, dim=7):
             p, R = map_pose(x=x, out="pR")
             return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
@@ -2272,13 +2575,13 @@ class platform(rbs_object):
     def WorldToObject(self, x: ArrayLike, typ: Optional[str] = None) -> np.ndarray:
         """Map from world frame to object frame
 
-        Supported arguments: pose (7,), Homogenous matrix (4, 4), rotation matrix (3, 3),
+        Supported arguments: pose (7,), homogeneous matrix (4, 4), rotation matrix (3, 3),
         position (3,), twist (6,) and JacobianType (6, nj)
 
         Parameters
         ----------
         x : ArrayLike
-            argument to map:
+            Value to map:
             - pose (7,) or (4, 4)
             - position (3, )
             - orientation (4,) or (3, 3)
@@ -2292,15 +2595,15 @@ class platform(rbs_object):
         Returns
         -------
         array of floats
-            mapped argument
+            Mapped value.
 
         Raises
         ------
         ValueError
             Parameter shape not supported
 
-        Note
-        ----
+        Notes
+        -----
         2D position and scalar rotation can be used only if `z`-axis of both frames are colinear
         """
         R0 = self.TObject[:3, :3].T
@@ -2308,7 +2611,7 @@ class platform(rbs_object):
         x = np.asarray(x)
         if x.shape == (4, 4):
             p, R = map_pose(T=x, out="pR")
-            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
+            return map_pose(p=R0 @ p + p0, R=R0 @ R, out="T")
         elif isvector(x, dim=7):
             p, R = map_pose(x=x, out="pR")
             return map_pose(p=R0 @ p + p0, R=R0 @ R, out="x")
@@ -2328,12 +2631,31 @@ class platform(rbs_object):
         elif isvector(x, dim=2):
             return R0[:2, :2] @ x + p0[:2]
         elif isscalar(x):
-            return x + self.theta
+            R_world = rot_z(x, out="R")
+            R_obj = R0 @ R_world
+            return np.arctan2(R_obj[1, 0], R_obj[0, 0])
         else:
             raise ValueError(f"Parameter shape {x.shape} not supported")
 
     # Kinematic utilities
     def Kinmodel(self, q: Optional[ArrayLike] = None, out: str = "x") -> Tuple[np.ndarray, JacobianType]:
+        """
+        Compute the base platform kinematic model.
+
+        Parameters
+        ----------
+        q : ArrayLike, optional
+            Platform pose or configuration used for the kinematic model. If
+            ``None``, the current platform pose is used.
+        out : str, optional
+            Pose output format passed to :func:`map_pose`.
+
+        Returns
+        -------
+        tuple of np.ndarray and JacobianType
+            Platform pose in the requested output format and the corresponding
+            Jacobian matrix.
+        """
         if q is None:
             _q = self.x
         else:
@@ -2346,6 +2668,14 @@ class platform(rbs_object):
         return map_pose(x=_q, out=out), J
 
     def Jacobi(self) -> JacobianType:
+        """
+        Get the platform Jacobian at the current pose.
+
+        Returns
+        -------
+        JacobianType
+            Platform Jacobian matrix.
+        """
         km = self.Kinmodel()
         return km[-1]
 
@@ -2423,26 +2753,43 @@ class platform(rbs_object):
 
     # Robot base
     def AttachTo(self, robot: robot) -> None:
-        """Attach a robot instance to the platform."""
-        self.Robot = robot
-
-    def Detach(self) -> None:
-        """Detach the currently attached robot from the platform."""
-        self.Robot = None
-
-    def GetAttachedRobot(self) -> Tuple[Optional[robot], str]:
         """
-        Get the attached robot and its name.
+        Attach a robot instance to the platform.
+
+        Parameters
+        ----------
+        robot : robot
+            Robot instance to associate with this platform.
 
         Returns
         -------
-        Tuple[Optional[robot], str]
-            The attached robot instance and its name, or ``(None, "None")``.
+        None
+        """
+        self.Robot = robot
+
+    def Detach(self) -> None:
+        """
+        Detach the currently attached robot from the platform.
+
+        Returns
+        -------
+        None
+        """
+        self.Robot = None
+
+    def GetAttachedRobot(self) -> Optional["robot"]:
+        """
+        Get the robot attached to platform.
+
+        Returns
+        -------
+        Optional[robot]
+            The attached robot instance, or ``None``.
         """
         if self.Robot is None:
-            return None, "None"
+            return None
         else:
-            return self.Robot, self.Robot.Name
+            return self.Robot
 
     def SetRobotBase(self, x: ArrayLike) -> None:
         """
@@ -2518,31 +2865,111 @@ class platform(rbs_object):
 
     # Movements
     def Start(self) -> bool:
+        """
+        Start platform motion execution.
+
+        Returns
+        -------
+        bool
+            ``True`` if the platform is ready and motion execution was started,
+            otherwise ``False``.
+        """
+        if self.HasError():
+            self.WarningMessage("Platform in error mode. Can not start!")
+            return False
+        if self.isActive():
+            self._abort_motion = False
+        else:
+            self._abort_motion = True
+            self.WarningMessage("Not started due to inactive platform!")
+            return False
         self._command.mode = CommandModeCodes.START.value
         self._last_control_time = self.simtime()
         self._abort_motion = False
+        self._motion_error = None
         self.Update()
         return True
 
     def Stop(self) -> None:
+        """
+        Stop the active platform motion.
+
+        Returns
+        -------
+        None
+        """
         self._command.mode = CommandModeCodes.STOP.value
         self._command.qdot = np.zeros(self.nj)
         self._command.v = np.zeros(6)
+        self._abort_motion = False
+        self._motion_error = None
         self.reset_threads()
         self.Update()
 
+    def Abort(self, abort: bool = True) -> None:
+        """
+        Abort or release the current platform motion.
+
+        Parameters
+        ----------
+        abort : bool, optional
+            If ``True``, request motion abort and switch the command mode to
+            :attr:`CommandModeCodes.ABORT.value`. If ``False``, clear the abort
+            flag.
+
+        Returns
+        -------
+        None
+        """
+        if abort and self._command.mode <= CommandModeCodes.STOP.value:
+            self.WarningMessage(f"Motiom can not be aborted. Current motion state: {CommandModeStr(self._command.mode)}")
+        else:
+            self.DebugMessage(f"Abort: {abort}")
+            self._abort_motion = abort
+            if abort:
+                self._command.mode = CommandModeCodes.ABORT.value
+        self.Update()
+
     def WaitUntilStopped(self, eps: float = 0.001) -> None:
+        """
+        Block until the platform joint velocity norm is below a threshold.
+
+        Parameters
+        ----------
+        eps : float, optional
+            Velocity norm threshold used to decide that the platform has
+            stopped.
+
+        Returns
+        -------
+        None
+        """
         self.GetState()
         while np.linalg.norm(self._actual.qdot) > eps:
             self.GetState()
 
     def Wait(self, wait: float, dt: Optional[float] = None) -> Optional[int]:
-        if self._semaphore._value <= 0:
+        """
+        Hold the current command mode for a fixed duration.
+
+        Parameters
+        ----------
+        wait : float
+            Duration in seconds.
+        dt : float, optional
+            Polling interval in seconds. If ``None``, :attr:`tsamp` is used.
+
+        Returns
+        -------
+        int or None
+            ``MotionResultCodes.ACTIVE_THREADS.value`` if another threaded
+            motion is active, otherwise ``None``.
+        """
+        if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("Wait not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
 
-        self._semaphore.acquire()
-        self.Message(f"Wait for {wait} s", 2)
+        self.DebugMessage(f"Wait for {wait} s")
         if dt is None:
             dt = self.tsamp
         tx = self.simtime()
@@ -2556,28 +2983,81 @@ class platform(rbs_object):
         self._semaphore.release()
 
     def Restart(self) -> None:
+        """
+        Stop and then start platform motion execution.
+
+        Returns
+        -------
+        None
+        """
         self.Stop()
         self.Start()
 
     def SetMotionCheckCallback(self, fun: Callable[..., int]) -> None:
-        """Set the motion-check callback."""
+        """
+        Set the motion-check callback.
+
+        Parameters
+        ----------
+        fun : Callable
+            Callback invoked during supported motion loops. It should return a
+            motion result code.
+
+        Returns
+        -------
+        None
+        """
         self._motion_check_callback = fun
 
     def EnableMotionCheck(self, check: bool = True) -> None:
-        """Enable motion-check callbacks."""
+        """
+        Enable or disable motion-check callbacks.
+
+        Parameters
+        ----------
+        check : bool, optional
+            If ``True``, enable motion checks. If ``False``, disable them.
+
+        Returns
+        -------
+        None
+        """
         self._do_motion_check = check
 
     def DisableMotionCheck(self) -> None:
-        """Disable motion-check callbacks."""
+        """
+        Disable motion-check callbacks.
+
+        Returns
+        -------
+        None
+        """
         self._do_motion_check = False
 
     # Utilities
     def SetCaptureCallback(self, fun: Callable[..., None]) -> None:
-        """Set the callback used during capture updates."""
+        """
+        Set the callback used during capture updates.
+
+        Parameters
+        ----------
+        fun : Callable
+            Callback invoked with this platform instance during capture updates.
+
+        Returns
+        -------
+        None
+        """
         self._capture_callback = fun
 
     def StartCapture(self) -> None:
-        """Enable capture callbacks during state updates."""
+        """
+        Enable capture callbacks during state updates.
+
+        Returns
+        -------
+        None
+        """
         if not self._do_update:
             self.WarningMessage("Update is not enabled")
         # self._t0 = self._tt
@@ -2585,16 +3065,40 @@ class platform(rbs_object):
         self.Update()
 
     def StopCapture(self) -> None:
-        """Disable capture callbacks during state updates."""
+        """
+        Disable capture callbacks during state updates.
+
+        Returns
+        -------
+        None
+        """
         self._do_capture = False
 
     def SetUserData(self, data: Optional[Any]) -> None:
-        """Store user-defined data in the command state."""
+        """
+        Store user-defined data in the command state.
+
+        Parameters
+        ----------
+        data : Any, optional
+            User data to store.
+
+        Returns
+        -------
+        None
+        """
         self._command.data = data
         self.Update()
 
     def GetUserData(self) -> Optional[Any]:
-        """Get user-defined data stored in the command state."""
+        """
+        Get user-defined data stored in the command state.
+
+        Returns
+        -------
+        Any or None
+            Stored user data, or ``None`` if no data is stored.
+        """
         return self._command.data
 
 

@@ -5,7 +5,7 @@ It provides methods for controlling the robot's movement, updating its state, ha
 grippers, as well as various kinematic and control strategies. The class includes support for joint and task space motion, force/torque
 sensor integration, and multiple motion control strategies, allowing for flexible and complex robot operations.
 
-Key functionalities include:
+Key capabilities include:
 - Motion control in joint and task space (Cartesian, Object, Robot, World).
 - Force/torque sensor handling.
 - Gripper attachment and detachment.
@@ -34,6 +34,7 @@ from pathlib import Path
 from robotblockset.tools import _struct, load_params, rbs_object, rbs_type, check_option, vector, isscalar, isvector, ismatrix, grad, normalize, damped_pinv, tool_params, load_tools_from_yaml
 from robotblockset.trajectories import jtraj, ctraj, carctraj, interpPath, interpCartesianPath, gradientPath, gradientCartesianPath, uniqueCartesianPath
 from robotblockset.rbf import decodeRBF, decodeCartesianRBF
+from robotblockset.dmp import integrateStepDMP, integrateStepCartesianDMP
 from robotblockset.transformations import map_pose, q2r, r2q, x2x, x2t, t2x, v2s, xerr, qerr, terr, frame2world, world2frame, spatial2t
 from robotblockset.rbs_typing import (
     ArrayLike,
@@ -44,6 +45,7 @@ from robotblockset.rbs_typing import (
     JointPathType,
     JointTorqueType,
     Pose3DType,
+    Pose3DErrorType,
     Poses3DType,
     QuaternionType,
     RotationMatrixType,
@@ -74,8 +76,8 @@ class MotionResultCodes(IntEnum):
     """
     Result codes returned by robot motion commands.
 
-    Vrednosti
-    ---------
+    Attributes
+    ----------
     MOTION_SUCCESS : int
         ``0``. Motion completed successfully.
     MOTION_FAILURE : int
@@ -178,6 +180,9 @@ class CommandModeCodes(Enum):
         ``1.2``. Follow a joint-space path defined by a radial basis function.
     JOINT_TRAJ : float
         ``1.3``. Follow a generated joint-space trajectory.
+    JOINT_DMPPATH : float
+        ``1.4``. Follow a joint-space path defined by a dynamic motion
+        primitive.
     CARTESIAN : float
         ``2``. Cartesian motion control.
     CARTESIAN_NONE : float
@@ -230,6 +235,7 @@ class CommandModeCodes(Enum):
     JOINT_PATH = 1.1
     JOINT_RBFPATH = 1.2
     JOINT_TRAJ = 1.3
+    JOINT_DMPPATH = 1.4
     CARTESIAN = 2
     CARTESIAN_NONE = 2.1
     CARTESIAN_MANUPULABILITY = 2.2
@@ -261,7 +267,8 @@ COMMAND_MODE_DESC = {
     CommandModeCodes.JOINT: "Joint-space movement control",
     CommandModeCodes.JOINT_PATH: "Follow predefined joint-space path",
     CommandModeCodes.JOINT_RBFPATH: "Joint-space path using Radial Basis Function (smooth trajectory)",
-    CommandModeCodes.JOINT_TRAJ: "Joint-space folow trajectory control",
+    CommandModeCodes.JOINT_TRAJ: "Joint-space follow trajectory control",
+    CommandModeCodes.JOINT_DMPPATH: "Joint-space path using a Dynamic Motion Primitive",
     CommandModeCodes.CARTESIAN: "Cartesian motion control",
     CommandModeCodes.CARTESIAN_NONE: "Cartesian motion without null-space optimization",
     CommandModeCodes.CARTESIAN_MANUPULABILITY: "Cartesian with manipulability optimization",
@@ -272,8 +279,8 @@ COMMAND_MODE_DESC = {
     CommandModeCodes.CARTESIAN_JOINTVELOCITY: "Cartesian motion with joint-space velocity control",
     CommandModeCodes.CARTESIAN_USER: "Custom user-defined Cartesian optimization",
     CommandModeCodes.PLANAR: "2D planar motion",
-    CommandModeCodes.PLANAR_POS: "Planar motion –¸ position only",
-    CommandModeCodes.PLANAR_ORI: "Planar motion – orientation control",
+    CommandModeCodes.PLANAR_POS: "Planar motion - position only",
+    CommandModeCodes.PLANAR_ORI: "Planar motion - orientation control",
     CommandModeCodes.PLANAR_LOCATION: "Planar motion to specific location",
     CommandModeCodes.PLANAR_FORWARD: "Planar forward movement",
     CommandModeCodes.PLANAR_TURN: "Planar turning movement",
@@ -377,6 +384,10 @@ class _command(_struct):
         Task control inputs for kinematic controller. Default is None.
     ux : Optional[np.ndarray]
         Joint control inputs for kinematic controller. Default is None.
+    uq : Optional[np.ndarray]
+        Task-space control inputs for kinematic controller. Default is None.
+    uNS : Optional[np.ndarray]
+        Null-space control inputs for kinematic controller. Default is None.
     data : Any
         Additional data for the robot. Can be of any type.
     mode : Optional[int]
@@ -402,6 +413,8 @@ class _command(_struct):
         self.FT: Optional[np.ndarray] = None
         self.u: Optional[np.ndarray] = None
         self.ux: Optional[np.ndarray] = None
+        self.uq: Optional[np.ndarray] = None
+        self.uNS: Optional[np.ndarray] = None
         self.data: Any = None
         self.mode: Optional[int] = None
 
@@ -497,6 +510,8 @@ class _default(_struct):
         The maximum task deceleration for stopping the Cartesian motion.
     TaskJerk : float
         The maximum task jerk for the Cartesian motion.
+    PathApproachVelocityFactor:
+        Velocity factor for movements to path
     """
 
     def __init__(self) -> None:
@@ -548,6 +563,7 @@ class _default(_struct):
         self.TaskAcceleration: float = 5
         self.TaskDeceleration: float = 5
         self.TaskJerk: float = 10.0
+        self.PathApproachVelocityFactor: float = 0.1
 
 
 class robot(rbs_object):
@@ -646,12 +662,16 @@ class robot(rbs_object):
         self._capture_callback: Optional[Callable] = None  # Callback during capture
         self._do_motion_check: bool = False  # Enables checks during motion
         self._motion_check_callback: Optional[Callable] = None  # Callback during motion checks
-        self._motion_error: Optional[Any] = None  # Motion error status
+        self._motion_error: Optional[Any] = None  # Motion controller error status (can used to stop motion)
         self._control_strategy: str = "JointPosition"  # Control strategy
         self._user_null_space_task_callback: Optional[Callable] = None  # Callback during GoTo_TC with null-space_task set to 'User'
         self._semaphore: Semaphore = Semaphore(1)  # Semaphore for motion control
         self._threads_active: bool = platform.system() == "Linux"  # Threads active on Linux
-        self._abort: bool = False  # Flag to abort current motion
+        self._joint_traj: JointPathType = None  # Joint trajectory for motion
+        self._joint_traj_index: int = 0  # Index for joint trajectory
+        self._cartesian_traj: Poses3DType = None  # Cartesian trajectory for motion
+        self._cartesian_traj_index: int = 0  # Index for Cartesian trajectory
+        self._abort_motion: bool = False  # Flag to abort current motion
         self._last_status: int = 0  # Last motion command status
 
     def reset_threads(self) -> None:
@@ -666,6 +686,7 @@ class robot(rbs_object):
         None
         """
         self._semaphore = Semaphore(1)
+
     def jointvar(self, x: ArrayLike) -> JointConfigurationType:
         """
         Validates and returns the input `x` if it has the proper shape for joint positions.
@@ -775,7 +796,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value, it only modifies the internal state of the robot.
+        This method returns no value; it only modifies the robot's internal state.
         """
         remaining = self._last_control_time + wait - self.simtime()
         if remaining > 0:
@@ -788,7 +809,7 @@ class robot(rbs_object):
 
         This method sets the `_threads_active` attribute, which controls whether the robot's
         control system should use threads for asynchronous operations. When threads are enabled,
-        the robot will perform certain operations in parallel to improve performance, especially
+        the robot performs certain operations in parallel to improve performance, especially
         during control updates or simulations.
 
         Parameters
@@ -800,7 +821,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value.
+            This method returns no value.
         """
         self._threads_active = active
 
@@ -820,8 +841,10 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value.
+            This method returns no value.
         """
+        if tsamp <= 0:
+            raise ValueError("Sample time must be positive")
         self.tsamp = tsamp
         self._default.Wait = tsamp
 
@@ -836,7 +859,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value.
+            This method returns no value.
         """
         self.GetState()
         self._t0 = self.simtime()
@@ -1343,14 +1366,14 @@ class robot(rbs_object):
         return self.qdot_ref - self.qdot
 
     @property
-    def x_err(self) -> Pose3DType:
+    def x_err(self) -> Pose3DErrorType:
         """
         Get the error in end-effector pose.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector pose (7,).
+            Error in end-effector pose (6,).
         """
         return xerr(self.x_ref, self.x)
 
@@ -1367,14 +1390,14 @@ class robot(rbs_object):
         return self.p_ref - self.p
 
     @property
-    def Q_err(self) -> QuaternionType:
+    def Q_err(self) -> Vector3DType:
         """
         Get the error in end-effector quaternion.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector quaternion (4,).
+            Error in end-effector quaternion (3,).
         """
         return qerr(self.Q_ref, self.Q)
 
@@ -1391,14 +1414,14 @@ class robot(rbs_object):
         return self.R_ref @ self.R.T
 
     @property
-    def T_err(self) -> HomogeneousMatrixType:
+    def T_err(self) -> Pose3DErrorType:
         """
         Get the error in end-effector transformation matrix.
 
         Returns
         -------
         np.ndarray
-            Error in end-effector transformation matrix (4, 4).
+            Error in end-effector transformation matrix (6, ).
         """
         return terr(self.T_ref, self.T)
 
@@ -1461,7 +1484,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value. It modifies the internal state of the robot object.
+            This method returns no value. It modifies the robot's internal state.
         """
         self.FTFrame = self.TCPGripper.copy()
         self._command.q = np.zeros(self.nj)
@@ -1469,6 +1492,8 @@ class robot(rbs_object):
         self._command.trq = np.zeros(self.nj)
         self._command.u = np.zeros(self.nj)
         self._command.ux = np.zeros(6)
+        self._command.uq = np.zeros(self.nj)
+        self._command.uNS = np.zeros(self.nj)
         self._command.x = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
         self._command.rx = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
         self._command.v = np.zeros(6)
@@ -1500,19 +1525,19 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value. It modifies the robot's internal state and logs a message.
+            This method returns no value. It modifies the robot's internal state and logs a message.
         """
         self.InitObject()
         self.GetState()
         self.ResetCurrentTarget()
         self.ResetTime()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     def GetState(self) -> None:
         """
         Abstract method to updates the robot's state.
 
-        It has to be reimplemented in actual robot class!
+        Concrete robot subclasses must implement this method.
 
         It has to set:
         - Actual robot joint and task space states
@@ -1528,7 +1553,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value. It modifies the internal state of the robot.
+            This method returns no value. It modifies the robot's internal state.
         """
         self._tt = self.simtime()
         self._last_update = self.simtime()
@@ -1548,7 +1573,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value. It modifies the internal state of the robot and may
+            This method returns no value. It modifies the robot's internal state and may
             trigger a callback.
         """
         if self._do_update:
@@ -1567,7 +1592,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value. It modifies the internal state of the robot.
+            This method returns no value. It modifies the robot's internal state.
         """
         self._do_update = True
 
@@ -1580,7 +1605,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value. It modifies the internal state of the robot.
+            This method returns no value. It modifies the robot's internal state.
         """
         self._do_update = False
 
@@ -1633,18 +1658,17 @@ class robot(rbs_object):
         self._command.rv = np.zeros(6)
         self._command.FT = np.zeros(6)
         self._command.trq = np.zeros(self.nj)
+        self._command.ux = np.zeros(6)
+        self._command.uq = np.zeros(self.nj)
+        self._command.uNS = np.zeros(self.nj)
         self._sleep(0.1)
         self.Update()
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
 
         if do_move:
-            self.Message("Moving to actual configuration", 2)
+            self.DebugMessage("Moving to actual configuration")
             if not self.Start():
                 return MotionResultCodes.NOT_READY.value
-
-            if not self._semaphore.acquire(blocking=False):
-                self.WarningMessage("ResetCurrentTarget: Move not executed due to active threads!")
-                return MotionResultCodes.ACTIVE_THREADS.value
 
             if self._control_strategy.startswith("Joint"):
                 self._last_status = self.JMove(self._command.q, wait=1, **kwargs)
@@ -1666,7 +1690,7 @@ class robot(rbs_object):
         Returns
         -------
         None
-            This method does not return any value but modifies the `_command.x` and `_command.v` attributes.
+            This method returns no value but modifies the `_command.x` and `_command.v` attributes.
         """
         _x, _J = self.Kinmodel(self._command.q)
         self._command.x = _x
@@ -1817,10 +1841,9 @@ class robot(rbs_object):
         if refresh is None:
             refresh = self._default.Refresh
 
-        if refresh is None:
-            if (self.simtime() - self._last_update) > (self.tsamp * 0.9):
-                self.GetState()
-        elif refresh:
+        if refresh:
+            self.GetState()
+        elif (self.simtime() - self._last_update) > (self.tsamp * 0.9):
             self.GetState()
 
         if check_option(kinematics, "Calculated"):
@@ -1946,10 +1969,9 @@ class robot(rbs_object):
         if refresh is None:
             refresh = self._default.Refresh
 
-        if refresh is None:
-            if (self.simtime() - self._last_update) > (self.tsamp * 0.9):
-                self.GetState()
-        elif refresh:
+        if refresh:
+            self.GetState()
+        elif (self.simtime() - self._last_update) > (self.tsamp * 0.9):
             self.GetState()
 
         if check_option(kinematics, "Calculated"):
@@ -2068,10 +2090,9 @@ class robot(rbs_object):
         if refresh is None:
             refresh = self._default.Refresh
 
-        if refresh is None:
-            if (self.simtime() - self._last_update) > (self.tsamp * 0.9):
-                self.GetState()
-        elif refresh:
+        if refresh:
+            self.GetState()
+        elif (self.simtime() - self._last_update) > (self.tsamp * 0.9):
             self.GetState()
 
         # First we get the force/torque in the F/T frame
@@ -2108,7 +2129,7 @@ class robot(rbs_object):
         else:
             raise ValueError(f"Source '{source}' not supported")
 
-        # Transform  F/T in FTFrame  to selected frame
+        # Transform the F/T values from FTFrame to the selected frame
         _F = _FT.copy()
         if check_option(task_space, "World"):
             _T = np.linalg.pinv(self.FTFrame) @ self.TCP  # Transformation from F/T frame to TCP frame
@@ -2146,7 +2167,7 @@ class robot(rbs_object):
         else:
             raise ValueError(f"Output form '{out}' not supported")
 
-    # Joint space motion
+    # Joint-space motion
     def GoToActual(self, **kwargs: Any) -> None:
         """
         Resets the current target and moves the robot to the actual configuration.
@@ -2165,7 +2186,7 @@ class robot(rbs_object):
         """
         Abstract method to command the robot to go to a specific joint configuration.
 
-        It has to be reimplemented in actual robot class!
+        Concrete robot subclasses must implement this method.
 
         This method sets the commanded joint positions (`q`), velocities (`qdot`), and torques (`trq`),
         then sends them to the robot and waits for the specified time (`wait`).
@@ -2211,7 +2232,7 @@ class robot(rbs_object):
         """
         Command the robot to follow a joint trajectory.
 
-        It has to be reimplemented in actual robot class!
+        Concrete robot subclasses must implement this method.
 
         It is intended to control the robot to follow a trajectory specified by joint positions (`q`),
         velocities (`qdot`), and accelerations (`qddot`) over a specified time (`time`).
@@ -2243,7 +2264,7 @@ class robot(rbs_object):
         control logic, including checking for abort conditions and monitoring the motion error.
 
         If the control strategy is "JointPositionTrajectory", it uses the `GoTo_qtraj` method to command
-        the robot to follow the trajectory, and if `_do_motion_check` True, it waits for the motion
+        the robot to follow the trajectory. If `_do_motion_check` is `True`, it waits for the motion
         to complete, and checks for errors.
 
         If the control strategy is different, it iterates through each point of the trajectory and moves
@@ -2252,10 +2273,10 @@ class robot(rbs_object):
         Parameters
         ----------
         qi : JointPathType
-            Desired joint positions for the trajectory (n, nj), where n is the number of trajectory points
+            Desired joint positions for the trajectory (n, nj), where n is the number of trajectory points.
             and nj is the number of joints.
         qdoti : JointPathType
-            Desired joint velocities for the trajectory (n, nj), where n is the number of trajectory points
+            Desired joint velocities for the trajectory (n, nj), where n is the number of trajectory points.
             and nj is the number of joints.
         trq : JointPathType
             Desired joint torques (nj,).
@@ -2278,8 +2299,9 @@ class robot(rbs_object):
         -----
         If the control strategy is "JointPositionTrajectory", the method will call `GoTo_qtraj` to command
         the trajectory and wait for its completion. If an error occurs during the motion, the method will
-        return a non-zero value indicating the error. The motion can be aborted by setting the `_abort` flag.
+        return a non-zero value indicating the error. The motion can be aborted by setting the `_abort_motion` flag.
         """
+        self._joint_traj = qi
         if self._control_strategy in ["JointPositionTrajectory"]:
             _t_traj = self.simtime()
             qdoti[-1, :] = np.zeros(self.nj)
@@ -2290,16 +2312,16 @@ class robot(rbs_object):
 
             if self._do_motion_check:
                 while (self._motion_error is None) and ((self.simtime() - _t_traj) < time[-1]):
-                    if self._abort:
+                    if self._abort_motion:
                         self.WarningMessage("Motion aborted by user")
                         self.StopMotion()
                         return MotionResultCodes.MOTION_ABORTED.value
                     elif self._do_motion_check and self._motion_check_callback is not None:
                         self._last_status = self._motion_check_callback(self)
-                        if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                        if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                             self.WarningMessage("Motion aborted")
                             self.StopMotion()
-                        return self._last_status
+                            return self._last_status
                     self._sleep(self.tsamp)
                     self.Update()
 
@@ -2310,31 +2332,32 @@ class robot(rbs_object):
 
             if (self._motion_error is not None) and (self._motion_error != 0):
                 self.WarningMessage(f"Motion aborted due to motion controller error ({self._motion_error})")
-                return self._motion_error
+                return MotionResultCodes.MOTION_ABORTED.value
             else:
                 # print("End status:", self._motion_error, (self.simtime() - _t_traj), time[-1])
                 return MotionResultCodes.MOTION_SUCCESS.value
         elif self._control_strategy.startswith("Joint"):
-            for qt, qdt in zip(qi, qdoti):
-                if self._abort:
+            for ii, (qt, qdt) in enumerate(zip(qi, qdoti)):
+                self._joint_traj_index = ii
+                if self._abort_motion:
                     self.WarningMessage("Motion aborted by user")
                     self.StopMotion()
                     return MotionResultCodes.MOTION_ABORTED.value
                 elif self._do_motion_check and self._motion_check_callback is not None:
                     self._last_status = self._motion_check_callback(self)
-                    if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                    if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                         self.WarningMessage("Motion aborted")
                         self.StopMotion()
                         return self._last_status
                 self._last_status = self.GoTo_q(qt, qdt, trq, self.tsamp, **kwargs)
-                if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                     self.WarningMessage("Motion aborted")
                     self.StopMotion()
                     return self._last_status
 
             # Last sample
             self._last_status = self.GoTo_q(qi[-1, :], np.zeros(self.nj), trq, self.tsamp, **kwargs)
-            # # Update task space values
+            # Update task-space values
             # x = self.Kinmodel(self._command.q)[0]
             # self._command.x = x
             # self._command.v = np.zeros(6)
@@ -2362,7 +2385,7 @@ class robot(rbs_object):
         **kwargs: Any,
     ) -> Thread:
         """
-        Moves the robot to a specified joint position with specified velocity and trajectory.
+        Move the robot to a specified joint position using the requested velocity and trajectory profile.
 
         Parameters
         ----------
@@ -2405,7 +2428,7 @@ class robot(rbs_object):
         if asynchronous is None:
             asynchronous = False
         if asynchronous:
-            self.Message("ASYNC JMove", 2)
+            self.DebugMessage("ASYNC JMove")
             _th = Thread(target=self._JMove, args=(q,), kwargs={"t": t, "vel": vel, "vel_fac": vel_fac, "wait": wait, "traj": traj, "added_trq": added_trq, "min_joint_dist": min_joint_dist, **kwargs}, daemon=True)
             _th.start()
             return _th
@@ -2426,7 +2449,7 @@ class robot(rbs_object):
     ) -> int:
         """
         Executes the joint movement command to a specified target position, considering additional parameters
-        such as velocity and trajectory. This function can either execute the movement synchronously or asynchronously.
+        such as velocity and trajectory profile. This function can execute the movement synchronously or asynchronously.
 
         Parameters
         ----------
@@ -2476,55 +2499,57 @@ class robot(rbs_object):
 
         dist = np.abs(q - self._command.q)
         if np.all(np.abs(dist) < min_joint_dist):
-            self.Message("JMove not executed - close to target", 2)
+            self.DebugMessage("JMove not executed - close to target")
             return MotionResultCodes.CLOSE_TO_TARGET.value
 
         if t is not None:
             if not isscalar(t) or t <= 0:
                 raise ValueError("Time must be non-negative scalar")
             elif t <= 10 * self.tsamp:
-                t = None
+                t = 10 * self.tsamp
         if t is None:
-            _time = np.arange(0.0, 1 + self.tsamp, self.tsamp)
             if vel is None:
                 if vel_fac is None:
                     vel_fac = self._default.VelocityScaling
                 elif not isscalar(vel_fac):
                     vel_fac = vector(vel_fac, dim=self.nj)
                 _vel = self.qdot_max * vel_fac
-                self.Message(f"JMove started: {q} with velocity {100 * np.max(_vel / self.qdot_max):.1f}%", 2)
+                self.DebugMessage(f"JMove started: {q} with velocity {100 * np.max(_vel / self.qdot_max):.1f}%")
             else:
                 if isscalar(vel):
                     _vel = np.ones(self.nj) * vel
                 else:
                     _vel = vector(vel, dim=self.nj)
-                self.Message(f"JMove started: {q} with velocity {np.max(_vel):.1f}rd/s", 2)
+                self.DebugMessage(f"JMove started: {q} with velocity {np.max(_vel):.1f}rd/s")
             _vel = np.clip(np.abs(_vel), 0, self.qdot_max)
+            _vel = np.where(_vel < 1e-3, np.inf, _vel)
+            _tdist = max(np.max(np.abs(dist) / _vel), 10 * self.tsamp)
+            _time = np.arange(0.0, _tdist + self.tsamp, self.tsamp)
         else:
             _time = np.arange(0.0, t + self.tsamp, self.tsamp)
             _vel = self.qdot_max
-            self.Message(f"JMove started to: {q} in {_time[-1]:.1f}s", 2)
+            self.DebugMessage(f"JMove started to: {q} in {_time[-1]:.1f}s")
 
         q0 = self.GetJointPos(state="Commanded")
         if check_option(traj, "Jerk"):
-            qd_max = kwargs.get('qd_max', _vel)
-            qdd_max = kwargs.get('qdd_max', self._default.JointAcceleration)
-            jerk_max = kwargs.get('jerk_max', self._default.JointJerk)
-            if t is None:    
+            qd_max = kwargs.get("qd_max", _vel)
+            qdd_max = kwargs.get("qdd_max", self._default.JointAcceleration)
+            jerk_max = kwargs.get("jerk_max", self._default.JointJerk)
+            if t is None:
                 qi, qdoti, _ = jtraj(q0, q, [0, self.tsamp], traj=traj, qd_max=qd_max, qdd_max=qdd_max, jerk_max=jerk_max)
-                _time =np.arange(qi.shape[0]) * self.tsamp
+                _time = np.arange(qi.shape[0]) * self.tsamp
             else:
                 qi, qdoti, _ = jtraj(q0, q, _time, traj=traj, qd_max=qd_max, qdd_max=qdd_max, jerk_max=jerk_max)
                 if qi.shape[0] > _time.shape[0]:
-                    _time =np.arange(qi.shape[0]) * self.tsamp
+                    _time = np.arange(qi.shape[0]) * self.tsamp
                     if t < _time[-1]:
-                        self.Message(f"Execution time will be prolonged due to bounded joint velocities or accelerations form {t:.1f}s to {_time[-1]:.1f}s.", 2)
+                        self.DebugMessage(f"Execution time will be prolonged due to bounded joint velocities or accelerations form {t:.1f}s to {_time[-1]:.1f}s.")
         else:
             qi, qdoti, _ = jtraj(q0, q, _time, traj=traj)
             _fac = np.max(np.max(np.abs(qdoti), axis=0) / _vel)
             if (_fac > 1) or (t is None):
                 _tend = max(_time[-1] * _fac, 0.5) + self.tsamp
-                self.Message(f"Execution time will be prolonged due to bounded joint velocities form {_time[-1]:.1f}s to {_tend:.1f}s.", 2)
+                self.DebugMessage(f"Execution time will be prolonged due to bounded joint velocities form {_time[-1]:.1f}s to {_tend:.1f}s.")
                 _time = np.arange(0.0, _tend, self.tsamp)
                 qi, qdoti, _ = jtraj(q0, q, _time, traj=traj)
 
@@ -2539,7 +2564,7 @@ class robot(rbs_object):
         self._last_status = self._loop_joint_traj(qi, qdoti, trq, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("JMove finished", 2)
+        self.DebugMessage("JMove finished")
         return self._last_status
 
     def JMoveFor(
@@ -2595,7 +2620,7 @@ class robot(rbs_object):
         dq = self.jointvar(dq)
         q0 = self.GetJointPos(state=state)
         q = q0 + dq
-        self.Message("JMoveFor -> JMove", 2)
+        self.DebugMessage("JMoveFor -> JMove")
         self._last_status = self.JMove(q, t=t, vel=vel, vel_fac=vel_fac, traj=traj, wait=wait, added_trq=added_trq, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -2612,7 +2637,7 @@ class robot(rbs_object):
         **kwargs: Any,
     ) -> int:
         """
-        Performs a linear joint trajectory move to the specified joint positions.
+        Perform a linear joint-space move to the specified joint positions.
 
         Parameters
         ----------
@@ -2646,7 +2671,7 @@ class robot(rbs_object):
         if not self._control_strategy.startswith("Joint"):
             self.WarningMessage("Not in joint control mode - JLine not executed")
             return MotionResultCodes.WRONG_STRATEGY.value
-        self.Message("JLine -> JMove", 2)
+        self.DebugMessage("JLine -> JMove")
         self._last_status = self.JMove(q, t=t, vel=vel, vel_fac=vel_fac, traj="Trap", wait=wait, added_trq=added_trq, asynchronous=asynchronous)
         return self._last_status
 
@@ -2742,15 +2767,14 @@ class robot(rbs_object):
 
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
 
-        if isscalar(t) or t[0] == 0:
-            _dist = np.abs(path[0, :] - self.q_ref)
-            _qerr = np.max(_dist / self.qdot_max) * 2
-            if _qerr > 0.01:
-                self.Message(f"Move to path -> JPath ({_dist})", 2)
-                self._last_status = self._JMove(path[0, :], max(_qerr, 0.2), wait=0, added_trq=added_trq)
-                if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
-                    self.WarningMessage("Robot did not move to path start")
-                    return self._last_status
+        _dist = np.abs(path[0, :] - self.q_ref)
+        _qerr = np.max(_dist / self.qdot_max) * 2
+        if _qerr > 0.01:
+            self.DebugMessage(f"Move to path -> JPath ({_dist})")
+            self._last_status = self._JMove(path[0, :], vel_fac=self._default.PathApproachVelocityFactor, wait=0, added_trq=added_trq)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                self.WarningMessage("Robot did not move to path start")
+                return self._last_status
 
         _n = np.shape(path)[0]
         if not isscalar(t) and len(t) == _n:
@@ -2776,11 +2800,11 @@ class robot(rbs_object):
             if _fac > 1:
                 _s = np.linspace(0, t * _fac + self.tsamp, _n)
                 _time = np.arange(0.0, t * _fac + self.tsamp, self.tsamp)
-                self.Message(f"Execution time will be prolonged due to bounded joint velocities form {t:.1f}s to {_time:.1f}s.", 2)
+                self.DebugMessage(f"Execution time will be prolonged due to bounded joint velocities form {t:.1f}s to {_time[-1]:.1f}s.")
                 qi = interpPath(_s, path, _time)
                 qdoti = gradientPath(qi, _time)
 
-        self.Message(f"JPath started: {path.shape[0]} points in {np.max(t)}s ", 2)
+        self.DebugMessage(f"JPath started: {path.shape[0]} points in {np.max(t)}s ")
         if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("JPath not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
@@ -2792,7 +2816,7 @@ class robot(rbs_object):
         self._last_status = self._loop_joint_traj(qi, qdoti, trq, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("JPath finished", 2)
+        self.DebugMessage("JPath finished")
         return self._last_status
 
     def JRBFPath(self, pathRBF: Dict[str, Any], t: float, direction: str = "Forward", wait: Optional[float] = None, traj: Optional[str] = None, added_trq: Optional[JointTorqueType] = None, asynchronous: Optional[bool] = None, **kwargs: Any) -> int:
@@ -2853,7 +2877,7 @@ class robot(rbs_object):
 
     def _JRBFPath(self, pathRBF: Dict[str, Any], t: float, direction: str = "Forward", wait: Optional[float] = None, traj: Optional[str] = None, added_trq: Optional[JointTorqueType] = None, **kwargs: Any) -> int:
         """
-            Executes a joint trajectory path based on Radial Basis Function (RBF) interpolation in a blocking manner.
+            Execute a joint trajectory based on radial basis function (RBF) interpolation in a blocking manner.
 
             Parameters
             ----------
@@ -2883,7 +2907,7 @@ class robot(rbs_object):
             Notes
             -----
             - This method is executed in a blocking manner and will not return until the motion is complete.
-            - The trajectory is calculated using Radial Basis Function (RBF) interpolation.
+            - The trajectory is calculated using radial basis function (RBF) interpolation.
         """
         if traj is None:
             traj = self._default.Traj
@@ -2906,13 +2930,27 @@ class robot(rbs_object):
         _fac = np.max(np.max(np.abs(qdoti), axis=0) / self.qdot_max)
         if _fac > 1:
             _time = np.arange(0.0, t * _fac + self.tsamp, self.tsamp)
-            self.Message(f"Execution time will be prolonged due to bounded joint velocities form {t:.1f}s to {_time:.1f}s.", 2)
+            self.DebugMessage(f"Execution time will be prolonged due to bounded joint velocities form {t:.1f}s to {_time[-1]:.1f}s.")
             _n = len(_time)
             _s = np.linspace(pathRBF["c"][0], pathRBF["c"][-1], _n)
             qi = decodeRBF(_s, pathRBF)
             qdoti = gradientPath(qi, _time)
 
-        self.Message("JRBFPath started", 2)
+        if direction == "Backward":
+            _initial_q = qi[-1, :]
+        else:
+            _initial_q = qi[0, :]
+
+        _dist = np.abs(_initial_q - self.q_ref)
+        _qerr = np.max(_dist / self.qdot_max) * 2
+        if _qerr > 0.01:
+            self.DebugMessage(f"Move to path -> JRBFPath ({_dist})")
+            self._last_status = self._JMove(_initial_q, vel_fac=self._default.PathApproachVelocityFactor, wait=0, added_trq=added_trq)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                self.WarningMessage("Robot did not move to path start")
+                return self._last_status
+
+        self.DebugMessage("JRBFPath started")
         if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("JRBFPath not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
@@ -2927,10 +2965,291 @@ class robot(rbs_object):
             self._last_status = self._loop_joint_traj(qi, qdoti, trq, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("JRBFPath finished", 2)
+        self.DebugMessage("JRBFPath finished")
         return self._last_status
 
-    # Task space motion
+    def JDMPPath(
+        self,
+        pathDMP: Dict[str, Any],
+        t: Optional[float] = None,
+        wait: Optional[float] = None,
+        added_trq: Optional[JointTorqueType] = None,
+        asynchronous: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> Union[int, Thread]:
+        """Execute a joint-space path represented by a DMP.
+
+        The DMP is integrated online, which allows its goal and canonical-phase
+        scaling to be changed during asynchronous execution with
+        :meth:`SetDMPGoal` and :meth:`SetDMPPhaseScaling`.
+
+        Parameters
+        ----------
+        pathDMP : Dict[str, Any]
+            Encoded joint-space DMP. Its ``y0``, ``goal``, and forcing weights
+            must describe ``nj`` joint variables.
+        t : float, optional
+            Execution duration in seconds. If omitted, use the encoded DMP
+            duration ``tau``.
+        wait : float, optional
+            Time to wait after the movement. If omitted, use
+            ``self._default.Wait``.
+        added_trq : JointTorqueType, optional
+            Additional joint torques applied during execution. If omitted, use
+            ``self._default.AddedTrq``.
+        asynchronous : bool, optional
+            If ``True``, execute in a background thread and return that thread.
+            Default is ``False``.
+        **kwargs : Any
+            Additional keyword arguments passed to :meth:`GoTo_q`.
+
+        Returns
+        -------
+        int or threading.Thread
+            Motion status code for blocking execution, or the worker thread for
+            asynchronous execution.
+
+        Notes
+        -----
+        If the current joint configuration is not at the DMP's initial point,
+        the robot first approaches ``y0`` using
+        ``self._default.PathApproachVelocityFactor``.
+
+        Generated samples are checked online. A joint-limit violation returns
+        :attr:`MotionResultCodes.JOINT_LIMITS`; a joint-velocity violation or
+        non-finite sample returns :attr:`MotionResultCodes.NOT_FEASIBLE`.
+        """
+        if not self._control_strategy.startswith("Joint"):
+            self.WarningMessage("Not in joint control mode - JDMPPath not executed")
+            return MotionResultCodes.WRONG_STRATEGY.value
+        if asynchronous is None:
+            asynchronous = False
+        if asynchronous:
+            thread = Thread(
+                target=self._JDMPPath,
+                args=(pathDMP, t),
+                kwargs={"wait": wait, "added_trq": added_trq, **kwargs},
+                daemon=True,
+            )
+            thread.start()
+            return thread
+        return self._JDMPPath(pathDMP, t, wait=wait, added_trq=added_trq, **kwargs)
+
+    def _JDMPPath(
+        self,
+        pathDMP: Dict[str, Any],
+        t: Optional[float] = None,
+        wait: Optional[float] = None,
+        added_trq: Optional[JointTorqueType] = None,
+        **kwargs: Any,
+    ) -> int:
+        """Execute a joint-space DMP in blocking mode.
+
+        Parameters
+        ----------
+        pathDMP : Dict[str, Any]
+            Encoded joint-space DMP parameter dictionary.
+        t : float, optional
+            Execution duration in seconds. If omitted, use ``pathDMP['tau']``.
+        wait : float, optional
+            Time to wait after execution. If omitted, use the configured
+            default.
+        added_trq : JointTorqueType, optional
+            Additional joint torques. If omitted, use the configured default.
+        **kwargs : Any
+            Additional keyword arguments passed to :meth:`GoTo_q`.
+
+        Returns
+        -------
+        int
+            Motion result code.
+
+        Raises
+        ------
+        TypeError
+            If ``pathDMP`` is not a dictionary or contains non-numeric values.
+        ValueError
+            If required parameters are missing, dimensions are incompatible,
+            timing or DMP parameters are invalid, or the initial/goal joint
+            configuration violates joint limits.
+        """
+        if not isinstance(pathDMP, dict):
+            raise TypeError("pathDMP must be a dictionary")
+
+        required = {"N", "a_z", "b_z", "a_x", "tau", "y0", "goal", "c", "sigma", "w"}
+        missing = sorted(required.difference(pathDMP))
+        if missing:
+            raise ValueError(f"Missing DMP parameters: {', '.join(missing)}")
+
+        try:
+            dmp = pathDMP.copy()
+            y0 = np.asarray(vector(dmp["y0"]), dtype=float)
+            goal = np.asarray(vector(dmp["goal"]), dtype=float)
+            dy0 = np.asarray(vector(dmp.get("dy0", np.zeros(self.nj))), dtype=float)
+            centers = np.asarray(dmp["c"], dtype=float).reshape(-1)
+            variances = np.asarray(dmp["sigma"], dtype=float).reshape(-1)
+            weights = np.asarray(dmp["w"], dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise TypeError("DMP parameters must contain numeric values") from exc
+
+        for name, value in (("y0", y0), ("goal", goal), ("dy0", dy0)):
+            if value.size != self.nj:
+                raise ValueError(f"DMP parameter {name} must contain {self.nj} values")
+
+        if centers.size == 0 or centers.size != variances.size:
+            raise ValueError("DMP centers and variances must be non-empty vectors of equal length")
+        if isinstance(dmp["N"], (bool, np.bool_)) or not isscalar(dmp["N"]):
+            raise TypeError("DMP parameter N must be an integer scalar")
+        basis_count = float(np.asarray(dmp["N"]).item())
+        if not np.isfinite(basis_count) or not basis_count.is_integer() or basis_count < 1:
+            raise ValueError("DMP parameter N must be a positive integer")
+        if int(basis_count) != centers.size:
+            raise ValueError(f"DMP parameter N must match the number of centers ({centers.size})")
+        dmp["N"] = int(basis_count)
+        if weights.ndim == 1 and self.nj == 1:
+            weights = weights[:, None]
+        if weights.shape == (self.nj, centers.size):
+            weights = weights.T
+        if weights.shape != (centers.size, self.nj):
+            raise ValueError(f"DMP weights must have shape ({centers.size}, {self.nj})")
+
+        finite_values = (y0, goal, dy0, centers, variances, weights)
+        if not all(np.all(np.isfinite(value)) for value in finite_values):
+            raise ValueError("DMP parameters must contain only finite values")
+        if np.any(variances <= 0):
+            raise ValueError("DMP variances must be greater than zero")
+
+        for name in ("a_z", "b_z", "a_x"):
+            if isinstance(dmp[name], (bool, np.bool_)) or not isscalar(dmp[name]):
+                raise TypeError(f"DMP parameter {name} must be a scalar")
+            value = float(np.asarray(dmp[name]).item())
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"DMP parameter {name} must be finite and greater than zero")
+            dmp[name] = value
+
+        duration = dmp["tau"] if t is None else t
+        if isinstance(duration, (bool, np.bool_)) or not isscalar(duration):
+            raise TypeError("Execution time must be a scalar")
+        duration = float(np.asarray(duration).item())
+        if not np.isfinite(duration) or duration <= 0:
+            raise ValueError("Execution time must be finite and greater than zero")
+        if self.CheckJointLimits(y0):
+            raise ValueError("DMP initial configuration violates joint limits")
+        if self.CheckJointLimits(goal):
+            raise ValueError("DMP goal configuration violates joint limits")
+
+        if wait is None:
+            wait = self._default.Wait
+        if isinstance(wait, (bool, np.bool_)) or not isscalar(wait):
+            raise TypeError("wait must be a scalar")
+        wait = float(np.asarray(wait).item())
+        if not np.isfinite(wait) or wait < 0:
+            raise ValueError("wait must be finite and non-negative")
+        if added_trq is None:
+            trq = np.asarray(self._default.AddedTrq, dtype=float)
+        else:
+            trq = np.asarray(vector(added_trq, dim=self.nj), dtype=float)
+        if trq.shape != (self.nj,) or not np.all(np.isfinite(trq)):
+            raise ValueError(f"added_trq must contain {self.nj} finite values")
+
+        sample_time = float(self.tsamp)
+        if not np.isfinite(sample_time) or sample_time <= 0:
+            raise ValueError("Robot sampling time must be finite and greater than zero")
+        dmp.update(
+            y0=y0.copy(),
+            goal=goal.copy(),
+            dy0=dy0.copy(),
+            c=centers,
+            sigma=variances,
+            w=weights,
+            tau=duration,
+            dt=sample_time,
+        )
+        xf = dmp.get("xf", np.exp(-dmp["a_x"] * (duration + dmp["dt"]) / duration))
+        if not isscalar(xf):
+            raise TypeError("DMP parameter xf must be a scalar")
+        xf = float(np.asarray(xf).item())
+        if not np.isfinite(xf) or not 0 < xf < 1:
+            raise ValueError("DMP parameter xf must be finite and between zero and one")
+        dmp["xf"] = xf
+
+        self.DMP = dmp
+        self.DMP["_space"] = "Joint"
+        self.SetDMPPhaseScaling(self.DMP.get("ps", 1.0))
+        self._last_status = MotionResultCodes.MOTION_SUCCESS.value
+
+        distance = np.abs(y0 - self.q_ref)
+        approach_time = np.max(distance / self.qdot_max) * 2
+        if approach_time > 0.01:
+            self.DebugMessage(f"Move to path -> JDMPPath ({distance})")
+            self._last_status = self._JMove(y0, vel_fac=self._default.PathApproachVelocityFactor, wait=0, added_trq=trq)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                self.WarningMessage("Robot did not move to path start")
+                return self._last_status
+
+        self.DebugMessage("JDMPPath started")
+        if not self._semaphore.acquire(blocking=False):
+            self.WarningMessage("JDMPPath not executed due to active threads!")
+            return MotionResultCodes.ACTIVE_THREADS.value
+        if not self.Start():
+            self._semaphore.release()
+            return MotionResultCodes.NOT_READY.value
+
+        self._command.mode = CommandModeCodes.JOINT_DMPPATH.value
+        self.DMP_state = {"y": y0.copy(), "z": dy0.copy(), "x": 1.0}
+        trajectory = []
+        self._joint_traj = trajectory
+        self._joint_traj_index = 0
+
+        try:
+            while self.DMP_state["x"] >= self.DMP["xf"]:
+                integrateStepDMP(self.DMP, self.DMP_state, self.DMP["ps"])
+                q = np.asarray(self.DMP_state["y"], dtype=float)
+                qdot = np.asarray(self.DMP_state["dy"], dtype=float)
+                trajectory.append(q.copy())
+                self._joint_traj_index = len(trajectory) - 1
+
+                if not np.all(np.isfinite(q)) or not np.all(np.isfinite(qdot)):
+                    self.WarningMessage("JDMPPath generated non-finite joint values")
+                    return MotionResultCodes.NOT_FEASIBLE.value
+                if self.CheckJointLimits(q):
+                    self.WarningMessage("JDMPPath aborted due to joint limits")
+                    return MotionResultCodes.JOINT_LIMITS.value
+                if np.any(np.abs(qdot) > self.qdot_max):
+                    self.WarningMessage("JDMPPath aborted due to joint velocity limits")
+                    return MotionResultCodes.NOT_FEASIBLE.value
+                if self._abort_motion:
+                    self.WarningMessage("Motion aborted by user")
+                    self.StopMotion()
+                    return MotionResultCodes.MOTION_ABORTED.value
+                if self._do_motion_check and self._motion_check_callback is not None:
+                    self._last_status = self._motion_check_callback(self)
+                    if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                        self.WarningMessage("Motion check stopped motion")
+                        self.StopMotion()
+                        return self._last_status
+
+                self._last_status = self.GoTo_q(q, qdot, trq, self.tsamp, **kwargs)
+                if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                    self.WarningMessage("Motion aborted")
+                    self.StopMotion()
+                    return self._last_status
+
+            self._last_status = self.GoTo_q(self.DMP_state["y"], np.zeros(self.nj), trq, self.tsamp, **kwargs)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                return self._last_status
+
+            start_wait = self.simtime()
+            while self.simtime() - start_wait < wait:
+                self.Update()
+                self._sleep(self.tsamp)
+            return self._last_status
+        finally:
+            self._joint_traj = np.asarray(trajectory)
+            self.Stop()
+            self.DebugMessage("JDMPPath finished")
+
+    # Task-space motion
     def GoTo_T(self, x: Union[Pose3DType, HomogeneousMatrixType], v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, **kwargs: Any) -> int:
         """
         Move the robot to the target pose and velocity in Cartesian space.
@@ -3049,7 +3368,7 @@ class robot(rbs_object):
         **kwargs: Any,
     ) -> int:
         """
-        Transforms Cartesian space trajectory to joiont space using inverse kinematics and then executes the trajectorj using `GoTo_qtraj`.
+        Transform a Cartesian-space trajectory into joint space using inverse kinematics, then execute it with `GoTo_qtraj`.
 
         Parameters
         ----------
@@ -3104,7 +3423,7 @@ class robot(rbs_object):
 
         Notes
         -----
-        The method uses inverse kinematics to plan the trajectory from Cartesian to joint space.
+        The method uses inverse kinematics to transform the trajectory from Cartesian space to joint space.
         Cartesian movement is converted to joint space via `IKin` and `IKinPath` methods.
         If Cartesian movement is not feasible, a warning message is raised.
         """
@@ -3153,7 +3472,7 @@ class robot(rbs_object):
         if Kns is None:
             Kns = self._default.Kns
 
-        self.Message("Cartesian motion -> joint motion transformation ...", 2)
+        self.DebugMessage("Cartesian motion -> joint motion transformation ...")
 
         N = len(t)
         q_init = self.GetJointPos(state=state)
@@ -3210,7 +3529,7 @@ class robot(rbs_object):
             _s[-1] = t[-1]
             qi = interpPath(_s, q_path, _time)
 
-        self.Message(f"Cartesian motion -> joint motion transformation: Done ({qi.shape[0]} points)", 2)
+        self.DebugMessage(f"Cartesian motion -> joint motion transformation: Done ({qi.shape[0]} points)")
 
         if self._last_status == MotionResultCodes.MOTION_SUCCESS.value:
             qi[-1, :] = q_path[-1, :]
@@ -3224,7 +3543,7 @@ class robot(rbs_object):
                         _time[i:] += (_time[i] - _time[i - 1]) * (_fac[i] - 1)
                 qdoti = gradientPath(qi, _time)
                 qdoti[-1, :] = qdoti[-1, :] * 0
-                self.Message(f"Execution time will be prolonged due to bounded joint velocities form {t[-1]:.1f}s to {_time[-1]:.1f}s.", 2)
+                self.DebugMessage(f"Execution time will be prolonged due to bounded joint velocities form {t[-1]:.1f}s to {_time[-1]:.1f}s.")
 
             _t_traj = self.simtime()
             self._last_status = self.GoTo_qtraj(qi, qdoti, np.zeros(qi.shape), _time)
@@ -3232,20 +3551,20 @@ class robot(rbs_object):
                 self.Update()
                 if self._do_motion_check:
                     while (self.simtime() - _t_traj) < (_time[-1] + wait):
-                        if self._abort:
+                        if self._abort_motion:
                             self.WarningMessage("Motion aborted by user")
                             self.StopMotion()
                             return MotionResultCodes.MOTION_ABORTED.value
                         elif self._do_motion_check and self._motion_check_callback is not None:
                             self._last_status = self._motion_check_callback(self)
-                            if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                                 self.WarningMessage("Motion aborted")
                                 self.StopMotion()
                                 self._command.mode = CommandModeCodes.ABORT.value
                             return self._last_status
                         elif (self._motion_error is not None) and (self._motion_error != 0):
                             self.WarningMessage("Motion aborted due to motion controller error")
-                            return self._motion_error
+                            return MotionResultCodes.MOTION_ABORTED.value
                         self._sleep(self.tsamp)
                         self.Update()
         else:
@@ -3255,7 +3574,7 @@ class robot(rbs_object):
 
     def SetUserNSTaskCallback(self, fun: Callable[..., Any]) -> None:
         """
-        Set the user callback function for null-space task.
+        Set the user callback function for the null-space task.
 
         Parameters
         ----------
@@ -3287,14 +3606,14 @@ class robot(rbs_object):
         Kp: Optional[float] = None,
         Kff: Optional[float] = None,
         Kns: Optional[float] = None,
-        vel_fac: Optional[float] = None,
+        vel_fac: float = 1,
         **kwargs: Any,
     ) -> int:
         """
         Kinematic controller for controlling robot end-effector in Cartesian space.
 
         This function uses inverse kinematics to move the robot's end-effector to a desired
-        position while managing joint space motion through various null-space control strategies.
+        position while managing joint-space motion through various null-space control strategies.
 
         Parameters
         ----------
@@ -3330,8 +3649,8 @@ class robot(rbs_object):
             Proportional gain for position control, by default None (using `self._default.Kp`).
         Kns : float, optional
             Null-space gain, by default None (using `self._default.Kns`).
-        vel_fac : float, optional
-            Velocity scaling factor for each joint, by default None.
+        vel_fac : float
+            Velocity scaling factor for each joint, by default 1.
         **kwargs : Any
             Additional keyword arguments for flexibility.
 
@@ -3347,8 +3666,8 @@ class robot(rbs_object):
 
         Notes
         -----
-        The method uses inverse kinematics to perform Cartesian motion to joint-space motion.
-        Different null-space tasks can be applied for optimization such as manipulability, joint limits, etc.
+        The method uses inverse kinematics to convert Cartesian motion into joint-space motion.
+        Available null-space optimization tasks include manipulability and joint-limit avoidance.
         """
         if v is None:
             rv = np.zeros(6)
@@ -3402,10 +3721,9 @@ class robot(rbs_object):
             Kns = self._default.Kns
 
         if vel_fac is None:
-            vel_fac = self._default.VelocityScaling
+            vel_fac = 1
         elif not isscalar(vel_fac):
             vel_fac = vector(vel_fac, dim=self.nj)
-        _vel = self.qdot_max * vel_fac
         _vel = self.qdot_max * vel_fac
 
         tx = self.simtime()
@@ -3434,7 +3752,7 @@ class robot(rbs_object):
         if check_option(null_space_task, "None"):
             self._command.mode = CommandModeCodes.CARTESIAN_NONE.value
         elif check_option(null_space_task, "Manipulability"):
-            self._command.mode = CommandModeCodes.CARTESIAN_MANIPULABILITY.value
+            self._command.mode = CommandModeCodes.CARTESIAN_MANUPULABILITY.value
         elif check_option(null_space_task, "JointLimits"):
             self._command.mode = CommandModeCodes.CARTESIAN_JOINTLIMITS.value
             q_opt = (self.q_max + self.q_min) / 2
@@ -3540,6 +3858,9 @@ class robot(rbs_object):
                 if _fac > 1:
                     uNS = uNS / _fac
             u = uq + uNS
+            self._command.uq = uq
+            self._command.uNS = uNS
+            u = np.clip(u, -self.qdot_max, self.qdot_max)
             rq = qq + u * self.tsamp
             if self.CheckJointLimits(rq):
                 self._command.mode = imode
@@ -3549,7 +3870,9 @@ class robot(rbs_object):
                 return MotionResultCodes.JOINT_LIMITS.value
 
             self._last_status = self.GoTo_q(rq, u, trq, self.tsamp, **kwargs)
-            if self.simtime() - tx > timeout or (np.linalg.norm(ep) < pos_err and np.linalg.norm(eR) < ori_err):
+            epn = np.linalg.norm(ep[Sind[Sind < 3]])
+            eRn = np.linalg.norm(eR[Sind[Sind >= 3] - 3])
+            if self.simtime() - tx > timeout or (epn < pos_err and eRn < ori_err):
                 self._command.mode = imode
                 return self._last_status
 
@@ -3577,7 +3900,7 @@ class robot(rbs_object):
         **kwargs: Any,
     ) -> int:
         """
-        Transforms Cartesian space trajectory to joiont space using inverse kinematics and then check if feasible.
+        Transform a Cartesian-space trajectory into joint space using inverse kinematics, then check its feasibility.
 
         Parameters
         ----------
@@ -3637,7 +3960,7 @@ class robot(rbs_object):
 
         Notes
         -----
-        The method uses inverse kinematics to plan the trajectory from Cartesian to joint space.
+        The method uses inverse kinematics to transform the trajectory from Cartesian space to joint space.
         Cartesian movement is converted to joint space via `IKin` and `IKinPath` methods.
         If Cartesian movement is not feasible, a warning message is raised.
         """
@@ -3755,7 +4078,7 @@ class robot(rbs_object):
 
     def _loop_cartesian_traj(self, xi: Union[Poses3DType, HomogeneousMatricesType], vi: Velocities3DType, FT: Optional[WrenchType], time: TimesType, wait: float = 0, check_feasibility: bool = False, **kwargs: Any) -> int:
         """
-        Executes a Cartesian trajectory for the robot's end-effector.
+        Execute a Cartesian trajectory for the robot's end-effector.
 
         This function controls the robot to follow a given Cartesian trajectory in terms of
         position, velocity, and force/torque while checking for motion errors, abort conditions,
@@ -3774,7 +4097,7 @@ class robot(rbs_object):
         wait : float, optional
             The wait time after motion completion, by default 0.
         check_feasibility : bool, optional
-            Whether to check the feasibility of the trajectory (joint limits), by default False.
+            Whether to check trajectory feasibility, including joint limits. The default is `False`.
         **kwargs : Any
             Additional keyword arguments passed to the control methods.
 
@@ -3790,7 +4113,7 @@ class robot(rbs_object):
 
         Notes
         -----
-        The function supports both joint-based and Cartesian-based control strategies for the robot's motion.
+        The function supports both joint-space and Cartesian-space motion-control strategies.
         It will continuously monitor the motion status, abort conditions, and motion errors.
         """
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
@@ -3803,32 +4126,34 @@ class robot(rbs_object):
             elif new_time is not None and new_time[-1] > time[-1]:
                 _time = np.arange(0.0, new_time[-1] + self.tsamp, self.tsamp)
                 _time[-1] = new_time[-1]
-                self.Message(f"Execution time will be prolonged due to bounded joint velocities form {time[-1]:.1f}s to {_time[-1]:.1f}s.", 2)
+                self.DebugMessage(f"Execution time will be prolonged due to bounded joint velocities form {time[-1]:.1f}s to {_time[-1]:.1f}s.")
                 _xi = interpCartesianPath(new_time, xi, _time)
                 xi = _xi.copy()
                 vi = gradientCartesianPath(xi, _time)
                 time = _time.copy()
 
+        self._cartesian_traj = xi
         if self._control_strategy in ["JointPositionTrajectory"]:
-            # Joint Position Trajectory control strategy
+            # Joint-position trajectory control strategy
             self._last_status = self.GoTo_JT(xi, time, wait=wait, **kwargs)
         else:
-            # Cartesian-based control strategy
-            for xt, vt in zip(xi, vi):
-                if self._abort:
+            # Cartesian-space control strategy
+            for ii, (xt, vt) in enumerate(zip(xi, vi)):
+                self._cartesian_traj_index = ii
+                if self._abort_motion:
                     self.WarningMessage("Motion aborted by user")
                     self.StopMotion()
                     return MotionResultCodes.MOTION_ABORTED.value
                 elif self._do_motion_check and self._motion_check_callback is not None:
                     self._last_status = self._motion_check_callback(self)
-                    if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                    if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                         self._command.qdot = np.zeros(self.nj)
                         self._command.v = np.zeros(6)
                         self.WarningMessage("Motion check stopped motion")
                         self.StopMotion()
                         return self._last_status
                 self._last_status = self.GoTo_T(xt, vt, FT, wait=self.tsamp, **kwargs)
-                if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                     self.WarningMessage("Motion aborted")
                     self.StopMotion()
                     return self._last_status
@@ -3842,14 +4167,15 @@ class robot(rbs_object):
                 self._sleep(self.tsamp)
 
             # Update joint space values if not updated in GoTo_T
-            _max_err = np.ones(6)
-            _max_err[:3] = self._default.PosErr
-            _max_err[3:] = self._default.OriErr
-            if np.any(abs(xerr(self._command.x, self.Kinmodel(self._command.q)[0])) > _max_err):
-                _qx, _stat = self.IKin(self.x_ref, self.q, Kp=10)
-                if _stat == MotionResultCodes.MOTION_SUCCESS.value:
-                    self._command.q = _qx
-                self._command.qdot = np.zeros(self.nj)
+            if self._control_strategy.startswith("Cartesian"):
+                _max_err = np.ones(6)
+                _max_err[:3] = self._default.PosErr
+                _max_err[3:] = self._default.OriErr
+                if np.any(abs(xerr(self._command.x, self.Kinmodel(self._command.q)[0])) > _max_err):
+                    _qx, _stat = self.IKin(self.x_ref, self.q, Kp=10)
+                    if _stat == MotionResultCodes.MOTION_SUCCESS.value:
+                        self._command.q = _qx
+                    self._command.qdot = np.zeros(self.nj)
 
         return self._last_status
 
@@ -3871,9 +4197,9 @@ class robot(rbs_object):
         **kwargs: Any,
     ) -> int:
         """
-        Executes a Cartesian move with specified target position, velocity, and trajectory.
+        Execute a Cartesian move with the specified target pose, velocity, and trajectory profile.
 
-        The robot moves its end-effector to a target position with optional velocity, trajectory type,
+        The robot moves its end-effector to a target pose with an optional velocity, trajectory type,
         and additional force/torque settings.
 
         Parameters
@@ -3916,11 +4242,16 @@ class robot(rbs_object):
         ------
         ValueError
             If an unsupported task space or parameter shape is provided.
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
         if asynchronous is None:
             asynchronous = False
         if asynchronous:
-            self.Message("ASYNC CMove", 2)
+            self.DebugMessage("ASYNC CMove")
             _th = Thread(
                 target=self._CMove,
                 args=(x,),
@@ -4059,18 +4390,17 @@ class robot(rbs_object):
         kwargs.setdefault("task_space", task_space)
         rx = np.array(t2x(rT))
 
-        dist = xerr(rx, self._command.x)
+        dist = xerr(rx, self.GetPose(state="Commanded", task_space=task_space))
         if np.linalg.norm(dist[:3]) < min_pos_dist and np.linalg.norm(dist[3:]) < min_ori_dist:
-            self.Message("CMove not executed - close to target", 2)
+            self.DebugMessage("CMove not executed - close to target")
             return MotionResultCodes.CLOSE_TO_TARGET.value
 
         if t is not None:
             if not isscalar(t) or t <= 0:
                 raise ValueError("Time must be non-negative scalar")
             elif t <= 10 * self.tsamp:
-                t = None
+                t = 10 * self.tsamp
         if t is None:
-            _time = np.arange(0.0, 1 + self.tsamp, self.tsamp)
             if vel is None:
                 if vel_fac is None:
                     vel_fac = self._default.VelocityScaling
@@ -4079,56 +4409,45 @@ class robot(rbs_object):
                 elif not isscalar(vel_fac):
                     vel_fac = vector(vel_fac, dim=6)
                 _vel = self.v_max * vel_fac
-                self.Message(f"CMove started: {rx} with velocity {100 * np.max(_vel / self.v_max):.1f}%", 2)
+                self.DebugMessage(f"CMove started: {rx} with velocity {100 * np.max(_vel / self.v_max):.1f}%")
             else:
                 if isscalar(vel):
-                    # _vel = np.ones(6) * vel
-                    _vel = np.concatenate((normalize(dist[:3]) * vel, self.v_max[3:]))
-                    self.Message(f"CMove started: {rx} in {task_space} space  with velocity {vel:.1f}m/s", 2)
+                    _vel = np.ones(6) * vel
+                    self.DebugMessage(f"CMove started: {rx} in {task_space} space  with velocity {vel:.1f}m/s")
                 elif isvector(vel, dim=2):
-                    # _vel = np.concatenate((vel[0] * np.ones(3), vel[1] * np.ones(3)))
-                    _norm = np.linalg.norm(dist[:3])
-                    if _norm < 1e-3:
-                        _dp = np.ones(3)
-                    else:
-                        _dp = dist[:3] / _norm
-                    _norm = np.linalg.norm(dist[3:])
-                    if _norm < 1e-3:
-                        _dr = np.ones(3)
-                    else:
-                        _dr = dist[3:] / _norm
-                    _vel = np.concatenate((_dp * vel[0], _dr * vel[1]))
-                    self.Message(f"CMove started: {rx} in {task_space} space with velocity {vel[0]:.1f}m/s and {vel[1]:.1f}rd/s ", 2)
+                    _vel = np.concatenate((np.ones(3) * vel[0], np.ones(3) * vel[1]))
+                    self.DebugMessage(f"CMove started: {rx} in {task_space} space with velocity {vel[0]:.1f}m/s and {vel[1]:.1f}rd/s ")
                 else:
                     _vel = vector(vel, dim=6)
-                    self.Message(f"CMove started: {rx} in {task_space} space with velocity {100 * np.max(_vel / self.v_max):.1f}%", 2)
+                    self.DebugMessage(f"CMove started: {rx} in {task_space} space with velocity {100 * np.max(_vel / self.v_max):.1f}%")
             _vel = np.clip(np.abs(_vel), 0, self.v_max)
-            _vel[np.where(_vel < 1e-3)[0]] = np.inf
+            _vel = np.where(_vel < 1e-3, np.inf, _vel)
+            _tdist = max(np.max(np.abs(dist) / _vel), 10 * self.tsamp)
+            _time = np.arange(0.0, _tdist + self.tsamp, self.tsamp)
         else:
             _time = np.arange(0.0, t + self.tsamp, self.tsamp)
             _vel = self.v_max
-            self.Message(f"CMove started: {rx} in {task_space} space in {_time[-1]:.1f}s", 2)
+            self.DebugMessage(f"CMove started: {rx} in {task_space} space in {_time[-1]:.1f}s")
 
         x0 = self.GetPose(state=state, task_space=task_space, kinematics=kwargs["kinematics"])
         if check_option(traj, "Jerk"):
-            v_max = kwargs.get('v_max', _vel)
-            a_max = kwargs.get('a_max', self._default.TaskAcceleration)
-            jerk_max = kwargs.get('jerk_max', self._default.TaskJerk)
+            v_max = kwargs.get("v_max", _vel)
+            a_max = kwargs.get("a_max", self._default.TaskAcceleration)
+            jerk_max = kwargs.get("jerk_max", self._default.TaskJerk)
+            xi, vi, _ = ctraj(x0, rx, _time, traj=traj, short=short, v_max=v_max, a_max=a_max, jerk_max=jerk_max)
             if t is None:
-                xi, vi, _ = ctraj(x0, rx, [0, self.tsamp], traj=traj, short=short, v_max=v_max, a_max=a_max, jerk_max=jerk_max)
                 _time = np.arange(xi.shape[0]) * self.tsamp
             else:
-                xi, vi, _ = ctraj(x0, rx, _time, traj=traj, short=short, v_max=v_max, a_max=a_max, jerk_max=jerk_max)
                 if xi.shape[0] > _time.shape[0]:
                     _time = np.arange(xi.shape[0]) * self.tsamp
-                    self.Message(f"Execution time will be prolonged due to bounded task velocities or accelerations from {t:.1f}s to {_time[-1]:.1f}s.", 2)
+                    self.DebugMessage(f"Execution time will be prolonged due to bounded task velocities or accelerations from {t:.1f}s to {_time[-1]:.1f}s.")
         else:
             xi, vi, _ = ctraj(x0, rx, _time, traj=traj, short=short)
             _fac = np.max(np.max(np.abs(vi), axis=0) / _vel)
             if (_fac > 1) or (t is None):
                 _tend = max(_time[-1] * _fac, 0.5) + self.tsamp
                 if _tend > _time[-1]:
-                    self.Message(f"Execution time will be prolonged due to bounded task velocities form {_time[-1]:.1f}s to {_tend:.1f}s.", 2)
+                    self.DebugMessage(f"Execution time will be prolonged due to bounded task velocities form {_time[-1]:.1f}s to {_tend:.1f}s.")
                 _time = np.arange(0.0, _tend, self.tsamp)
                 xi, vi, _ = ctraj(x0, rx, _time, traj=traj, short=short)
 
@@ -4144,7 +4463,7 @@ class robot(rbs_object):
         self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("CMove finished", 2)
+        self.DebugMessage("CMove finished")
         return self._last_status
 
     def CMoveFor(
@@ -4198,6 +4517,11 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
         if task_space is None:
             task_space = self._default.TaskSpace
@@ -4225,7 +4549,7 @@ class robot(rbs_object):
             else:
                 raise ValueError(f"Parameter shape {dx.shape} not supported")
         rx = t2x(rT)
-        self.Message("CMoveFor -> CMove", 2)
+        self.DebugMessage("CMoveFor -> CMove")
         self._last_status = self.CMove(rx, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space=task_space, added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -4283,6 +4607,11 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
         if task_space is None:
             task_space = self._default.TaskSpace
@@ -4296,7 +4625,7 @@ class robot(rbs_object):
         else:
             raise ValueError(f"Parameter shape {x.shape} not supported")
         rx[:3] += dx
-        self.Message("CApproach -> CMove", 2)
+        self.DebugMessage("CApproach -> CMove")
         self._last_status = self.CMove(rx, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space=task_space, added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -4348,8 +4677,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("CLine -> CMove", 2)
+        self.DebugMessage("CLine -> CMove")
         self._last_status = self.CMove(x, t=t, vel=vel, vel_fac=vel_fac, traj="Trap", short=short, wait=wait, task_space=task_space, added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -4401,8 +4735,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("CLineFor -> CMoveFor", 2)
+        self.DebugMessage("CLineFor -> CMoveFor")
         self._last_status = self.CMoveFor(dx, t=t, vel=vel, vel_fac=vel_fac, traj="Trap", short=short, wait=wait, task_space=task_space, added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -4460,11 +4799,16 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
         if asynchronous is None:
             asynchronous = False
         if asynchronous:
-            self.Message("ASYNC CArc", 2)
+            self.DebugMessage("ASYNC CArc")
             _th = Thread(
                 target=self._CArc,
                 args=(x, pC),
@@ -4592,9 +4936,8 @@ class robot(rbs_object):
             if not isscalar(t) or t <= 0:
                 raise ValueError("Time must be non-negative scalar")
             elif t <= 10 * self.tsamp:
-                t = None
+                t = 10 * self.tsamp
         if t is None:
-            _time = np.arange(0.0, 1 + self.tsamp, self.tsamp)
             if vel is None:
                 if vel_fac is None:
                     vel_fac = self._default.VelocityScaling
@@ -4611,18 +4954,20 @@ class robot(rbs_object):
                 else:
                     _vel = vector(vel, dim=6)
             _vel = np.clip(np.abs(_vel), 0, self.v_max)
-            self.Message(f"CArc started: {rx}/{rpC} in {task_space} with velocity {100 * np.max(_vel / self.v_max):.1f}%", 2)
+            _vel = np.where(_vel < 1e-3, np.inf, _vel)
+            _time = np.arange(0.0, 1 + self.tsamp, self.tsamp)
+            self.DebugMessage(f"CArc started: {rx}/{rpC} in {task_space} with velocity {100 * np.max(_vel / self.v_max):.1f}%")
         else:
             _time = np.arange(0.0, t + self.tsamp, self.tsamp)
             _vel = self.v_max
-            self.Message(f"CArc started: {rx}/{rpC} in {task_space} in {_time[-1]:.1f}s", 2)
+            self.DebugMessage(f"CArc started: {rx}/{rpC} in {task_space} in {_time[-1]:.1f}s")
 
         x0 = self.GetPose(state=state, task_space=task_space, kinematics=kwargs["kinematics"])
         xi, vi, _ = carctraj(x0, rx, rpC, _time, traj=traj, short=short)
         _fac = np.max(np.max(np.abs(vi), axis=0) / _vel)
         if (_fac > 1) or (t is None):
             _tend = max(_time[-1] * _fac, 0.5) + self.tsamp
-            self.Message(f"Execution time will be prolonged due to bounded task velocities form {_time[-1]:.1f}s to {_tend:.1f}s.", 2)
+            self.DebugMessage(f"Execution time will be prolonged due to bounded task velocities form {_time[-1]:.1f}s to {_tend:.1f}s.")
             _time = np.arange(0.0, _tend, self.tsamp)
             xi, vi, _ = carctraj(x0, rx, rpC, _time, traj=traj, short=short)
 
@@ -4638,7 +4983,7 @@ class robot(rbs_object):
         self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("CArc finished", 2)
+        self.DebugMessage("CArc finished")
         return self._last_status
 
     def CPath(
@@ -4680,11 +5025,16 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
         if asynchronous is None:
             asynchronous = False
         if asynchronous:
-            self.Message("ASYNC CPath", 2)
+            self.DebugMessage("ASYNC CPath")
             _th = Thread(
                 target=self._CPath,
                 args=(path, t),
@@ -4763,7 +5113,7 @@ class robot(rbs_object):
         if _fac > 1:
             _s = np.linspace(0.0, t * _fac, N)
             _time = np.arange(0.0, t * _fac + self.tsamp, self.tsamp)
-            self.Message(f"Execution time will be prolonged due to bounded task velocities form {t:.1f}s to {_time[-1]:.1f}s.", 2)
+            self.DebugMessage(f"Execution time will be prolonged due to bounded task velocities form {t:.1f}s to {_time[-1]:.1f}s.")
             xi = interpCartesianPath(_s, path, _time)
             vi = gradientCartesianPath(xi, _time)
         N = _time.size
@@ -4772,13 +5122,13 @@ class robot(rbs_object):
         _dist = xerr(path[0, :], rx_init)
         xe = np.amax(np.abs(_dist) / self.v_max) * 2
         if xe > 0.02:
-            self.Message(f"Move to path -> CMove ({_dist})", 2)
-            self._last_status = self._CMove(path[0], max(xe, 0.2), traj="Poly", shape=True, wait=0, added_FT=FT, **kwargs)
-            if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+            self.DebugMessage(f"Move to path -> CMove ({_dist})")
+            self._last_status = self._CMove(path[0], vel_fac=self._default.PathApproachVelocityFactor, traj="Poly", shape=True, wait=0, added_FT=FT, **kwargs)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                 self.WarningMessage("Robot did not move to path start")
                 return self._last_status
 
-        self.Message(f"CPath started: {path.shape[0]} points in {np.max(t)}s", 2)
+        self.DebugMessage(f"CPath started: {path.shape[0]} points in {np.max(t)}s")
         if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("CPath not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
@@ -4789,7 +5139,7 @@ class robot(rbs_object):
 
         self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
-        self.Message("CPath finished", 2)
+        self.DebugMessage("CPath finished")
         self.Stop()
         return self._last_status
 
@@ -4835,11 +5185,16 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
         if asynchronous is None:
             asynchronous = False
         if asynchronous:
-            self.Message("ASYNC CRBFPath", 2)
+            self.DebugMessage("ASYNC CRBFPath")
             _th = Thread(
                 target=self._CRBFPath,
                 args=(pathRBF, t),
@@ -4914,7 +5269,7 @@ class robot(rbs_object):
             _fac = np.max(np.max(np.abs(pdi), axis=0) / self.v_max[:3])
             if _fac > 1:
                 _time = np.arange(0.0, t * _fac + self.tsamp, self.tsamp)
-                self.Message(f"Execution time will be prolonged due to bounded task velocities form {t:.1f}s to {_time[-1]:.1f}s.", 2)
+                self.DebugMessage(f"Execution time will be prolonged due to bounded task velocities form {t:.1f}s to {_time[-1]:.1f}s.")
                 _n = len(_time)
                 _s = np.linspace(pathRBF["c"][0], pathRBF["c"][-1], _n)
                 xi = decodeRBF(_s, pathRBF)
@@ -4926,7 +5281,7 @@ class robot(rbs_object):
             _fac = np.max(np.max(np.abs(vi), axis=0) / self.v_max)
             if _fac > 1:
                 _time = np.arange(0.0, t * _fac + self.tsamp, self.tsamp)
-                self.Message(f"Execution time will be prolonged due to bounded task velocities form {t:.1f}s to {_time[-1]:.1f}s.", 2)
+                self.DebugMessage(f"Execution time will be prolonged due to bounded task velocities form {t:.1f}s to {_time[-1]:.1f}s.")
                 _n = len(_time)
                 _s = np.linspace(pathRBF["c"][0], pathRBF["c"][-1], _n)
                 xi = decodeCartesianRBF(_s, pathRBF)
@@ -4942,13 +5297,13 @@ class robot(rbs_object):
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
         xe = np.amax(np.abs(self.TaskDistance(_initial_x)) / self.v_max) * 2
         if xe > 0.02:
-            self.Message("Move to path -> CMove", 2)
-            self._last_status = self._CMove(_initial_x, max(xe, 0.2), traj="Poly", short=True, wait=0, added_FT=FT, **kwargs)
-            if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+            self.DebugMessage("Move to path -> CMove")
+            self._last_status = self._CMove(_initial_x, vel_fac=self._default.PathApproachVelocityFactor, traj="Poly", short=True, wait=0, added_FT=FT, **kwargs)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                 self.WarningMessage("Robot did not move to path start")
                 return self._last_status
 
-        self.Message("CRBFPath started", 2)
+        self.DebugMessage("CRBFPath started")
         if not self._semaphore.acquire(blocking=False):
             self.WarningMessage("CRBFPath not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
@@ -4963,8 +5318,427 @@ class robot(rbs_object):
             self._last_status = self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("CRBFPath finished", 2)
+        self.DebugMessage("CRBFPath finished")
         return self._last_status
+
+    def CDMPPath(
+        self,
+        pathDMP: Dict[str, Any],
+        t: Optional[float] = None,
+        wait: Optional[float] = None,
+        task_space: str = None,
+        added_FT: Optional[WrenchType] = None,
+        state: str = "Commanded",
+        asynchronous: Optional[bool] = None,
+        **kwargs: Any,
+    ) -> int:
+        """Execute a Cartesian-space path represented by a DMP.
+
+        The DMP is integrated online, which allows its goal and canonical-phase
+        scaling to be changed during asynchronous execution with
+        :meth:`SetDMPGoal` and :meth:`SetDMPPhaseScaling`.
+
+        Parameters
+        ----------
+        pathDMP : Dict[str, Any]
+            Encoded Cartesian DMP. Its ``y0`` and ``goal`` entries must be poses
+            ``[x, y, z, qw, qx, qy, qz]`` and its forcing weights must describe
+            three translational and three rotational dimensions.
+        t : float, optional
+            Positive execution duration in seconds. If omitted, use the encoded
+            DMP duration ``tau``.
+        wait : float, optional
+            Time to wait after each generated command. If omitted, use
+            ``self._default.Wait``.
+        task_space : str, optional
+            Coordinate frame in which the generated Cartesian poses are
+            interpreted. If omitted, use ``self._default.TaskSpace``.
+        added_FT : WrenchType, optional
+            Additional Cartesian wrench applied during execution. If omitted,
+            use ``self._default.AddedFT``.
+        state : str, optional
+            Robot state selector, ``"Commanded"`` or ``"Actual"``. Default is
+            ``"Commanded"``.
+        asynchronous : bool, optional
+            If ``True``, execute in a background thread and return that thread.
+            Default is ``False``.
+        **kwargs : Any
+            Additional kinematic-controller and motion options passed to
+            :meth:`GoTo_T`.
+
+        Returns
+        -------
+        int or threading.Thread
+            Motion status code for blocking execution, or the worker thread for
+            asynchronous execution.
+
+        Notes
+        -----
+        If the current end-effector pose is not at the DMP's initial pose, the
+        robot first approaches ``y0`` using
+        ``self._default.PathApproachVelocityFactor``.
+
+        For a redundant robot using a joint-space control strategy, Cartesian
+        samples are resolved through :meth:`GoTo_TC`; its redundancy-resolution
+        options can be supplied through ``kwargs``.
+
+        Generated samples are checked online. A task-velocity violation or an
+        invalid/non-finite Cartesian sample returns
+        :attr:`MotionResultCodes.NOT_FEASIBLE`.
+        """
+        if asynchronous is None:
+            asynchronous = False
+        if asynchronous:
+            self.DebugMessage("ASYNC CDMPPath")
+            _th = Thread(
+                target=self._CDMPPath,
+                args=(pathDMP, t),
+                kwargs={"wait": wait, "task_space": task_space, "added_FT": added_FT, "state": state, **kwargs},
+                daemon=True,
+            )
+            _th.start()
+            return _th
+        else:
+            return self._CDMPPath(pathDMP, t, wait=wait, task_space=task_space, added_FT=added_FT, state=state, **kwargs)
+
+    def _CDMPPath(
+        self,
+        pathDMP: Dict[str, Any],
+        t: Optional[float] = None,
+        wait: Optional[float] = None,
+        task_space: str = None,
+        added_FT: Optional[WrenchType] = None,
+        state: str = "Commanded",
+        **kwargs: Any,
+    ) -> int:
+        """Execute a Cartesian-space DMP in blocking mode.
+
+        Parameters
+        ----------
+        pathDMP : Dict[str, Any]
+            Encoded Cartesian DMP parameter dictionary. Initial and goal poses
+            must contain seven values, while velocity states and forcing terms
+            contain six Cartesian components.
+        t : float, optional
+            Positive execution duration in seconds. If omitted, use
+            ``pathDMP['tau']``.
+        wait : float, optional
+            Time to wait after each generated command. If omitted, use the
+            configured default.
+        task_space : str, optional
+            Coordinate frame of the generated poses. If omitted, use the
+            configured default task space.
+        added_FT : WrenchType, optional
+            Additional Cartesian wrench. If omitted, use the configured
+            default wrench.
+        state : str, optional
+            Robot state selector, ``"Commanded"`` or ``"Actual"``. Default is
+            ``"Commanded"``.
+        **kwargs : Any
+            Additional keyword arguments passed to :meth:`GoTo_T` and to the
+            path-approach motion.
+
+        Returns
+        -------
+        int
+            Motion result code.
+
+        Raises
+        ------
+        TypeError
+            If ``pathDMP`` is not a dictionary or a parameter has an unsupported
+            type.
+        ValueError
+            If required parameters are missing, dimensions are incompatible,
+            or timing, quaternion, phase-scaling, or wrench values are invalid.
+
+        Notes
+        -----
+        The method stores working copies in ``self.DMP`` and ``self.DMP_state``
+        so :meth:`SetDMPGoal` and :meth:`SetDMPPhaseScaling` can update an
+        asynchronously running motion. Generated poses are retained in
+        ``self._cartesian_traj`` with the latest index in
+        ``self._cartesian_traj_index``.
+        """
+        if not isinstance(pathDMP, dict):
+            raise TypeError("pathDMP must be a dictionary")
+
+        required = {"N", "a_z", "b_z", "a_x", "tau", "y0", "goal", "c", "sigma", "w"}
+        missing = sorted(required.difference(pathDMP))
+        if missing:
+            raise ValueError(f"Missing DMP parameters: {', '.join(missing)}")
+
+        try:
+            dmp = pathDMP.copy()
+            y0 = np.asarray(vector(dmp["y0"]), dtype=float).copy()
+            goal = np.asarray(vector(dmp["goal"]), dtype=float).copy()
+            dy0 = np.asarray(vector(dmp.get("dy0", np.zeros(6))), dtype=float).copy()
+            centers = np.asarray(dmp["c"], dtype=float).reshape(-1)
+            variances = np.asarray(dmp["sigma"], dtype=float).reshape(-1)
+            weights = np.asarray(dmp["w"], dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise TypeError("DMP parameters must contain numeric values") from exc
+
+        for name, value, size in (("y0", y0, 7), ("goal", goal, 7), ("dy0", dy0, 6)):
+            if value.size != size:
+                raise ValueError(f"DMP parameter {name} must contain {size} values")
+        for name, pose in (("y0", y0), ("goal", goal)):
+            quaternion_norm = np.linalg.norm(pose[3:])
+            if not np.isfinite(quaternion_norm) or quaternion_norm <= np.finfo(float).eps:
+                raise ValueError(f"DMP parameter {name} must contain a valid quaternion")
+            pose[3:] /= quaternion_norm
+
+        if centers.size == 0 or centers.size != variances.size:
+            raise ValueError("DMP centers and variances must be non-empty vectors of equal length")
+        if isinstance(dmp["N"], (bool, np.bool_)) or not isscalar(dmp["N"]):
+            raise TypeError("DMP parameter N must be an integer scalar")
+        basis_count = float(np.asarray(dmp["N"]).item())
+        if not np.isfinite(basis_count) or not basis_count.is_integer() or basis_count < 1:
+            raise ValueError("DMP parameter N must be a positive integer")
+        if int(basis_count) != centers.size:
+            raise ValueError(f"DMP parameter N must match the number of centers ({centers.size})")
+        dmp["N"] = int(basis_count)
+        if weights.shape == (6, centers.size):
+            weights = weights.T
+        if weights.shape != (centers.size, 6):
+            raise ValueError(f"DMP weights must have shape ({centers.size}, 6)")
+
+        finite_values = (y0, goal, dy0, centers, variances, weights)
+        if not all(np.all(np.isfinite(value)) for value in finite_values):
+            raise ValueError("DMP parameters must contain only finite values")
+        if np.any(variances <= 0):
+            raise ValueError("DMP variances must be greater than zero")
+
+        for name in ("a_z", "b_z", "a_x"):
+            if isinstance(dmp[name], (bool, np.bool_)) or not isscalar(dmp[name]):
+                raise TypeError(f"DMP parameter {name} must be a scalar")
+            value = float(np.asarray(dmp[name]).item())
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"DMP parameter {name} must be finite and greater than zero")
+            dmp[name] = value
+
+        duration = dmp["tau"] if t is None else t
+        if isinstance(duration, (bool, np.bool_)) or not isscalar(duration):
+            raise TypeError("Execution time must be a scalar")
+        duration = float(np.asarray(duration).item())
+        if not np.isfinite(duration) or duration <= 0:
+            raise ValueError("Execution time must be finite and greater than zero")
+        if wait is None:
+            wait = self._default.Wait
+        if isinstance(wait, (bool, np.bool_)) or not isscalar(wait):
+            raise TypeError("wait must be a scalar")
+        wait = float(np.asarray(wait).item())
+        if not np.isfinite(wait) or wait < 0:
+            raise ValueError("wait must be finite and non-negative")
+
+        if task_space is None:
+            task_space = self._default.TaskSpace
+        if not isinstance(task_space, str):
+            raise TypeError("task_space must be a string")
+        if not isinstance(state, str):
+            raise TypeError("state must be a string")
+        if not (check_option(state, "Commanded") or check_option(state, "Actual")):
+            raise ValueError("state must be 'Commanded' or 'Actual'")
+        if added_FT is None:
+            FT = np.asarray(self._default.AddedFT, dtype=float)
+        else:
+            FT = np.asarray(vector(added_FT, dim=6), dtype=float)
+        if FT.shape != (6,) or not np.all(np.isfinite(FT)):
+            raise ValueError("added_FT must contain 6 finite values")
+
+        sample_time = float(self.tsamp)
+        if not np.isfinite(sample_time) or sample_time <= 0:
+            raise ValueError("Robot sampling time must be finite and greater than zero")
+        dmp.update(
+            y0=y0.copy(),
+            goal=goal.copy(),
+            dy0=dy0.copy(),
+            c=centers,
+            sigma=variances,
+            w=weights,
+            tau=duration,
+            dt=sample_time,
+        )
+        xf = dmp.get("xf", np.exp(-dmp["a_x"] * (duration + sample_time) / duration))
+        if not isscalar(xf):
+            raise TypeError("DMP parameter xf must be a scalar")
+        xf = float(np.asarray(xf).item())
+        if not np.isfinite(xf) or not 0 < xf < 1:
+            raise ValueError("DMP parameter xf must be finite and between zero and one")
+        dmp["xf"] = xf
+
+        self.DMP = dmp
+        self.DMP["_space"] = "Cartesian"
+        self.SetDMPPhaseScaling(self.DMP.get("ps", 1.0))
+        kwargs.setdefault("kinematics", self._default.Kinematics)
+        kwargs.setdefault("task_space", task_space)
+        self._last_status = MotionResultCodes.MOTION_SUCCESS.value
+
+        initial_x = self.DMP["y0"]
+        approach_time = np.amax(np.abs(self.TaskDistance(initial_x)) / self.v_max) * 2
+        if approach_time > 0.02:
+            self.DebugMessage("Move to path -> CMove")
+            self._last_status = self._CMove(initial_x, vel_fac=self._default.PathApproachVelocityFactor, traj="Poly", short=True, wait=0, added_FT=FT, **kwargs)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                self.WarningMessage("Robot did not move to path start")
+                return self._last_status
+
+        self.DebugMessage("CDMPPath started")
+        if not self._semaphore.acquire(blocking=False):
+            self.WarningMessage("CDMPPath not executed due to active threads!")
+            return MotionResultCodes.ACTIVE_THREADS.value
+        if not self.Start():
+            self._semaphore.release()
+            return MotionResultCodes.NOT_READY.value
+        self._command.mode = CommandModeCodes.CARTESIAN.value
+
+        self.DMP_state = {"y": y0.copy(), "z": dy0.copy(), "x": 1.0}
+        trajectory = []
+        self._cartesian_traj = trajectory
+        self._cartesian_traj_index = 0
+
+        try:
+            while self.DMP_state["x"] >= self.DMP["xf"]:
+                integrateStepCartesianDMP(self.DMP, self.DMP_state, self.DMP["ps"])
+                xt = np.asarray(self.DMP_state["y"], dtype=float)
+                vt = np.asarray(self.DMP_state["dy"], dtype=float)
+                trajectory.append(xt.copy())
+                self._cartesian_traj_index = len(trajectory) - 1
+
+                if xt.shape != (7,) or vt.shape != (6,) or not np.all(np.isfinite(xt)) or not np.all(np.isfinite(vt)):
+                    self.WarningMessage("CDMPPath generated invalid Cartesian values")
+                    return MotionResultCodes.NOT_FEASIBLE.value
+                if np.any(np.abs(vt) > self.v_max):
+                    self.WarningMessage("CDMPPath aborted due to task velocity limits")
+                    return MotionResultCodes.NOT_FEASIBLE.value
+                if self._abort_motion:
+                    self.WarningMessage("Motion aborted by user")
+                    self.StopMotion()
+                    return MotionResultCodes.MOTION_ABORTED.value
+                if self._do_motion_check and self._motion_check_callback is not None:
+                    self._last_status = self._motion_check_callback(self)
+                    if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                        self._command.qdot = np.zeros(self.nj)
+                        self._command.v = np.zeros(6)
+                        self.WarningMessage("Motion check stopped motion")
+                        self.StopMotion()
+                        return self._last_status
+                self._last_status = self.GoTo_T(xt, vt, FT, wait=self.tsamp, **kwargs)
+                if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                    self.WarningMessage("Motion aborted")
+                    self.StopMotion()
+                    return self._last_status
+
+                command_wait_start = self.simtime()
+                while self.simtime() - command_wait_start < wait:
+                    self.Update()
+                    self._sleep(self.tsamp)
+
+                # Update joint-space values if they were not updated in GoTo_T.
+                if self._control_strategy.startswith("Cartesian"):
+                    max_error = np.ones(6)
+                    max_error[:3] = self._default.PosErr
+                    max_error[3:] = self._default.OriErr
+                    if np.any(abs(xerr(self._command.x, self.Kinmodel(self._command.q)[0])) > max_error):
+                        q_command, status = self.IKin(self.x_ref, self.q, Kp=10)
+                        if status == MotionResultCodes.MOTION_SUCCESS.value:
+                            self._command.q = q_command
+                        self._command.qdot = np.zeros(self.nj)
+
+            self._last_status = self.GoTo_T(self.DMP_state["y"], np.zeros(6), FT, wait=self.tsamp, **kwargs)
+            return self._last_status
+        finally:
+            self._cartesian_traj = np.asarray(trajectory)
+            self.Stop()
+            self.DebugMessage("CDMPPath finished")
+
+    def SetDMPGoal(self, goal: ArrayLike) -> None:
+        """Set the goal of the current joint or Cartesian DMP.
+
+        This method can be called while an asynchronously executed
+        :meth:`JDMPPath` or :meth:`CDMPPath` is running to retarget the
+        generated motion. The new goal must have the same number of elements
+        as the DMP's original goal.
+
+        Parameters
+        ----------
+        goal : ArrayLike
+            New finite DMP goal. Use ``nj`` joint positions for a joint DMP or
+            a pose ``[x, y, z, qw, qx, qy, qz]`` for a Cartesian DMP.
+
+        Raises
+        ------
+        RuntimeError
+            If no DMP has been initialized or its current goal is invalid.
+        TypeError
+            If ``goal`` is not a numeric array-like value.
+        ValueError
+            If ``goal`` has the wrong length, contains a non-finite value, or
+            violates joint limits for a joint DMP, or contains an invalid
+            quaternion for a Cartesian DMP.
+        """
+        if not hasattr(self, "DMP"):
+            raise RuntimeError("No DMP has been initialized; call JDMPPath or CDMPPath first")
+        if "goal" not in self.DMP:
+            raise RuntimeError("The current DMP does not define a goal")
+
+        current_goal = np.asarray(self.DMP["goal"])
+        if current_goal.ndim != 1 or current_goal.size == 0:
+            raise RuntimeError("The current DMP goal must be a non-empty vector")
+
+        try:
+            new_goal = np.asarray(vector(goal), dtype=float).copy()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise TypeError("goal must be a numeric array-like value") from exc
+        if new_goal.size != current_goal.size:
+            raise ValueError(f"Incorrect goal length {new_goal.size} - expected {current_goal.size}")
+        if not np.all(np.isfinite(new_goal)):
+            raise ValueError("goal must contain only finite values")
+        if self.DMP.get("_space") == "Joint" and self.CheckJointLimits(new_goal):
+            raise ValueError("goal violates joint limits")
+        if self.DMP.get("_space") == "Cartesian":
+            quaternion_norm = np.linalg.norm(new_goal[3:])
+            if not np.isfinite(quaternion_norm) or quaternion_norm <= np.finfo(float).eps:
+                raise ValueError("Cartesian goal must contain a valid quaternion")
+            new_goal[3:] /= quaternion_norm
+        self.DMP["goal"] = new_goal.copy()
+
+    def SetDMPPhaseScaling(self, scaling: float = 1.0) -> None:
+        """Set canonical-phase time scaling for the current DMP.
+
+        A scaling of ``1`` preserves the nominal DMP phase speed. Values above
+        ``1`` slow phase progression, while values between ``0`` and ``1``
+        accelerate it. The value can be changed while an asynchronously
+        executed :meth:`JDMPPath` or :meth:`CDMPPath` is running.
+
+        Parameters
+        ----------
+        scaling : float, optional
+            Positive, finite canonical-phase time-scaling factor. Default is
+            ``1``.
+
+        Raises
+        ------
+        RuntimeError
+            If no DMP has been initialized.
+        TypeError
+            If ``scaling`` is not a real scalar.
+        ValueError
+            If ``scaling`` is not finite or is less than or equal to zero.
+        """
+        if not hasattr(self, "DMP"):
+            raise RuntimeError("No DMP has been initialized; call JDMPPath or CDMPPath first")
+        if isinstance(scaling, (bool, np.bool_)) or not isscalar(scaling):
+            raise TypeError("scaling must be a real scalar")
+        try:
+            phase_scaling = float(np.asarray(scaling).item())
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise TypeError("scaling must be a real scalar") from exc
+        if not np.isfinite(phase_scaling):
+            raise ValueError("scaling must be finite")
+        if phase_scaling <= 0:
+            raise ValueError("scaling must be greater than zero")
+        self.DMP["ps"] = phase_scaling
 
     def CJogging(self, scale: Optional[ArrayLike] = None, null_space_task: Optional[str] = None) -> int:
         """
@@ -5019,17 +5793,17 @@ class robot(rbs_object):
         _iv = 0
         ginp = spacenavigator()
         _last_buttons = ginp.buttons.copy()
-        self.Message("Jogging started", 2)
+        self.DebugMessage("Jogging started")
         if not self.Start():
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.JOGGING.value
         while True:
             if _last_buttons[0] == 1 and ginp.buttons[0] == 0:
                 _im = (_im + 1) % 3
-                self.Message(f"Jogging mode: {_im} (0: all, 1: pos, 2: ori)", 2)
+                self.DebugMessage(f"Jogging mode: {_im} (0: all, 1: pos, 2: ori)")
             if _last_buttons[1] == 1 and ginp.buttons[1] == 0:
                 _iv = (_iv + 1) % 2
-                self.Message(f"Jogging velocity factor: {_fac[_iv]}", 2)
+                self.DebugMessage(f"Jogging velocity factor: {_fac[_iv]}")
             _last_buttons = ginp.buttons.copy()
             xprpy = map_pose(x=self.x_ref, out="pRPY")
             v = ginp.x * vel_fac * _fac[_iv] * np.concatenate((_pos[_im] * np.ones(3), _ori[_im] * np.ones(3)))
@@ -5040,14 +5814,14 @@ class robot(rbs_object):
             if ginp.buttons[0] and ginp.buttons[1]:
                 break
 
-        self.Message("Jogging stopped", 2)
+        self.DebugMessage("Jogging stopped")
         self.Stop()
         ginp._stop_event.set()
         ginp = None
         del ginp
         return MotionResultCodes.MOTION_SUCCESS.value
 
-    # Movements in Tool frame
+    # Motion in the tool frame
     def TMove(
         self,
         x: Pose3DType,
@@ -5094,8 +5868,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("TMove -> CMove", 2)
+        self.DebugMessage("TMove -> CMove")
         self._last_status = self.CMove(x, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space="Tool", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5142,12 +5921,17 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("TLine -> CLine", 2)
+        self.DebugMessage("TLine -> CLine")
         self._last_status = self.CLine(x, t=t, vel=vel, vel_fac=vel_fac, short=short, wait=wait, task_space="Tool", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
-    # Movements in object frame
+    # Motion in the object frame
     def OMove(
         self,
         x: Pose3DType,
@@ -5194,8 +5978,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("OMove -> CMove", 2)
+        self.DebugMessage("OMove -> CMove")
         self._last_status = self.CMove(x, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5245,8 +6034,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("OMoveFor -> CMoveFor", 2)
+        self.DebugMessage("OMoveFor -> CMoveFor")
         self._last_status = self.CMoveFor(dx, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5300,7 +6094,7 @@ class robot(rbs_object):
         int
             Status code of the approach (0 if successful, non-zero if failed).
         """
-        self.Message("OApproach -> CApproach", 2)
+        self.DebugMessage("OApproach -> CApproach")
         self._last_status = self.CApproach(x, dx, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5347,8 +6141,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("OLine -> CLine", 2)
+        self.DebugMessage("OLine -> CLine")
         self._last_status = self.CLine(x, t=t, vel=vel, vel_fac=vel_fac, short=short, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5398,8 +6197,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("OLineFor -> CLineFor", 2)
+        self.DebugMessage("OLineFor -> CLineFor")
         self._last_status = self.CLineFor(x, dx, t=t, vel=vel, vel_fac=vel_fac, short=short, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5452,8 +6256,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("OArc -> CArc", 2)
+        self.DebugMessage("OArc -> CArc")
         self._last_status = self.CArc(x, pC, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5484,8 +6293,13 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("OPath -> CPath", 2)
+        self.DebugMessage("OPath -> CPath")
         self._last_status = self.CPath(path, t, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -5529,9 +6343,14 @@ class robot(rbs_object):
         -------
         int
             Status code of the move (0 if successful, non-zero if failed).
+
+        Notes
+        -----
+        Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
+        for additional kinematic-controller options.
         """
-        self.Message("ORBFPath -> CRBFPath", 2)
-        self._last_status = self.CBFPath(pathRBF, t, direction=direction, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
+        self.DebugMessage("ORBFPath -> CRBFPath")
+        self._last_status = self.CRBFPath(pathRBF, t, direction=direction, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
     # Control strategy
@@ -5728,31 +6547,31 @@ class robot(rbs_object):
 
     def SoftSetCartesianStiffness(self, stiffness: ArrayLike, t: float, dt: float = None, **kwargs: Any) -> None:
         """
-        Smoothly ramp Cartesian stiffness/compliance over ``t`` seconds.
+        Smoothly ramp Cartesian stiffness over ``t`` seconds.
 
-        Interpolates from current Cartesian stiffness to target ``stiffness`` in ``N`` steps,
+        Interpolate from the current Cartesian stiffness to the target ``stiffness`` in ``N`` steps,
         where ``N = max(1, round(t / dt))``. If ``dt`` is not specified, ``self.tsamp`` is used.
 
         Parameters
         ----------
         stiffness : ArrayLike
-            Target Cartesian stiffness (skalar, 2D ali 6D vektor).
+            Target Cartesian stiffness as a scalar, a two-element vector, or a six-element vector.
         t : float
             Desired ramp duration in seconds.
         dt : float, optional
-            Step duration (če None, uporabi self.tsamp).
+            Step duration. If `None`, use `self.tsamp`.
         **kwargs : Any
-            Dodatni argumenti za SetCartesianStiffness.
+            Additional arguments passed to `SetCartesianStiffness`.
         """
         if not isscalar(t) or t < 0:
             raise ValueError("Time must be a non-negative scalar")
-        if dt is None:
+        if dt is None or dt < self.tsamp:
             dt = self.tsamp
-        # Expand target stiffness to 6D
+        # Expand the target stiffness to six dimensions
         if isscalar(stiffness):
             stiffness_target = np.ones(6) * float(stiffness)
         elif isvector(stiffness, dim=2):
-            # 2D: [trans, rot] -> [trans, trans, trans, rot, rot, rot]
+            # Expand [translation, rotation] into three translational and three rotational values
             stiffness_target = np.hstack([np.ones(3) * float(stiffness[0]), np.ones(3) * float(stiffness[1])])
         else:
             stiffness_target = vector(stiffness, dim=6)
@@ -5794,7 +6613,7 @@ class robot(rbs_object):
             self.SetCartesianSoft(0)
         else:
             self.SetJointSoft(0)
-        self.Message("Robot is entering Teach mode.", 2)
+        self.DebugMessage("Robot is entering Teach mode.")
 
     def EndTeachMode(
         self,
@@ -5809,7 +6628,7 @@ class robot(rbs_object):
             self.SetCartesianSoft(1)
         else:
             self.SetJointSoft(1)
-        self.Message("Robot is ending Teach mode.", 2)
+        self.DebugMessage("Robot is ending Teach mode.")
 
     # Transformations
     def BaseToWorld(self, x: ArrayLike, typ: Optional[str] = None) -> np.ndarray:
@@ -5861,21 +6680,21 @@ class robot(rbs_object):
         elif isvector(x, dim=6):  # v, F
             RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
             if typ == "Twist":  # velocity
-                # RR[:3, 3:] = v2s(p0) @ R0  # Tega se ne sme uporabiti
+                # RR[:3, 3:] = v2s(p0) @ R0  # Do not use this expression
                 RRb = np.eye(6)
                 RRb[:3, 3:] = v2s(self.TBase[:3, :3] @ self._actual.x[:3]).T
                 return RR @ x + RRb @ self.vBase
             elif typ == "Wrench":  # wrench (F)
-                # RR[3:6, :3] = v2s(p0) @ R0  # Tega se ne sme uporabiti
+                # RR[3:6, :3] = v2s(p0) @ R0  # Do not use this expression
                 pass
             else:  # twist (v)
-                # RR[:3, 3:] = v2s(p0) @ R0  # Tega se ne sme uporabiti
+                # RR[:3, 3:] = v2s(p0) @ R0  # Do not use this expression
                 pass
             return RR @ x
         elif x.shape == (6, self.nj):  # J
             # RR = np.block([[R0, v2s(p0) @ R0], [np.zeros((3, 3)), R0]])
             RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
-            return RR @ x  # TODO: Preveri za premikajočo bazo!
+            return RR @ x  # TODO: Verify this transformation for a moving base
         else:
             raise ValueError(f"Parameter shape {x.shape} not supported")
 
@@ -5928,21 +6747,21 @@ class robot(rbs_object):
         elif isvector(x, dim=6):  # v, F
             RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
             if typ == "Twist":  # velocity
-                # RR[:3, 3:] = v2s(p0) @ R0  # Tega se ne sme uporabiti
+                # RR[:3, 3:] = v2s(p0) @ R0  # Do not use this expression
                 RRb = np.eye(6)
                 RRb[:3, 3:] = v2s(self.TBase[:3, :3] @ self._actual.x[:3]).T
                 return RR @ (x - RRb @ self.vBase)
             elif typ == "Wrench":  # wrench (F)
-                # RR[3:6, :3] = v2s(p0) @ R0  # Tega se ne sme uporabiti
+                # RR[3:6, :3] = v2s(p0) @ R0  # Do not use this expression
                 pass
             else:  # twist (v)
-                # RR[:3, 3:] = v2s(p0) @ R0  # Tega se ne sme uporabiti
+                # RR[:3, 3:] = v2s(p0) @ R0  # Do not use this expression
                 pass
             return RR @ x
         elif x.shape == (6, self.nj):  # J
             # RR = np.block([[R0, v2s(p0) @ R0], [np.zeros((3, 3)), R0]])
             RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
-            return RR @ x  # TODO: Preveri za premikajočo bazo!
+            return RR @ x  # TODO: Verify this transformation for a moving base
         else:
             raise ValueError(f"Parameter shape {x.shape} not supported")
 
@@ -6248,6 +7067,7 @@ class robot(rbs_object):
         self,
         x: Union[Pose3DType, HomogeneousMatrixType],
         q0: Optional[JointConfigurationType] = None,
+        tcp: Optional[TCPType] = None,
         max_iterations: int = 1000,
         pos_err: Optional[float] = None,
         ori_err: Optional[float] = None,
@@ -6273,6 +7093,8 @@ class robot(rbs_object):
             Target Cartesian pose (7,) or (4, 4).
         q0 : JointConfigurationType, optional
             Initial joint positions (nj,). Defaults to current joint positions if not provided.
+        tcp : TCPType, optional
+            Tool Center Point (TCP) pose or transformation, by default None.
         max_iterations : int, optional
             Maximum number of iterations for the inverse kinematics algorithm, by default 1000.
         pos_err : float, optional
@@ -6309,6 +7131,8 @@ class robot(rbs_object):
         """
         if q0 is None:
             q0 = self._actual.q
+        if tcp is None:
+            tcp = self.TCP
         if pos_err is None:
             pos_err = self._default.PosErr
         if ori_err is None:
@@ -6402,7 +7226,7 @@ class robot(rbs_object):
             ee_path = np.zeros((1, 6))
 
         while True:
-            p, R, J = self.Kinmodel(qq, out="pR")
+            p, R, J = self.Kinmodel(qq, tcp=tcp, out="pR")
             ep = rp - p
             eR = qerr(r2q(rR @ R.T))
             ee = np.hstack((ep, eR))
@@ -6493,6 +7317,7 @@ class robot(rbs_object):
         self,
         path: CartesianPathType,
         q0: JointConfigurationType,
+        tcp: Optional[TCPType] = None,
         max_iterations: int = 100,
         pos_err: Optional[float] = None,
         ori_err: Optional[float] = None,
@@ -6517,6 +7342,8 @@ class robot(rbs_object):
             Path in Cartesian space - poses (n,7) or (n,4,4).
         q0 : JointConfigurationType
             Initial joint positions (nj,).
+        tcp : TCPType, optional
+            Tool Center Point (TCP) pose or transformation, by default None.
         max_iterations : int, optional
             Maximum number of iterations, by default 100.
         pos_err : float, optional
@@ -6566,6 +7393,7 @@ class robot(rbs_object):
                 _q, self._last_status = self.IKin(
                     _x,
                     _q,
+                    tcp=tcp,
                     max_iterations=max_iterations,
                     pos_err=pos_err,
                     ori_err=ori_err,
@@ -6582,10 +7410,10 @@ class robot(rbs_object):
                 )
                 _qpath[i, :] = _q
                 if self._last_status != 0:
-                    self.Message(f"No IKin solution found for path point sample {i}", 0)
+                    self.ErrorMessage(f"No IKin solution found for path point sample {i}")
                     return _qpath, self._last_status
             except Exception:
-                self.Message(f"No solution found for path point sample {i}", 0)
+                self.ErrorMessage(f"No solution found for path point sample {i}")
                 self._last_status = MotionResultCodes.NOT_FEASIBLE.value
                 break
         return _qpath, self._last_status
@@ -6801,20 +7629,19 @@ class robot(rbs_object):
         if gripper is not None:
             gripper.AttachTo(self)
 
-    def GetGripper(self) -> list[Any]:
+    def GetGripper(self) -> Any:
         """
-        Get the current gripper and its name.
+        Get the attached gripper.
 
         Returns
         -------
-        list[Any]
-            A list where the first element is the current gripper (None if not set) and
-            the second element is the gripper's name, or "None" if no gripper is set.
+        Any
+            The attached  gripper (None if not set).
         """
         if self.Gripper is None:
-            return [None, "None"]
+            return None
         else:
-            return [self.Gripper, self.Gripper.Name]
+            return self.Gripper
 
     # Camera
     def SetCamera(self, camera: Optional[Any] = None) -> None:
@@ -6977,20 +7804,19 @@ class robot(rbs_object):
         if FTsensor is not None:
             self.FTSensor.AttachTo(self)
 
-    def GetFTSensor(self) -> list[Any]:
+    def GetFTSensor(self) -> Any:
         """
         Get the current FT sensor and its name.
 
         Returns
         -------
-        list[Any]
-            A list where the first element is the current FT sensor (None if not set) and
-            the second element is the FT sensor's name, or "None" if no FT sensor is set.
+        Any
+            The attached FT sensor (None if not set).
         """
         if self.FTSensor is None:
-            return [None, "None"]
+            return None
         else:
-            return [self.FTSensor, self.FTSensor.Name]
+            return self.FTSensor
 
     def SetFTSensorFrame(self, x: TCPType) -> None:
         """
@@ -7109,7 +7935,7 @@ class robot(rbs_object):
             return self.FTSensor.GetLoad()
 
     # Contacts
-    def GetContacts(self, **kwargs) -> Optional[np.ndarray]:
+    def GetContacts(self, **kwargs: Any) -> Optional[np.ndarray]:
         """
         Return contact forces.
 
@@ -7180,7 +8006,7 @@ class robot(rbs_object):
             Tool name.
         tool_yaml_file : Union[str, Path], optional
             str | Path, optional
-            Path to the YAML file containing tool definitions. Defauls to "tools.yaml"
+            Path to the YAML file containing tool definitions. The default is `"tools.yaml"`.
 
         Returns
         -------
@@ -7291,7 +8117,7 @@ class robot(rbs_object):
         Parameters
         ----------
         x : Union[Pose3DType, HomogeneousMatrixType], optional
-            The pose of the object (7,) or (4, 4) (default is None, which sets to the actual object pose).
+            Object pose with shape (7,) or (4, 4). If `None`, use the robot's actual pose.
 
         Returns
         -------
@@ -7485,9 +8311,9 @@ class robot(rbs_object):
             self.WarningMessage("Robot in error mode. Can not start!")
             return False
         if self.isActive():
-            self._abort = False
+            self._abort_motion = False
         else:
-            self._abort = True
+            self._abort_motion = True
             self.WarningMessage("Not started due to inactive robot!")
             return False
 
@@ -7508,7 +8334,10 @@ class robot(rbs_object):
         self._command.mode = CommandModeCodes.STOP.value
         self._command.qdot = np.zeros(self.nj)
         self._command.v = np.zeros(6)
-        self._abort = False
+        self._command.ux = np.zeros(6)
+        self._command.uq = np.zeros(self.nj)
+        self._command.uNS = np.zeros(self.nj)
+        self._abort_motion = False
         self._motion_error = None
         self.reset_threads()
         self.Update()
@@ -7527,11 +8356,12 @@ class robot(rbs_object):
         None
         """
         if abort and self._command.mode <= CommandModeCodes.STOP.value:
-            self.Message(f"Motiom can not be aborted. Current motion state: {CommandModeStr(self._command.mode)}", 2)
+            self.DebugMessage(f"Motiom can not be aborted. Current motion state: {CommandModeStr(self._command.mode)}")
         else:
-            self.Message(f"Abort: {abort}", 2)
-            self._abort = abort
-            self._command.mode = CommandModeCodes.ABORT.value
+            self.DebugMessage(f"Abort: {abort}")
+            self._abort_motion = abort
+            if abort:
+                self._command.mode = CommandModeCodes.ABORT.value
         self.Update()
 
     def StopMotion(self) -> None:
@@ -7582,7 +8412,7 @@ class robot(rbs_object):
 
         Notes
         -----
-        - This method can be reimplemented in robot subclass
+        - Robot subclasses may override this method.
         - This function is **blocking** and should not be called from a
           realtime control loop or high-frequency callback.
         - If motion finishes before ``timeout`` (if set), the function exits early.
@@ -7616,7 +8446,7 @@ class robot(rbs_object):
             self.WarningMessage("Wait not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
 
-        self.Message(f"Wait for {wait:.3f}s", 2)
+        self.DebugMessage(f"Wait for {wait:.3f}s")
         if dt is None:
             dt = self.tsamp
         tx = self.simtime()
@@ -7707,7 +8537,7 @@ class robot(rbs_object):
         if not self._do_update:
             self.WarningMessage("Update is not enabled")
         self._do_capture = True
-        self.Message("Capture started", 2)
+        self.DebugMessage("Capture started")
         self.Update()
 
     def StopCapture(self) -> None:
@@ -7718,7 +8548,7 @@ class robot(rbs_object):
         -------
         None
         """
-        self.Message("Capture stopped", 2)
+        self.DebugMessage("Capture stopped")
         self._do_capture = False
 
     def SetUserData(self, data: Optional[Any]) -> None:
@@ -7735,7 +8565,7 @@ class robot(rbs_object):
         None
         """
         self._command.data = data
-        self.Message(f"User data: {data}", 2)
+        self.DebugMessage(f"User data: {data}")
         self.Update()
 
     def GetUserdata(self) -> Optional[Any]:

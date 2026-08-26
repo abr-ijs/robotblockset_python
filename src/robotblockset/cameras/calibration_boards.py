@@ -847,13 +847,18 @@ class CharucoBoard:
         if not silent:
             ori_image = self.image()
 
-        for image in images:
+        for i, image in enumerate(images):
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             if image_size is None:
                 h, w = gray.shape[:2]
                 image_size = (w, h)
 
-            det = BoardDetectionResults(*self.detect(gray))
+            try:
+                det = BoardDetectionResults(*self.detect(gray))
+            except Exception as e:
+                print(f"Error occurred while detecting board in image {i}s: {e}")
+                continue
+
             if det is None:
                 continue
 

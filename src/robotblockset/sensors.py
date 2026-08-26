@@ -9,17 +9,21 @@ Copyright (c) 2024- Jozef Stefan Institute
 Authors: Leon Zlajpah.
 """
 
+from __future__ import annotations
+
 from abc import abstractmethod
 import numpy as np
 from time import perf_counter, sleep, time
 import copy
 import socket
 import struct
-from typing import Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from robotblockset.tools import load_params, rbs_object, vector
-from robotblockset.robots import robot
 from robotblockset.rbs_typing import ArrayLike, Vector3DType, WrenchType
+
+if TYPE_CHECKING:
+    from robotblockset.robots import robot
 
 
 class sensor(rbs_object):
@@ -107,7 +111,9 @@ class sensor(rbs_object):
         None
             This method updates the sampling time in place.
         """
-        self.tsamp = tsamp
+        if not np.isscalar(tsamp) or not np.isfinite(tsamp) or tsamp <= 0:
+            raise ValueError("Sampling time must be a finite positive scalar")
+        self.tsamp = float(tsamp)
 
     def Update(self) -> None:
         """
@@ -147,19 +153,19 @@ class sensor(rbs_object):
         """
         self.Robot = None
 
-    def GetAttachedRobot(self) -> Tuple[Optional[robot], str]:
+    def GetAttachedRobot(self) -> Optional["robot"]:
         """
         Get the robot to which the sensor is attached.
 
         Returns
         -------
-        tuple
-            A tuple containing the robot object and its name, or (None, "None") if not attached.
+        Optional[robot]
+            The attached robot instance, or ``None``.
         """
         if self.Robot is None:
-            return None, "None"
+            return None
         else:
-            return self.Robot, self.Robot.Name
+            return self.Robot
 
 
 class force_torque_sensor(sensor):
@@ -268,7 +274,7 @@ class force_torque_sensor(sensor):
         """
         self.GetFT()
 
-    def GetFT(self, avg_time: float = 0) -> Optional[WrenchType]:
+    def GetFT(self, avg_time: float = 0) -> WrenchType:
         """
         Retrieves the force-torque data, optionally averaging over a period of time.
 
@@ -279,22 +285,31 @@ class force_torque_sensor(sensor):
 
         Returns
         -------
-        np.ndarray or None
-            The 6D force-torque data after averaging and applying the offset, or None if no update.
+        np.ndarray
+            The 6D force-torque data after averaging and applying the offset.
+            If a new sample is not yet due, a copy of the cached data is returned.
         """
-        if avg_time > self.tsamp:
-            _n = avg_time // self.tsamp - 1
-        else:
-            _n = 1
-        if (self.simtime() - self._last_update) > (self.tsamp * 0.9):
-            _FT = np.zeros(6)
-            for i in range(int(_n)):
-                _FT += self.GetRawFT()
-                if _n > 1:
+        if not np.isscalar(avg_time) or not np.isfinite(avg_time) or avg_time < 0:
+            raise ValueError("Averaging time must be a finite nonnegative scalar")
+
+        avg_time = float(avg_time)
+        sample_count = max(1, int(np.ceil(avg_time / self.tsamp)))
+        update_due = (self.simtime() - self._last_update) > (self.tsamp * 0.9)
+
+        # An explicit averaging request always acquires fresh samples.
+        if avg_time > 0 or update_due:
+            ft_sum = np.zeros(6)
+            for i in range(sample_count):
+                ft_sum += vector(self.GetRawFT(), dim=6)
+                if i < sample_count - 1:
                     sleep(self.tsamp)
-            self.SensorData = _FT / _n - self._offset
+
+            self.SensorData = ft_sum / sample_count - self._offset
             self._last_update = self.simtime()
-            return self.SensorData
+
+        # Callers often transform the returned wrench in place. Returning a
+        # copy prevents those operations from corrupting the sensor cache.
+        return self.SensorData.copy()
 
     def ZeroingFT(self, time: float = 0) -> None:
         """
@@ -310,8 +325,10 @@ class force_torque_sensor(sensor):
         None
             This method updates the internal sensor offset.
         """
-        self._offset = 0 * self._offset
+        self._offset = np.zeros(6)
+        self._last_update = -np.inf
         self._offset = self.GetFT(time)
+        self.SensorData = np.zeros(6)
 
     def SetLoad(self, load: Optional[load_params] = None, mass: Optional[float] = None, COM: Optional[Vector3DType] = None, inertia: Optional[ArrayLike] = None, offset: Optional[ArrayLike] = None) -> None:
         """
@@ -455,10 +472,10 @@ class ati_ft_sensor(force_torque_sensor):
             A 6-element numpy array containing the measured forces (Fx, Fy, Fz)
             and torques (Tx, Ty, Tz) in Newtons and Newton-meters respectively.
 
-        Raises
-        ------
-        TimeoutError
-            If the sensor does not respond within the timeout period.
+        Notes
+        -----
+        Communication errors and timeouts are reported to standard output and
+        represented by a six-element array of NaNs.
         """
         try:
             # Send request
@@ -493,11 +510,14 @@ class ati_ft_sensor(force_torque_sensor):
         None
             This destructor releases the socket if it was created.
         """
-        if hasattr(self, "sock"):
-            self.sock.close()
+        try:
+            if hasattr(self, "sock"):
+                self.sock.close()
+        finally:
+            super().__del__()
 
 
-class dummysensor(sensor):
+class dummysensor(force_torque_sensor):
     """
     A dummy sensor class for testing or simulation purposes.
 
@@ -526,7 +546,7 @@ class dummysensor(sensor):
         None
             This constructor initializes the dummy sensor object in place.
         """
-        sensor.__init__(self, **kwargs)
+        force_torque_sensor.__init__(self, **kwargs)
         self.Name: str = "Dummysensor"
 
     def GetRawFT(self) -> WrenchType:

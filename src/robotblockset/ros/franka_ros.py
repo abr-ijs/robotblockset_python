@@ -846,7 +846,7 @@ class panda_ros(panda_spec, fr3_spec, robot_ros):
         self.TCPGripper = np.reshape(frankadesk_TCP, (4, 4), order="f")
         self.SetTCP()  # Set TCP to none, then it reads self.TCPGripper
 
-    def SetTCP(self, *tcp: Any, frame: str = "Gripper", send_to_robot: bool = False, EE_frame: str = "Flage") -> None:
+    def SetTCP(self, *tcp: Any, frame: str = "Gripper", send_to_robot: bool = False, EE_frame: str = "Flange") -> None:
         """Set the TCP locally and optionally propagate it to the robot."""
         if len(tcp) > 0:
             x = self.spatial(tcp[0])

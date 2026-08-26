@@ -21,7 +21,7 @@ class panda_test(panda_spec):
         self.Init()
 
     def __del__(self):
-        self.Message("Robot deleted", 2)
+        self.DebugMessage("Robot deleted")
 
 
 r = panda_test()

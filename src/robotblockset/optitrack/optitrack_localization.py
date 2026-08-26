@@ -110,6 +110,7 @@ class optitrack_localization(rbs_object):
         body_callback : Callable[..., None], optional
             Callback function to process rigid body data.
         """
+        rbs_object.__init__(self)
         self.Name = "OptiTrack"
         self.host_ip = host_ip
         self.client_ip = client_ip

@@ -43,37 +43,54 @@ class OpenCVVideoCapture(RGBCamera):
 
     def __init__(
         self,
-        video_capture_args: Tuple[Any] = (0,),
+        video_capture_args: Tuple[Any, ...] = (0,),
         intrinsics_matrix: Optional[CameraIntrinsicsMatrixType] = None,
         resolution: CameraResolutionType = RESOLUTION_480,
         fps: int = 30,
     ) -> None:
+        if not video_capture_args:
+            raise ValueError("video_capture_args must contain a camera index or stream source")
+
+        source = video_capture_args[0]
         self.video_capture = cv2.VideoCapture(*video_capture_args)
 
-        # If passing a video file, we want to check if it exists. Then, we can throw a more meaningful
-        # error if it does not.
-        if len(video_capture_args) > 0 and isinstance(video_capture_args[0], str):
-            if not os.path.isfile(video_capture_args[0]):
-                raise FileNotFoundError(f"Could not find video file {video_capture_args[0]}")
-        if not self.video_capture.isOpened():
-            raise RuntimeError(f"Cannot open camera {video_capture_args[0]}. Is it connected?")
+        try:
+            if not self.video_capture.isOpened():
+                # Preserve a specific error for local file paths while allowing
+                # URL streams, image sequences, and backend-specific pipelines.
+                if isinstance(source, str) and self._looks_like_local_file(source) and not os.path.isfile(source):
+                    raise FileNotFoundError(f"Could not find video file {source}")
+                raise RuntimeError(f"Cannot open video capture source {source}")
 
-        # Note that the following will not forcibly set the resolution. If the user's webcam
-        # does not support the desired resolution, OpenCV will silently select a close match.
-        self.video_capture.set(cv2.CAP_PROP_FRAME_WIDTH, resolution[0])
-        self.video_capture.set(cv2.CAP_PROP_FRAME_HEIGHT, resolution[1])
-        self.video_capture.set(cv2.CAP_PROP_FPS, fps)
+            self._is_local_file = isinstance(source, str) and os.path.isfile(source)
 
-        self._intrinsics_matrix = intrinsics_matrix
+            # Note that the following will not forcibly set the resolution. If the user's webcam
+            # does not support the desired resolution, OpenCV will silently select a close match.
+            self.video_capture.set(cv2.CAP_PROP_FRAME_WIDTH, resolution[0])
+            self.video_capture.set(cv2.CAP_PROP_FRAME_HEIGHT, resolution[1])
+            self.video_capture.set(cv2.CAP_PROP_FPS, fps)
 
-        self._fps = int(self.video_capture.get(cv2.CAP_PROP_FPS))
-        self._resolution = (
-            math.floor(self.video_capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
-            math.floor(self.video_capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-        )
+            self._intrinsics_matrix = intrinsics_matrix
+
+            self._fps = float(self.video_capture.get(cv2.CAP_PROP_FPS))
+            self._resolution = (
+                math.floor(self.video_capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                math.floor(self.video_capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            )
+        except Exception:
+            self.video_capture.release()
+            raise
+
+    @staticmethod
+    def _looks_like_local_file(source: str) -> bool:
+        """Return whether a string source appears to identify a local file."""
+        if "://" in source or "!" in source:
+            return False
+        directory, filename = os.path.split(source)
+        return bool(directory or os.path.splitext(filename)[1])
 
     @property
-    def fps(self) -> int:
+    def fps(self) -> float:
         """The frames per second of the camera."""
         return self._fps
 
@@ -104,8 +121,10 @@ class OpenCVVideoCapture(RGBCamera):
 
     def _grab_images(self) -> None:
         ret, image = self.video_capture.read()
-        if not ret:  # When streaming a video, we will at some point reach the end.
-            raise EOFError("Can't receive frame (stream end?). Exiting...")
+        if not ret or image is None or image.size == 0:
+            if self._is_local_file:
+                raise EOFError("Cannot receive frame: reached the end of the video file")
+            raise RuntimeError("Cannot receive frame from camera or stream")
 
         self._frame = image
 

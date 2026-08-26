@@ -31,13 +31,13 @@ try:
     import rclpy
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy")
+    raise RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy") from None
 
 try:
     from std_msgs.msg import Bool
     from std_srvs.srv import Trigger
 except Exception as e:
-    raise e from RuntimeError("Problems with importing ROS2 messages. Check if all are installed.")
+    raise RuntimeError("Problems with importing ROS2 messages. Check if all are installed.") from None
 
 
 # Check for Yaskawa specific message imports
@@ -135,7 +135,7 @@ class yaskawa_ros2(robot_ros2, robot):
         self._control_strategy = "JointPositionTrajectory"
 
         self.Init()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     # States
     def _robot_status_callback(self, msg: RobotStatus) -> None:  # pyright: ignore[reportInvalidTypeForm]
@@ -470,7 +470,7 @@ class yaskawa_ros2(robot_ros2, robot):
             return None
 
         if check_motion and self.inMotion():
-            self.Message("Waiting for motion to be finished before invoking tool selection ...", 2)
+            self.DebugMessage("Waiting for motion to be finished before invoking tool selection ...")
             while self.inMotion():
                 sleep(0.01)
 

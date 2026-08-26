@@ -37,6 +37,46 @@ except Exception as e:  # pragma: no cover
 from robotblockset.cameras.interfaces import RGBCamera
 
 
+def _require_pylon():
+    """Return the pypylon module or raise an actionable import error."""
+    if pylon is None:  # pragma: no cover
+        raise ImportError("pypylon is not available. Install pypylon and the Basler pylon SDK.") from _PYPYLON_IMPORT_ERROR
+    return pylon
+
+
+def _set_first_available_parameter(
+    cam: "pylon.InstantCamera",  # pyright: ignore[reportInvalidTypeForm]
+    candidates: tuple[tuple[str, object], ...],
+    description: str,
+    *,
+    required: bool = True,
+) -> bool:
+    """Set the first supported camera parameter from a list of candidates."""
+    last_error: Optional[Exception] = None
+    for node_name, value in candidates:
+        try:
+            node = getattr(cam, node_name)
+            node.Value = value
+            return True
+        except Exception as exc:
+            last_error = exc
+
+    if required:
+        message = f"Unable to configure Basler camera {description}; tried nodes: {', '.join(name for name, _ in candidates)}."
+        raise RuntimeError(message) from last_error
+    return False
+
+
+def _stop_and_close_camera(cam: "pylon.InstantCamera") -> None:  # pyright: ignore[reportInvalidTypeForm]
+    """Stop acquisition and close a camera, even when stopping fails."""
+    try:
+        if cam.IsGrabbing():
+            cam.StopGrabbing()
+    finally:
+        if cam.IsOpen():
+            cam.Close()
+
+
 def list_basler_cameras() -> None:
     """
     Print discovered Basler cameras.
@@ -48,9 +88,14 @@ def list_basler_cameras() -> None:
     -------
     None
     """
-    factory = pylon.TlFactory.GetInstance()
+    sdk = _require_pylon()
+    factory = sdk.TlFactory.GetInstance()
     for d in factory.EnumerateDevices():
-        print(f"Camera: IP={d.GetIpAddress()}  serial_number={d.GetSerialNumber()}")
+        try:
+            ip_address = d.GetIpAddress()
+        except Exception:
+            ip_address = "n/a"
+        print(f"Camera: IP={ip_address}  serial_number={d.GetSerialNumber()}")
 
 
 class BaslerRGBCamera(RGBCamera):
@@ -105,6 +150,13 @@ class BaslerRGBCamera(RGBCamera):
             If ``intrinsics_matrix`` does not have shape ``(3, 3)``.
         """
         super().__init__()
+        if frame_timeout_ms <= 0:
+            raise ValueError(f"frame_timeout_ms must be positive, got {frame_timeout_ms}")
+        if auto_exposure is True and exposure_time_us is not None:
+            raise ValueError("Manual exposure_time_us cannot be combined with auto_exposure=True.")
+        if auto_gain is True and gain is not None:
+            raise ValueError("Manual gain cannot be combined with auto_gain=True.")
+
         self._serial_number = serial_number
         self._intrinsics_matrix: Optional[CameraIntrinsicsMatrixType] = None
         if intrinsics_matrix is not None:
@@ -140,13 +192,22 @@ class BaslerRGBCamera(RGBCamera):
         RuntimeError
             If the configured camera serial number cannot be found.
         """
-        if pylon is None:  # pragma: no cover
-            raise ImportError("pypylon is not available. Install pypylon and the Basler pylon SDK.") from _PYPYLON_IMPORT_ERROR
+        sdk = _require_pylon()
 
         if self._camera is not None:
-            return  # already connected
+            try:
+                if self._camera.IsOpen() and self._camera.IsGrabbing():
+                    return
+            except Exception:
+                pass
+            try:
+                self.disconnect()
+            except Exception:
+                # A removed or failed device can reject status/close requests.
+                # disconnect() still clears the local references in its finally block.
+                pass
 
-        factory = pylon.TlFactory.GetInstance()
+        factory = sdk.TlFactory.GetInstance()
 
         if self._serial_number:
             devices = factory.EnumerateDevices()
@@ -157,31 +218,39 @@ class BaslerRGBCamera(RGBCamera):
                     break
             if match is None:
                 raise RuntimeError(f"Basler camera with serial '{self._serial_number}' not found.")
-            device = match
+            device = factory.CreateDevice(match)
         else:
             device = factory.CreateFirstDevice()
 
-        cam = pylon.InstantCamera(factory.CreateDevice(device))
-        cam.Open()
-
-        # Optional configuration
-        self._apply_configuration(cam)
-
-        # Converter to RGB8 packed
-        converter = pylon.ImageFormatConverter()
-        converter.OutputPixelFormat = pylon.PixelType_RGB8packed
-        converter.OutputBitAlignment = pylon.OutputBitAlignment_MsbAligned
-
-        # Cache dimensions after opening/config
+        cam = None
         try:
-            self._width = int(cam.Width.Value)
-            self._height = int(cam.Height.Value)
-        except Exception:
-            self._width = None
-            self._height = None
+            cam = sdk.InstantCamera(device)
+            cam.Open()
 
-        # Start grabbing
-        cam.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
+            # Optional configuration
+            self._apply_configuration(cam)
+
+            # Converter to RGB8 packed
+            converter = sdk.ImageFormatConverter()
+            converter.OutputPixelFormat = sdk.PixelType_RGB8packed
+            converter.OutputBitAlignment = sdk.OutputBitAlignment_MsbAligned
+
+            # Cache dimensions after opening/config
+            try:
+                self._width = int(cam.Width.Value)
+                self._height = int(cam.Height.Value)
+            except Exception:
+                self._width = None
+                self._height = None
+
+            cam.StartGrabbing(sdk.GrabStrategy_LatestImageOnly)
+        except Exception:
+            if cam is not None:
+                try:
+                    _stop_and_close_camera(cam)
+                except Exception:
+                    pass
+            raise
 
         self._camera = cam
         self._converter = converter
@@ -197,16 +266,11 @@ class BaslerRGBCamera(RGBCamera):
         if self._camera is None:
             return
         try:
-            if self._camera.IsGrabbing():
-                self._camera.StopGrabbing()
+            _stop_and_close_camera(self._camera)
         finally:
-            try:
-                if self._camera.IsOpen():
-                    self._camera.Close()
-            finally:
-                self._camera = None
-                self._converter = None
-                self._latest_rgb_uint8 = None
+            self._camera = None
+            self._converter = None
+            self._latest_rgb_uint8 = None
 
     def __enter__(self) -> "BaslerRGBCamera":
         """
@@ -339,9 +403,10 @@ class BaslerRGBCamera(RGBCamera):
             raise RuntimeError("Camera not connected. Call connect() first.")
 
         if not cam.IsGrabbing():
-            raise RuntimeError("Camera is connected but not grabbing. Call connect() again.")
+            raise RuntimeError("Camera is connected but not grabbing. Call connect() to restart acquisition.")
 
-        grab = cam.RetrieveResult(self._frame_timeout_ms, pylon.TimeoutHandling_ThrowException)
+        sdk = _require_pylon()
+        grab = cam.RetrieveResult(self._frame_timeout_ms, sdk.TimeoutHandling_ThrowException)
         try:
             if not grab.GrabSucceeded():
                 raise RuntimeError(f"Grab failed: {grab.ErrorCode} {grab.ErrorDescription}")
@@ -351,8 +416,8 @@ class BaslerRGBCamera(RGBCamera):
             if arr.ndim != 3 or arr.shape[2] != 3:
                 raise RuntimeError(f"Unexpected image shape from Basler: {arr.shape}")
 
-            # Ensure contiguous and owned buffer (safe after grab is released)
-            self._latest_rgb_uint8 = np.ascontiguousarray(arr, dtype=np.uint8)
+            # Copy into an owned contiguous buffer before the pylon objects are released.
+            self._latest_rgb_uint8 = np.array(arr, dtype=np.uint8, copy=True, order="C")
 
             # Cache dimensions
             self._height, self._width = self._latest_rgb_uint8.shape[:2]
@@ -402,39 +467,39 @@ class BaslerRGBCamera(RGBCamera):
         -------
         None
         """
-        # Auto settings (names differ slightly across Basler models)
+        # Auto settings (names differ slightly across Basler models).
         if self._auto_exposure is not None:
-            for node_name in ("ExposureAuto",):
-                try:
-                    node = getattr(cam, node_name)
-                    node.Value = "Continuous" if self._auto_exposure else "Off"
-                    break
-                except Exception:
-                    continue
+            _set_first_available_parameter(
+                cam,
+                (("ExposureAuto", "Continuous" if self._auto_exposure else "Off"),),
+                "automatic exposure",
+            )
 
         if self._auto_gain is not None:
-            for node_name in ("GainAuto",):
-                try:
-                    node = getattr(cam, node_name)
-                    node.Value = "Continuous" if self._auto_gain else "Off"
-                    break
-                except Exception:
-                    continue
+            _set_first_available_parameter(
+                cam,
+                (("GainAuto", "Continuous" if self._auto_gain else "Off"),),
+                "automatic gain",
+            )
 
-        # Manual exposure
+        # Manual settings require the corresponding automatic mode to be off.
         if self._exposure_time_us is not None:
-            for node_name in ("ExposureTimeAbs", "ExposureTime"):
-                try:
-                    getattr(cam, node_name).Value = float(self._exposure_time_us)
-                    break
-                except Exception:
-                    continue
+            if self._auto_exposure is None:
+                _set_first_available_parameter(cam, (("ExposureAuto", "Off"),), "automatic exposure", required=False)
+            exposure = float(self._exposure_time_us)
+            _set_first_available_parameter(
+                cam,
+                (("ExposureTimeAbs", exposure), ("ExposureTime", exposure)),
+                "manual exposure",
+            )
 
-        # Manual gain
         if self._gain is not None:
-            for node_name in ("GainRaw", "Gain"):
-                try:
-                    getattr(cam, node_name).Value = float(self._gain)
-                    break
-                except Exception:
-                    continue
+            if self._auto_gain is None:
+                _set_first_available_parameter(cam, (("GainAuto", "Off"),), "automatic gain", required=False)
+            gain = float(self._gain)
+            gain_raw = int(gain) if gain.is_integer() else gain
+            _set_first_available_parameter(
+                cam,
+                (("GainRaw", gain_raw), ("Gain", gain)),
+                "manual gain",
+            )

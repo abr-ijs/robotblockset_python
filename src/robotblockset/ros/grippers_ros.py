@@ -51,6 +51,7 @@ class PandaGripper(gripper):
         **kwargs : Any
             Additional keyword arguments for future extensions or configuration.
         """
+        gripper.__init__(self, **kwargs)
         self.Name = "Panda:Gripper:ROS"
         self.GripperTagNames = "gripper"
         self.Robot = robot
@@ -78,7 +79,7 @@ class PandaGripper(gripper):
         self._topic_state = f"{self._namespace}/franka_gripper/joint_states"
         self._state_subscriber = rospy.Subscriber(self._topic_state, JointState, self.val)
 
-        self.Message("Created", 2)
+        self.DebugMessage("Created")
 
     def val(self, msg: JointState) -> None:
         """

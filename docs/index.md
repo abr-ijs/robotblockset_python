@@ -9,6 +9,7 @@ This site is built from the package docstrings and project documentation using S
 readme/rbs
 readme/package_installation
 readme/documentation
+readme/dmp
 readme/troubleshooting
 readme/citation
 readme/api_documentation

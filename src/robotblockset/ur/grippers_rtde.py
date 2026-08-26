@@ -49,6 +49,7 @@ class ur_gripper(gripper):
         None
             This constructor initializes the RTDE gripper interface in place.
         """
+        gripper.__init__(self, **kwargs)
         self.Name = "UR:Gripper:RTDE"
         self.GripperTagNames = "gripper"
         if not hasattr(robot, "rtde_i"):

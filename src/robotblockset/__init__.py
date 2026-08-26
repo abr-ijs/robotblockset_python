@@ -4,4 +4,4 @@ Provides common robot abstractions, transformations, trajectories,
 control utilities, and simulator or middleware backends.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"

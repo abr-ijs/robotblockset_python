@@ -43,6 +43,7 @@ class gripper(rbs_object):
         self.Name = "Gripper"
         self._verbose = 1  # verbose level
         self._state = -1  # gripper state
+        self._width_max  = 0  # max gripper opening distance
         self.Robot = None  # robot to which gripper is attached
 
     def __del__(self) -> None:
@@ -223,19 +224,19 @@ class gripper(rbs_object):
         """
         self.Robot = None
 
-    def GetAttachedRobot(self) -> Tuple[Optional[robot], str]:
+    def GetAttachedRobot(self) -> Optional[robot]:
         """
-        Returns the robot and its name, or (None, "None") if no robot is attached.
+        Get the robot to which the gripper is attached.
 
         Returns
         -------
-        tuple
-            A tuple containing the robot and its name, or (None, "None") if no robot is attached.
+        Optional[robot]
+            The attached robot instance, or ``None``.
         """
         if self.Robot is None:
-            return None, "None"
+            return None
         else:
-            return self.Robot, self.Robot.Name
+            return self.Robot
 
 
 class dummygripper(gripper):
@@ -312,7 +313,7 @@ class dummygripper(gripper):
         bool
             Always returns True to simulate a successful operation.
         """
-        self._state = 0
+        self._state = 1
         return True
 
     def Move(self, width: float, **kwargs: Any) -> bool:

@@ -193,7 +193,7 @@
     hence scale = 0.8 * 100 / 255
   -->
   <actuator>
-    <general class="2f85" name="gripper" tendon="split" forcerange="-5 5" gear="-1" ctrlrange="0 1" gainprm="80" biasprm="-80 -100 -10"/>
+    <general class="2f85" name="gripper" tendon="split" forcerange="-5 5" gear="-1" ctrlrange="0 0.077" gainprm="1038.96" biasprm="-80 -100 -10"/>
   </actuator>
 
   <keyframe>

@@ -26,6 +26,13 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
+
+try:
+    import pyrealsense2 as rs  # type: ignore
+except Exception as e:  # pragma: no cover
+    rs = None
+    _REALSENSE_IMPORT_ERROR = e
+
 from robotblockset.cameras.interfaces import RGBDCamera
 from robotblockset.cameras.image_converter import ImageConverter
 from robotblockset.rbs_typing import (
@@ -38,12 +45,17 @@ from robotblockset.rbs_typing import (
     PointCloud,
 )
 
-import pyrealsense2 as rs  # type: ignore
-
 # from loguru import logger
 from robotblockset.tools import get_logger
 
 logger = get_logger(__name__)
+
+
+def _require_realsense() -> Any:
+    """Return pyrealsense2 or raise an actionable dependency error."""
+    if rs is None:  # pragma: no cover
+        raise ImportError("pyrealsense2 is not available. Install the Intel RealSense SDK and pyrealsense2.") from _REALSENSE_IMPORT_ERROR
+    return rs
 
 
 class Realsense(RGBDCamera):
@@ -108,6 +120,14 @@ class Realsense(RGBDCamera):
             If pipeline startup fails due to invalid configuration or device
             issues.
         """
+        super().__init__()
+        sdk = _require_realsense()
+
+        if len(resolution) != 2 or resolution[0] <= 0 or resolution[1] <= 0:
+            raise ValueError(f"resolution must contain positive width and height, got {resolution}")
+        if fps <= 0:
+            raise ValueError(f"fps must be positive, got {fps}")
+
         self._resolution = resolution
         self._fps = fps
         self._depth_enabled = enable_depth
@@ -117,78 +137,84 @@ class Realsense(RGBDCamera):
         self._confidence_enabled = enable_confidence_map
         if self._confidence_enabled and not self._depth_enabled:
             raise ValueError("enable_confidence_map can only be True if enable_depth is also True")
+        if self._confidence_enabled and not hasattr(cv2, "ximgproc"):
+            raise ImportError("Confidence maps require an OpenCV build with ximgproc, such as opencv-contrib-python.")
         self.hole_filling_enabled = enable_hole_filling
         self.serial_number = serial_number
 
-        config = rs.config()
+        self.pipeline: Optional[Any] = None
+        self._pipeline_started = False
+        self._composite_frame: Optional[Any] = None
+        self._color_frame: Optional[Any] = None
+        self._depth_frame: Optional[Any] = None
+        self._infrared_frame_1: Optional[Any] = None
+        self._infrared_frame_2: Optional[Any] = None
+        self._point_cloud: Optional[PointCloud] = None
+
+        config = sdk.config()
 
         if serial_number is not None:
             # Note: Invalid serial_number leads to RuntimeError for pipeline.start(config)
             config.enable_device(serial_number)
 
-        config.enable_stream(rs.stream.color, resolution[0], resolution[1], rs.format.rgb8, fps)
+        config.enable_stream(sdk.stream.color, resolution[0], resolution[1], sdk.format.rgb8, fps)
 
         # Use max resolution that can handle the fps for depth (will be change by align_transform)
         depth_resolution = Realsense.RESOLUTION_720 if fps <= 30 else Realsense.RESOLUTION_480
         if self._depth_enabled:
             config.enable_stream(
-                rs.stream.depth,
+                sdk.stream.depth,
                 depth_resolution[0],
                 depth_resolution[1],
-                rs.format.z16,
+                sdk.format.z16,
                 fps,
             )
 
         if self._confidence_enabled:
             config.enable_stream(
-                rs.stream.infrared,
+                sdk.stream.infrared,
                 1,
                 depth_resolution[0],
                 depth_resolution[1],
-                rs.format.y8,
+                sdk.format.y8,
                 fps,
             )
             config.enable_stream(
-                rs.stream.infrared,
+                sdk.stream.infrared,
                 2,
                 depth_resolution[0],
                 depth_resolution[1],
-                rs.format.y8,
+                sdk.format.y8,
                 fps,
             )
 
-        # Avoid having to reconnect the USB cable, see https://github.com/IntelRealSense/librealsense/issues/6628#issuecomment-646558144
-        ctx = rs.context()
-        devices = ctx.query_devices()
-        for dev in devices:
-            dev.hardware_reset()
-
-        self.pipeline = rs.pipeline()
-
-        self.pipeline.start(config)
-
-        profile = self.pipeline.get_active_profile()
-        device = profile.get_device()
-        self.Name = device.get_info(rs.camera_info.name).replace(" ", "_")
-
-        # Get intrinsics matrix
-        color_profile = rs.video_stream_profile(profile.get_stream(rs.stream.color))
-        intrinsics = color_profile.get_intrinsics()
-        self._intrinsics_matrix = np.array(
-            [
-                [intrinsics.fx, 0, intrinsics.ppx],
-                [0, intrinsics.fy, intrinsics.ppy],
-                [0, 0, 1],
-            ]
-        )
-
-        if self._depth_enabled:
+        self.pipeline = sdk.pipeline()
+        try:
+            profile = self.pipeline.start(config)
+            self._pipeline_started = True
             device = profile.get_device()
-            depth_sensor = device.first_depth_sensor()
-            self.depth_factor = depth_sensor.get_depth_scale()
-            self._setup_depth_transforms()
-            self.colorizer = rs.colorizer()
-            self.colorizer.set_option(rs.option.color_scheme, 2)  # 2 = White to Black
+            self.Name = device.get_info(sdk.camera_info.name).replace(" ", "_")
+
+            # Get intrinsics matrix
+            color_profile = sdk.video_stream_profile(profile.get_stream(sdk.stream.color))
+            intrinsics = color_profile.get_intrinsics()
+            self._intrinsics_matrix = np.array(
+                [
+                    [intrinsics.fx, 0, intrinsics.ppx],
+                    [0, intrinsics.fy, intrinsics.ppy],
+                    [0, 0, 1],
+                ]
+            )
+
+            if self._depth_enabled:
+                depth_sensor = device.first_depth_sensor()
+                self.depth_factor = depth_sensor.get_depth_scale()
+                self._setup_depth_transforms()
+                self.colorizer = sdk.colorizer()
+                self.colorizer.set_option(sdk.option.color_scheme, 2)  # 2 = White to Black
+        except Exception:
+            self.disconnect()
+            raise
 
     def __enter__(self) -> RGBDCamera:
         """
@@ -218,7 +244,29 @@ class Realsense(RGBDCamera):
         -------
         None
         """
-        self.pipeline.stop()
+        self.disconnect()
+
+    def __del__(self) -> None:
+        """Best-effort pipeline cleanup."""
+        try:
+            self.disconnect()
+        except Exception:
+            pass
+
+    def disconnect(self) -> None:
+        """Stop the pipeline and release cached frame references."""
+        pipeline = getattr(self, "pipeline", None)
+        try:
+            if pipeline is not None and getattr(self, "_pipeline_started", False):
+                pipeline.stop()
+        finally:
+            self._pipeline_started = False
+            self._composite_frame = None
+            self._color_frame = None
+            self._depth_frame = None
+            self._infrared_frame_1 = None
+            self._infrared_frame_2 = None
+            self._point_cloud = None
 
     def _setup_depth_transforms(self) -> None:
         """
@@ -231,8 +279,9 @@ class Realsense(RGBDCamera):
         # Configure depth filters and transfrom, adapted from:
         # https://github.com/IntelRealSense/librealsense/blob/master/wrappers/python/examples/align-depth2color.py
         # https://github.com/IntelRealSense/librealsense/blob/jupyter/notebooks/depth_filters.ipynb
-        self.align_transform = rs.align(rs.stream.color)
-        self.hole_filling = rs.hole_filling_filter()
+        sdk = _require_realsense()
+        self.align_transform = sdk.align(sdk.stream.color)
+        self.hole_filling = sdk.hole_filling_filter()
 
     @property
     def fps(self) -> int:
@@ -267,7 +316,7 @@ class Realsense(RGBDCamera):
         CameraIntrinsicsMatrixType
             Camera matrix with shape ``(3, 3)``.
         """
-        return self._intrinsics_matrix
+        return self._intrinsics_matrix.copy()
 
     def _grab_images(self) -> None:
         """
@@ -277,7 +326,13 @@ class Realsense(RGBDCamera):
         -------
         None
         """
+        if self.pipeline is None or not self._pipeline_started:
+            raise RuntimeError("RealSense pipeline is not running.")
+
         self._composite_frame = self.pipeline.wait_for_frames()
+        self._color_frame = self._composite_frame.get_color_frame()
+        if not self._color_frame:
+            raise RuntimeError("RealSense frameset does not contain a valid color frame.")
 
         if not self._depth_enabled:
             return
@@ -291,12 +346,18 @@ class Realsense(RGBDCamera):
             # and let the user deal with it.
             logger.error(f"Error while grabbing images:\n{e}.\nWill retry in 1 second.")
             time.sleep(1)
+            self._composite_frame = self.pipeline.wait_for_frames()
             aligned_frames = self.align_transform.process(self._composite_frame)
 
+        self._color_frame = aligned_frames.get_color_frame()
         self._depth_frame = aligned_frames.get_depth_frame()
+        if not self._color_frame or not self._depth_frame:
+            raise RuntimeError("Aligned RealSense frameset does not contain valid color and depth frames.")
 
         if self.hole_filling_enabled:
             self._depth_frame = self.hole_filling.process(self._depth_frame)
+            if not self._depth_frame:
+                raise RuntimeError("RealSense hole-filling filter returned an invalid depth frame.")
 
         # Compute point cloud.
         if self._pointcloud_enabled:
@@ -305,8 +366,10 @@ class Realsense(RGBDCamera):
         if not self._confidence_enabled:
             return
 
-        self._infrared_frame_1 = aligned_frames.get_infrared_frame(1)
-        self._infrared_frame_2 = aligned_frames.get_infrared_frame(2)
+        self._infrared_frame_1 = self._composite_frame.get_infrared_frame(1)
+        self._infrared_frame_2 = self._composite_frame.get_infrared_frame(2)
+        if not self._infrared_frame_1 or not self._infrared_frame_2:
+            raise RuntimeError("RealSense frameset does not contain both infrared frames required for confidence estimation.")
 
     def _compute_point_cloud(self, aligned_frames: Any) -> PointCloud:
         """
@@ -322,13 +385,16 @@ class Realsense(RGBDCamera):
         PointCloud
             Point cloud with 3D positions and RGB colors.
         """
-        pcd = rs.pointcloud()
+        sdk = _require_realsense()
+        pcd = sdk.pointcloud()
         color_frame = aligned_frames.get_color_frame()
+        if not color_frame or self._depth_frame is None:
+            raise RuntimeError("Valid aligned color and depth frames are required to compute a point cloud.")
         pcd.map_to(color_frame)
         points = pcd.calculate(self._depth_frame)
         v, t = points.get_vertices(), points.get_texture_coordinates()
-        vertices = np.asanyarray(v).view(np.float32).reshape(-1, 3)
-        tex_coords = np.asanyarray(t).view(np.float32).reshape(-1, 2)
+        vertices = np.asanyarray(v).view(np.float32).reshape(-1, 3).copy()
+        tex_coords = np.asanyarray(t).view(np.float32).reshape(-1, 2).copy()
         color_image: NumpyIntImageType = np.asanyarray(color_frame.get_data())
         h, w, _ = color_image.shape
         # tex_coords shape is (N, 2)
@@ -338,7 +404,7 @@ class Realsense(RGBDCamera):
         x = np.clip((u * w).astype(np.int32), 0, w - 1)
         y = np.clip((v * h).astype(np.int32), 0, h - 1)
         # index color_image
-        colors = color_image[y, x]  # shape (N, 3)
+        colors = color_image[y, x].copy()  # shape (N, 3)
         return PointCloud(vertices, colors)
 
     def _retrieve_rgb_image(self) -> NumpyFloatImageType:
@@ -367,11 +433,10 @@ class Realsense(RGBDCamera):
         RuntimeError
             If no frame has been grabbed yet.
         """
-        if not isinstance(self._composite_frame, rs.composite_frame):
+        if self._color_frame is None:
             raise RuntimeError("_grab_images must be called before retrieving images")
-        color_frame = self._composite_frame.get_color_frame()
-        image: NumpyIntImageType = np.asanyarray(color_frame.get_data())
-        return image
+        image: NumpyIntImageType = np.asanyarray(self._color_frame.get_data())
+        return image.copy()
 
     def _retrieve_depth_map(self) -> NumpyDepthMapType:
         """
@@ -389,6 +454,8 @@ class Realsense(RGBDCamera):
         """
         if not self._depth_enabled:
             raise RuntimeError("Cannot retrieve depth data if depth is disabled")
+        if self._depth_frame is None:
+            raise RuntimeError("_grab_images must be called before retrieving depth data")
         frame = self._depth_frame
         image = np.asanyarray(frame.get_data()).astype(np.float32)
         return image * self.depth_factor
@@ -409,10 +476,12 @@ class Realsense(RGBDCamera):
         """
         if not self._depth_enabled:
             raise RuntimeError("Cannot retrieve depth data if depth is disabled")
+        if self._depth_frame is None:
+            raise RuntimeError("_grab_images must be called before retrieving depth data")
         frame = self._depth_frame
         frame_colorized = self.colorizer.colorize(frame)
         image = np.asanyarray(frame_colorized.get_data())  # this is uint8 with 3 channels
-        return image
+        return image.copy()
 
     def _retrieve_colored_point_cloud(self) -> PointCloud:
         """
@@ -430,6 +499,8 @@ class Realsense(RGBDCamera):
         """
         if not self._pointcloud_enabled:
             raise RuntimeError("Cannot retrieve point cloud if point cloud is disabled")
+        if self._point_cloud is None:
+            raise RuntimeError("_grab_images must be called before retrieving a point cloud")
         return self._point_cloud
 
     def _retrieve_confidence_map(self) -> NumpyConfidenceMapType:
@@ -449,7 +520,7 @@ class Realsense(RGBDCamera):
         # Compute confidence map based on the disparity between the two IR images.
         if not self._confidence_enabled:
             raise RuntimeError("Cannot retrieve confidence data if confidence is disabled")
-        if not isinstance(self._composite_frame, rs.composite_frame):
+        if self._infrared_frame_1 is None or self._infrared_frame_2 is None:
             raise RuntimeError("_grab_images must be called before retrieving images")
         ir1_frame = self._infrared_frame_1
         ir2_frame = self._infrared_frame_2
@@ -464,8 +535,8 @@ class Realsense(RGBDCamera):
         if not hasattr(self, "_stereo_sgbm"):
             max_disp = 160  # must be divisible by 16
             window_size = 3
-            p1 = 216  # 24 * window_size ** 2
-            p2 = 864  # 96 * window_size ** 2
+            p1 = 8 * window_size**2
+            p2 = 32 * window_size**2
             pre_filter_cap = 63
 
             self._stereo_sgbm = cv2.StereoSGBM.create(
@@ -481,8 +552,8 @@ class Realsense(RGBDCamera):
         left_matcher = self._stereo_sgbm
         wls_filter = cv2.ximgproc.createDisparityWLSFilter(left_matcher)
         right_matcher = cv2.ximgproc.createRightMatcher(left_matcher)
-        left_disp = left_matcher.compute(ir1, ir2).astype(np.float32) / 16.0
-        right_disp = right_matcher.compute(ir2, ir1).astype(np.float32) / 16.0
+        left_disp = left_matcher.compute(ir1, ir2)
+        right_disp = right_matcher.compute(ir2, ir1)
         wls_filter.setLambda(wls_lambda)
         wls_filter.setSigmaColor(wls_sigma)
         wls_filter.filter(left_disp, ir1, disparity_map_right=right_disp)

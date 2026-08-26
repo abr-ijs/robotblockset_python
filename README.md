@@ -362,36 +362,54 @@ pip install aiohttp aiofiles
 
 ## Documentation
 
-RBS provides several tutorial notebooks in `robotblockset/tutorials`, which can help you to get started and explore specific backends and workflows:
+RBS provides tutorial notebooks in [`src/robotblockset/tutorials`](src/robotblockset/tutorials) for learning the core concepts and exploring specific backends and workflows. A suggested progression is:
 
-- `tutorial_spatial_operations`
-- `tutorial_motion_generation`
-- `tutorial_robots`
-- `tutorial_platforms`
-- `tutorial_mobile_robots`
-- `tutorial_multi_robots`
-- `tutorial_kinematic_models`
-- `tutorial_optimal_trajectory`
-- `tutorial_robot_path_and_trajectory_generation`
-- `tutorial_generation_collision-free_trajectories`
-- `tutorial_image_video_pymujoco`
-- `tutorial_mujoco`
-- `tutorial_custom_controller_pymujoco`
-- `tutorial_generate_MJCF_scene`
-- `tutorial_genesis`
-- `tutorial_graphics`
-- `tutorial_franka_pandapy`
-- `tutorial_franka_ros2`
-- `tutorial_rbf`
-- `tutorial_robotiq_gripper`
-- `tutorial_ur_rtde`
-- `tutorial_calibrate_camera_charuco`
-- `tutorial_calibrate_camera_checker`
-- `tutorial_image_transform`
+### Beginners
 
-RBS also provides example notebooks and scripts in `robotblockset/examples`, which can be additional help when adapting the toolbox to your own robots, scenes, and applications.
+- [`tutorial_spatial_operations`](src/robotblockset/tutorials/tutorial_spatial_operations.ipynb) — spatial representations, transformations, and interpolation
+- [`tutorial_motion_generation`](src/robotblockset/tutorials/tutorial_motion_generation.ipynb) — motion and path generation
+- [`tutorial_robots`](src/robotblockset/tutorials/tutorial_robots.ipynb) — working with robots
+- [`tutorial_platforms`](src/robotblockset/tutorials/tutorial_platforms.ipynb) — working with platforms
+- [`tutorial_mobile_robots`](src/robotblockset/tutorials/tutorial_mobile_robots.ipynb) — working with mobile robots
+- [`tutorial_graphics`](src/robotblockset/tutorials/tutorial_graphics.ipynb) — graphics utilities
+
+### Intermediate
+
+- [`tutorial_multi_robots`](src/robotblockset/tutorials/tutorial_multi_robots.ipynb) — coordinated multi-robot systems
+- [`tutorial_kinematic_models`](src/robotblockset/tutorials/tutorial_kinematic_models.ipynb) — analytical kinematic models
+- [`tutorial_robot_path_and_trajectory_generation`](src/robotblockset/tutorials/tutorial_robot_path_and_trajectory_generation.ipynb) — robot paths and trajectories
+- [`tutorial_optimal_trajectory`](src/robotblockset/tutorials/tutorial_optimal_trajectory.ipynb) — time-optimal trajectories
+- [`tutorial_rbf`](src/robotblockset/tutorials/tutorial_rbf.ipynb) — radial basis functions (RBF) for path encoding
+- [`tutorial_dmp`](src/robotblockset/tutorials/tutorial_dmp.ipynb) — dynamic motion primitives (DMP) for path encoding
+- [`tutorial_mujoco`](src/robotblockset/tutorials/tutorial_mujoco.ipynb) — simulating robot systems with MuJoCo
+- [`tutorial_generate_MJCF_scene`](src/robotblockset/tutorials/tutorial_generate_MJCF_scene.ipynb) — generating basic MJCF robot models
+- [`tutorial_image_video_pymujoco`](src/robotblockset/tutorials/tutorial_image_video_pymujoco.ipynb) — generating images and videos with MuJoCo
+- [`tutorial_genesis`](src/robotblockset/tutorials/tutorial_genesis.ipynb) — using the Genesis backend
+- [`tutorial_robotiq_gripper`](src/robotblockset/tutorials/tutorial_robotiq_gripper.ipynb) — controlling a Robotiq gripper
+- [`tutorial_franka_pandapy`](src/robotblockset/tutorials/tutorial_franka_pandapy.ipynb) — controlling Franka robots through `panda-py`
+- [`tutorial_ur_rtde`](src/robotblockset/tutorials/tutorial_ur_rtde.ipynb) — controlling Universal Robots through RTDE
+
+### Advanced
+
+- [`tutorial_custom_controller_pymujoco`](src/robotblockset/tutorials/tutorial_custom_controller_pymujoco.ipynb) — implementing custom PyMuJoCo controllers
+- [`tutorial_generation_collision-free_trajectories`](src/robotblockset/tutorials/tutorial_generation_collision-free_trajectories.ipynb) — generating collision-free trajectories
+- [`tutorial_moving_obstacle_trajectories`](src/robotblockset/tutorials/tutorial_moving_obstacle_trajectories.ipynb) — repairing collision-free trajectories after obstacles move
+- [`tutorial_collision_free_trajectories_welded_objects`](src/robotblockset/tutorials/tutorial_collision_free_trajectories_welded_objects.ipynb) — planning collision-free trajectories for robots with welded objects
+- [`tutorial_calibrate_camera_charuco`](src/robotblockset/tutorials/tutorial_calibrate_camera_charuco.ipynb) — camera calibration with a ChArUco board
+- [`tutorial_calibrate_camera_checker`](src/robotblockset/tutorials/tutorial_calibrate_camera_checker.ipynb) — camera calibration with a checkerboard
+- [`tutorial_calibrate_eye_in_hand_charuco`](src/robotblockset/tutorials/tutorial_calibrate_eye_in_hand_charuco.ipynb) — eye-in-hand camera calibration with a ChArUco board
+- [`tutorial_franka_ros2`](src/robotblockset/tutorials/tutorial_franka_ros2.ipynb) — controlling Franka robots through ROS 2
+
+RBS also provides example notebooks and scripts in [`src/robotblockset/examples`](src/robotblockset/examples), which can be additional help when adapting the toolbox to your own robots, scenes, and applications.
 
 ## API documentation
+
+The API documentation is available online at:
+
+- https://abr-ijs.github.io/robotblockset_python/
+
+
+### Manual generation
 
 The repository includes a Sphinx configuration under `docs` for generating API documentation directly from module, class, method, and function docstrings.
 

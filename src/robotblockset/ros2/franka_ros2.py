@@ -34,6 +34,8 @@ import time
 class fr3(robot_ros2, fr3_spec):
     def __init__(self, name: str = "fr3", ns: str = "", control_strategy: str = "CartesianImpedance", SIM: bool = False) -> None:
         """Initialize the ROS 2 Franka FR3 robot wrapper."""
+        namespace = "" if ns is None or ns == "" else "/" + str(ns).strip("/")
+
         # Initialize specification (kinematics, joint names, etc.)
         fr3_spec.__init__(self)
         self.joint_names = [f"{name}_joint{i+1}" for i in range(self.nj)]
@@ -42,7 +44,7 @@ class fr3(robot_ros2, fr3_spec):
         cartesian_impedance_controller = CsfCartesianImpedanceControllerInterface(
             ros_plugin_name="cartesian_impedance_controller",
             topic="cartesian_command",
-            namespace=ns,
+            namespace=namespace,
             Kp=np.array([2000.0, 2000.0, 2000.0]),
             Kr=np.array([30.0, 30.0, 30.0]),
             R=np.eye(3),
@@ -50,20 +52,20 @@ class fr3(robot_ros2, fr3_spec):
             command_frame=f"{name}_link8",
         )
 
-        joint_position_trajectory_controller = JointTrajectoryControllerInterface(ros_plugin_name="fr3_arm_controller", topic="joint_trajectory", action="follow_joint_trajectory", namespace=ns)
-        joint_position_controller = JointPositionControllerInterface(ros_plugin_name="fr3_arm_controller", topic="joint_trajectory", namespace=ns)
+        joint_position_trajectory_controller = JointTrajectoryControllerInterface(ros_plugin_name="fr3_arm_controller", topic="joint_trajectory", action="follow_joint_trajectory", namespace=namespace)
+        joint_position_controller = JointPositionControllerInterface(ros_plugin_name="fr3_arm_controller", topic="joint_trajectory", namespace=namespace)
 
         # Initialize robot base class
         robot_ros2.__init__(
             self,
             name=name,
-            namespace=ns,
+            namespace=namespace,
             strategy_to_controller_interface_mapping={
                 "CartesianImpedance": cartesian_impedance_controller,
                 "JointPositionTrajectory": joint_position_trajectory_controller,
                 "JointPosition": joint_position_controller,
             },
-            joint_states_topic=f"{ns}/joint_states",
+            joint_states_topic="joint_states",
             control_strategy=control_strategy,
         )
 
@@ -102,7 +104,7 @@ class fr3(robot_ros2, fr3_spec):
 
         # Finalize robot state
         self.Init()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     def Check(self, silent: bool = False) -> list:
         """Return the current list of detected robot issues."""
@@ -137,7 +139,7 @@ class fr3(robot_ros2, fr3_spec):
             are not reflected here.
         """
         if self._collision_behavior is None:
-            self.Message("GetFullCollisionBehavior: No collision behavior set internally", 1)
+            self.ErrorMessage("GetFullCollisionBehavior: No collision behavior set internally")
             return None
         return self._collision_behavior
 
@@ -213,7 +215,7 @@ class fr3(robot_ros2, fr3_spec):
         """
 
         if self.SIM:
-            self.Message("SetFullCollisionBehavior: Not available in SIM mode", 1)
+            self.ErrorMessage("SetFullCollisionBehavior: Not available in SIM mode")
             return 0
 
         def _AsFloatList(x: ArrayLike, n: int, name: str) -> list[float]:
@@ -249,10 +251,10 @@ class fr3(robot_ros2, fr3_spec):
                 'lower_force_nom': request.lower_force_thresholds_nominal,
                 'upper_force_nom': request.upper_force_thresholds_nominal,
             }
-            self.Message("SetFullCollisionBehavior: Collision behavior updated", 2)
+            self.DebugMessage("SetFullCollisionBehavior: Collision behavior updated")
             return 0
         else:
-            self.Message(f"SetFullCollisionBehavior: Service call failed {future.exception()}", 0)
+            self.ErrorMessage(f"SetFullCollisionBehavior: Service call failed {future.exception()}")
             return -1
 
     def ErrorRecovery(self) -> int:
@@ -268,36 +270,36 @@ class fr3(robot_ros2, fr3_spec):
             ``0`` on success, ``-1`` on failure.
         """
         if self.SIM:
-            self.Message("ErrorRecovery: Not available in SIM mode", 1)
+            self.WarningMessage("ErrorRecovery: Not available in SIM mode")
             return -1
         
         goal_handle_future = self._error_recovery_client.send_goal_async(ErrorRecoveryAction.Goal())
         while rclpy.ok() and not goal_handle_future.done():
             sleep(0.01)
         if not goal_handle_future.done() or goal_handle_future.result() is None:
-            self.Message("ErrorRecovery: Goal rejected or server unavailable", 0)
+            self.ErrorMessage("ErrorRecovery: Goal rejected or server unavailable")
             return -1
         goal_handle = goal_handle_future.result()
         if not goal_handle.accepted:
-            self.Message("ErrorRecovery: Goal rejected by action server", 0)
+            self.ErrorMessage("ErrorRecovery: Goal rejected by action server")
             return -1
         result_future = goal_handle.get_result_async()
         while rclpy.ok() and not result_future.done():
             sleep(0.01)
         if result_future.done() and result_future.result() is not None:
-            self.Message("ErrorRecovery: Robot error recovered", 2)
+            self.DebugMessage("ErrorRecovery: Robot error recovered")
             
             # Hardware may be in unconfigured state after error recovery.
             # Properly configure and activate the hardware interface.
             if not self._control_helper.configure_hardware("FrankaHardwareInterface"):
-                self.Message("ErrorRecovery: Failed to configure hardware", 0)
+                self.ErrorMessage("ErrorRecovery: Failed to configure hardware")
                 return -1
-            self.Message("ErrorRecovery: Hardware configured", 2)
+            self.DebugMessage("ErrorRecovery: Hardware configured")
             
             if not self._control_helper.activate_hardware("FrankaHardwareInterface"):
-                self.Message("ErrorRecovery: Failed to activate hardware", 0)
+                self.ErrorMessage("ErrorRecovery: Failed to activate hardware")
                 return -1
-            self.Message("ErrorRecovery: Hardware activated", 2)
+            self.DebugMessage("ErrorRecovery: Hardware activated")
 
             # Ensure controller is operational after hardware reactivation.
             ctrl_name = self.controller._ros_plugin_name
@@ -305,28 +307,28 @@ class fr3(robot_ros2, fr3_spec):
             if ctrl_state == "active":
                 # Force a restart cycle now that command interfaces are available.
                 if not self._control_helper.deactivate(ctrl_name):
-                    self.Message("ErrorRecovery: Failed to deactivate controller after hardware activation", 0)
+                    self.ErrorMessage("ErrorRecovery: Failed to deactivate controller after hardware activation")
                     return -1
                 if not self._control_helper.activate(ctrl_name):
-                    self.Message("ErrorRecovery: Failed to reactivate controller after restart", 0)
+                    self.ErrorMessage("ErrorRecovery: Failed to reactivate controller after restart")
                     return -1
             else:
                 if not self._control_helper.activate(ctrl_name):
-                    self.Message("ErrorRecovery: Failed to activate controller", 0)
+                    self.ErrorMessage("ErrorRecovery: Failed to activate controller")
                     return -1
-            self.Message("ErrorRecovery: Controller ready", 2)
+            self.DebugMessage("ErrorRecovery: Controller ready")
             
-            self.Message("ErrorRecovery: Recovery complete", 2)
+            self.DebugMessage("ErrorRecovery: Recovery complete")
             return 0
         else:
-            self.Message(f"ErrorRecovery: Failed {result_future.exception()}", 0)
+            self.ErrorMessage(f"ErrorRecovery: Failed {result_future.exception()}")
             return -1
 
     def SetLoad(self, mass: float, COM: tuple = [0, 0, 0], inertia: tuple = None) -> int:
         """Update the load configuration on the physical robot."""
 
         if self.SIM:
-            self.Message("SetLoad: Not available in SIM mode", 1)
+            self.ErrorMessage("SetLoad: Not available in SIM mode")
             return 0
 
         if (not isscalar(mass)) and (mass <= 0):
@@ -345,10 +347,10 @@ class fr3(robot_ros2, fr3_spec):
             sleep(0.01)
         self._control_helper.activate(self.controller._ros_plugin_name)
         if future.done() and future.result() is not None:
-            self.Message(f"SetLoad: Load set to mass={mass}, COM={COM}, inertia={inertia}", 2)
+            self.DebugMessage(f"SetLoad: Load set to mass={mass}, COM={COM}, inertia={inertia}")
             return 0
         else:
-            self.Message(f"SetLoad: Service call failed {future.exception()}", 0)
+            self.ErrorMessage(f"SetLoad: Service call failed {future.exception()}")
             return -1
 
     def SetTCP(self, *tcp: np.ndarray, frame: str = "Gripper", send_to_robot: bool = True, EE_frame: str = "Flage") -> int:
@@ -391,7 +393,7 @@ class fr3(robot_ros2, fr3_spec):
         """Send a TCP frame update request to the physical robot."""
 
         if self.SIM:
-            self.Message("SetTCPFrame: Not available in SIM mode", 1)
+            self.ErrorMessage("SetTCPFrame: Not available in SIM mode")
             return 0
 
         transformation = matrix(transformation, shape=(4, 4))
@@ -405,10 +407,10 @@ class fr3(robot_ros2, fr3_spec):
             sleep(0.01)
         self._control_helper.activate(self.controller._ros_plugin_name)
         if future.done() and future.result() is not None:
-            self.Message(f"SetTCPFrame: TCP frame set to \n{transformation}", 2)
+            self.DebugMessage(f"SetTCPFrame: TCP frame set to \n{transformation}")
             return 0
         else:
-            self.Message(f"SetTCPFrame: Service call failed {future.exception()}", 0)
+            self.ErrorMessage(f"SetTCPFrame: Service call failed {future.exception()}")
             return 1
 
 

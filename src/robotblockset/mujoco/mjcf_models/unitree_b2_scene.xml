@@ -39,7 +39,7 @@
       <general biastype="none" biasprm="0 0"/>
       <default class="z1_robot">
         <joint damping="1" frictionloss="1"/>
-        <general forcerange="-300 300" biastype="affine" gainprm="500" biasprm="0 -500 -40"/>
+        <general forcerange="-300 300" biastype="affine" gainprm="2000" biasprm="0 -2000 -80"/>
         <default class="z1_visual">
           <geom type="mesh" contype="0" conaffinity="0" group="2"/>
         </default>

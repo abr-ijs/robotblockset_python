@@ -22,12 +22,12 @@ from robotblockset.robot_spec import ur10_spec, ur10e_spec
 try:
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy")
+    raise RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy") from None
 
 try:
     from geometry_msgs.msg import WrenchStamped
 except Exception as e:
-    raise e from RuntimeError("Problems with importing ROS2 messages. Check if all are installed.")
+    raise RuntimeError("Problems with importing ROS2 messages. Check if all are installed.") from None
 
 
 # Check for UR specific message imports
@@ -102,7 +102,7 @@ class ur_ros2(robot_ros2):
         self._start_spinning(wait_for_state=True)
 
         self.Init()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     # States
     def _robot_mode_callback(self, msg: RobotMode) -> None:  # pyright: ignore[reportInvalidTypeForm]
@@ -182,9 +182,9 @@ class ur_ros2(robot_ros2):
             _err = _err + [f"\nRobot mode {self.RobotModeStr()}"]
         if len(_err) > 0:
             if not silent:
-                self.Message("Robot not ready/active: " + ", ".join(_err), 0)
+                self.ErrorMessage("Robot not ready/active: " + ", ".join(_err))
         elif not silent:
-            self.Message("Robot ready and active", 2)
+            self.DebugMessage("Robot ready and active")
         return _err
 
     def RobotModeStr(self) -> str:

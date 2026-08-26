@@ -176,6 +176,14 @@ class Zed(StereoRGBDCamera):
             logger.error("Could not open Zed camera. Sometimes, unplugging the camera and plugging it back in helps.\n" "Alternatively, try to reboot the camera by running `ZED_Explorer --reboot` in a terminal.")
             raise IndexError(f"Could not open Zed camera, error = {status}")
 
+        # The SDK may negotiate a different FPS than requested and SVO input
+        # determines its own resolution. Report the configuration that was
+        # actually opened rather than the requested values.
+        camera_configuration = self.camera.get_camera_information().camera_configuration
+        self._fps = camera_configuration.fps
+        actual_resolution = camera_configuration.resolution
+        self._resolution = (actual_resolution.width, actual_resolution.height)
+
         # TODO: create a configuration class for the runtime parameters
         self.runtime_params = sl.RuntimeParameters()
         # Enabling fill mode changed for SDK 4.0: https://www.stereolabs.com/developers/release/4.0/migration-guide/
@@ -202,7 +210,7 @@ class Zed(StereoRGBDCamera):
         self.confidence_map = None
 
     @property
-    def fps(self) -> int:
+    def fps(self) -> float:
         """The frame rate of the camera, in frames per second."""
         return self._fps
 
@@ -308,7 +316,13 @@ class Zed(StereoRGBDCamera):
         # we might want to consider running this in a seperate thread and using a queue to store the images?
         error_code = self.camera.grab(self.runtime_params)
         if error_code != sl.ERROR_CODE.SUCCESS:
-            raise IndexError("Could not grab new camera frame")
+            raise RuntimeError(f"Could not grab new camera frame, error = {error_code}")
+
+    @staticmethod
+    def _check_retrieval_status(status: Any, operation: str) -> None:
+        """Raise a descriptive exception when a ZED retrieval fails."""
+        if status != sl.ERROR_CODE.SUCCESS:
+            raise RuntimeError(f"ZED SDK {operation} failed, error = {status}")
 
     def _retrieve_rgb_image(self, view: str = StereoRGBDCamera.LEFT_RGB) -> NumpyFloatImageType:
         """
@@ -355,10 +369,12 @@ class Zed(StereoRGBDCamera):
             raise ValueError(f"view must be one of {self._VIEWS}, but was {view}")
         image_bgra: OpenCVIntImageType
         if view == StereoRGBDCamera.RIGHT_RGB:
-            self.camera.retrieve_image(self.image_matrix_right, sl.VIEW.RIGHT)
+            status = self.camera.retrieve_image(self.image_matrix_right, sl.VIEW.RIGHT)
+            self._check_retrieval_status(status, "right RGB image retrieval")
             image_bgra = self.image_matrix_right.get_data()
         else:
-            self.camera.retrieve_image(self.image_matrix, sl.VIEW.LEFT)
+            status = self.camera.retrieve_image(self.image_matrix, sl.VIEW.LEFT)
+            self._check_retrieval_status(status, "left RGB image retrieval")
             image_bgra = self.image_matrix.get_data()
 
         image = cv2.cvtColor(image_bgra, cv2.COLOR_BGRA2RGB)
@@ -382,7 +398,8 @@ class Zed(StereoRGBDCamera):
             raise RuntimeError("Cannot retrieve depth data if depth mode is NONE")
         if not self.depth_enabled:
             raise RuntimeError("Cannot retrieve depth data if depth is disabled")
-        self.camera.retrieve_measure(self.depth_matrix, sl.MEASURE.DEPTH)
+        status = self.camera.retrieve_measure(self.depth_matrix, sl.MEASURE.DEPTH)
+        self._check_retrieval_status(status, "depth-map retrieval")
         depth_map = self.depth_matrix.get_data()
         return depth_map
 
@@ -404,7 +421,8 @@ class Zed(StereoRGBDCamera):
             raise RuntimeError("Cannot retrieve depth data if depth mode is NONE")
         if not self.depth_enabled:
             raise RuntimeError("Cannot retrieve depth data if depth is disabled")
-        self.camera.retrieve_image(self.depth_image_matrix, sl.VIEW.DEPTH)
+        status = self.camera.retrieve_image(self.depth_image_matrix, sl.VIEW.DEPTH)
+        self._check_retrieval_status(status, "depth-image retrieval")
         image_bgra = self.depth_image_matrix.get_data()
         # image = image[..., :3]
         image = cv2.cvtColor(image_bgra, cv2.COLOR_BGRA2RGB)
@@ -428,7 +446,8 @@ class Zed(StereoRGBDCamera):
             raise RuntimeError("Cannot retrieve depth data if depth mode is NONE")
         if not self.depth_enabled:
             raise RuntimeError("Cannot retrieve depth data if depth is disabled")
-        self.camera.retrieve_measure(self.point_cloud_matrix, sl.MEASURE.XYZ)
+        status = self.camera.retrieve_measure(self.point_cloud_matrix, sl.MEASURE.XYZ)
+        self._check_retrieval_status(status, "point-cloud retrieval")
         # shape (width, height, 4) with the 4th dim being x,y,z,(rgba packed into float)
         # can be nan,nan,nan, nan (no point in the point_cloud on this pixel)
         # or x,y,z, nan (no color information on this pixel??)
@@ -450,7 +469,12 @@ class Zed(StereoRGBDCamera):
         NumpyConfidenceMapType
             Confidence map in ``[0, 1]``, where higher is better.
         """
-        self.camera.retrieve_measure(self.confidence_matrix, sl.MEASURE.CONFIDENCE)
+        if self.depth_mode == self.NONE_DEPTH_MODE:
+            raise RuntimeError("Cannot retrieve confidence data if depth mode is NONE")
+        if not self.depth_enabled:
+            raise RuntimeError("Cannot retrieve confidence data if depth is disabled")
+        status = self.camera.retrieve_measure(self.confidence_matrix, sl.MEASURE.CONFIDENCE)
+        self._check_retrieval_status(status, "confidence-map retrieval")
         zed_confidence_map = self.confidence_matrix.get_data()  # single channel float32 image
         # The ZED confidence map is in the range [0, 100], where 0 is the highest confidence and 100 the lowest.
         # See: https://www.stereolabs.com/docs/depth-sensing/depth-settings#depth-confidence-filtering
@@ -487,7 +511,7 @@ class Zed(StereoRGBDCamera):
         can be used to select a device ID or to check if cameras are connected.
         """
         device_list = sl.Camera.get_device_list()
-        return device_list
+        return [str(device.serial_number) for device in device_list]
 
     # manage resources
     # this is important if you want to reuse the camera

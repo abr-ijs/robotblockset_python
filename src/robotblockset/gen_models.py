@@ -482,7 +482,7 @@ def gen_kinmodel_dh_all(number_of_joints: int, filename: Optional[str] = None) -
     for i in range(nj):
         TX[:, :, i] = T
         T_i = dh_transform(a[i], alpha[i], d[i], q[i])
-        T = T * T_i
+        T = T @ T_i
     TX[:, :, nj] = T
 
     p = T[:3, 3]  # Position
@@ -499,7 +499,7 @@ def gen_kinmodel_dh_all(number_of_joints: int, filename: Optional[str] = None) -
         f = open(filename, "w")
         f.write('"""Robot models\n')
         f.write("\n")
-        f.write("Copyright (c) 2024 by IJS Leon Zlajpah \n")
+        f.write("Copyright (c) 2024- by IJS Leon Zlajpah \n")
         f.write("\n")
         f.write('"""\n')
         f.write("import numpy as np \n")
@@ -663,7 +663,7 @@ def gen_kinmodel_dh(robot: Dict[str, Any], filename: Optional[str] = None) -> No
     for i in range(nj):
         TX[:, :, i] = T
         T_i = dh_transform(a[i], alpha[i], d[i], q[i])
-        T = T * T_i
+        T = T @ T_i
     TX[:, :, nj] = T
 
     p = T[:3, 3]  # Position
@@ -680,7 +680,7 @@ def gen_kinmodel_dh(robot: Dict[str, Any], filename: Optional[str] = None) -> No
         f = open(filename, "w")
         f.write('"""Robot models\n')
         f.write("\n")
-        f.write("Copyright (c) 2024 by IJS Leon Zlajpah \n")
+        f.write("Copyright (c) 2024- by IJS Leon Zlajpah \n")
         f.write("\n")
         f.write('"""\n')
         f.write("import numpy as np \n")
@@ -866,7 +866,7 @@ def symbolic_origin_matrix(origin_np: HomogeneousMatrixType, pos_prefix: str = "
     Rx = sp.rot_axis1(-rpy_sym[0])
     Ry = sp.rot_axis2(-rpy_sym[1])
     Rz = sp.rot_axis3(-rpy_sym[2])
-    R_sym = Rz * Ry * Rx
+    R_sym = Rz @ Ry @ Rx
 
     T_sym = sp.eye(4)
     T_sym[:3, :3] = R_sym
@@ -1147,7 +1147,7 @@ def compute_forward_kinematics(robot: URDF, start_link: str, end_link: str) -> T
             nj += 1
         else:
             T_joint = sp.eye(4)
-        T = T * T_origin * T_joint
+        T = T @ T_origin @ T_joint
     p = T[:3, 3]
     R = T[:3, :3]
     Q = sp.Matrix(Q)
@@ -1208,7 +1208,7 @@ def gen_kinmodel_urdf(robot_name: str, urdf_path: str, description: Optional[str
         f = open(filename, "w")
         f.write('"""Robot models\n')
         f.write("\n")
-        f.write("Copyright (c) 2025 by IJS Leon Zlajpah \n")
+        f.write("Copyright (c) 2024- by IJS Leon Zlajpah \n")
         f.write("\n")
         f.write('"""\n')
         f.write("import numpy as np \n")
@@ -1394,7 +1394,7 @@ def compute_gravity_model(
             T_joint = sp.eye(4)
             joint_inds.append(0)
 
-        T = T * T_origin * T_joint
+        T = T @ T_origin @ T_joint
         TL.append(T)
 
     # COM transforms and gravity contribution
@@ -1418,21 +1418,21 @@ def compute_gravity_model(
                         Lc_vars.append((sym_lc, com_np[k]))
                 T_com = sp.eye(4)
                 T_com[:3, 3] = sp.Matrix(com_sym)
-                Tm = TL[i] * T_com
+                Tm = TL[i] @ T_com
                 Jp = Tm[:3, 3].jacobian(sp.Matrix(Q))
                 if abs(mass) > 1e-8:
                     sym_mass = sp.Symbol(f"m{len(mass_vars) + 1}", real=True)
                     mass_vars.append((sym_mass, mass))
-                    grav -= (sym_mass * GT.T * Jp).T
+                    grav -= (sym_mass * GT.T @ Jp).T
 
     # External load
     mL = sp.Symbol("mLoad", real=True)
     mCOM = sp.Matrix([sp.Symbol(f"mCOM{i + 1}", real=True) for i in range(3)])
     TmCOM = sp.eye(4)
     TmCOM[:3, 3] += mCOM
-    Tm = TL[-1] * TmCOM
+    Tm = TL[-1] @ TmCOM
     Jp = Tm[:3, 3].jacobian(sp.Matrix(Q))
-    grav -= (mL * GT.T * Jp).T
+    grav -= (mL * GT.T @ Jp).T
     return grav, Q, a_vars, p_vars, Lc_vars, mass_vars
 
 
@@ -1484,7 +1484,7 @@ def gen_gravmodel_urdf(robot_name: str, urdf_path: str, description: Optional[st
         f = open(filename, "w")
         f.write('"""Robot models\n')
         f.write("\n")
-        f.write("Copyright (c) 2025 by IJS Leon Zlajpah \n")
+        f.write("Copyright (c) 2024- by IJS Leon Zlajpah \n")
         f.write("\n")
         f.write('"""\n')
         f.write("import numpy as np \n")
@@ -1610,7 +1610,7 @@ def gen_kinmodel_mjcf(robot_name: str, xml_path: str, description: Optional[str]
         f = open(filename, "w")
         f.write('"""Robot models\n')
         f.write("\n")
-        f.write("Copyright (c) 2025 by IJS Leon Zlajpah \n")
+        f.write("Copyright (c) 2024- by IJS Leon Zlajpah \n")
         f.write("\n")
         f.write('"""\n')
         f.write("import numpy as np \n")
@@ -1770,7 +1770,7 @@ def gen_gravmodel_mjcf(robot_name: str, xml_path: str, description: Optional[str
         f = open(filename, "w")
         f.write('"""Robot models\n')
         f.write("\n")
-        f.write("Copyright (c) 2025 by IJS Leon Zlajpah \n")
+        f.write("Copyright (c) 2024- by IJS Leon Zlajpah \n")
         f.write("\n")
         f.write('"""\n')
         f.write("import numpy as np \n")
@@ -1855,17 +1855,17 @@ if __name__ == "__main__":
 
     models_filename = "test_robot_models.py"
     gen_kinmodel_dh(panda, filename=models_filename)
-    gen_kinmodel_dh(iiwa, filename=models_filename)
-    gen_kinmodel_dh(lwr, filename=models_filename)
-    gen_kinmodel_dh(ur10, filename=models_filename)
-    gen_kinmodel_dh(ur5, filename=models_filename)
-    gen_kinmodel_dh(ur10e, filename=models_filename)
-    gen_kinmodel_dh(ur5e, filename=models_filename)
-    gen_kinmodel_dh(pa10, filename=models_filename)
-    gen_kinmodel_dh(jaco2, filename=models_filename)
+    # gen_kinmodel_dh(iiwa, filename=models_filename)
+    # gen_kinmodel_dh(lwr, filename=models_filename)
+    # gen_kinmodel_dh(ur10, filename=models_filename)
+    # gen_kinmodel_dh(ur5, filename=models_filename)
+    # gen_kinmodel_dh(ur10e, filename=models_filename)
+    # gen_kinmodel_dh(ur5e, filename=models_filename)
+    # gen_kinmodel_dh(pa10, filename=models_filename)
+    # gen_kinmodel_dh(jaco2, filename=models_filename)
 
     gen_kinmodel_dh_all(7, filename=models_filename)
 
     # gen_kinmodel_urdf("urdf_robot", "robotblockset/urdf_models/panda/panda.urdf", description="My Sample Robot", initial_link="world", final_link="panda_link8", prefix="", filename=models_filename)
 
-    # gen_gravmodel_urdf("urdf_robot", "robotblockset/urdf_models/panda/panda.urdf", description="My Sample Robot", initial_link="world", final_link="panda_link8", prefix="", filename=models_filename)
+    gen_gravmodel_urdf("panda_urdf", "robotblockset/urdf_models/panda/panda.urdf", description="Gravity model Panda", initial_link="world", final_link="panda_link8", prefix="", filename=models_filename)

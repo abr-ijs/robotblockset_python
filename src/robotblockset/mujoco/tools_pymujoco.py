@@ -1,7 +1,7 @@
 """Utility helpers for working with Python MuJoCo models and data.
 
 This module provides convenience functions for querying MuJoCo model
-structure, navigating bodies and geoms, accessing keyframes and actuator
+structure, navigating bodies, geoms, and sites, accessing keyframes and actuator
 ranges, and performing environment-distance or collision checks.
 
 Copyright (c) 2024- Jozef Stefan Institute
@@ -13,18 +13,23 @@ from typing import Iterable, Sequence, Tuple, List, Union, SupportsInt, Optional
 import numpy as np
 from copy import copy
 import xml.etree.ElementTree as ET
+from robotblockset.transformations import map_pose
 
 try:
     import mujoco
 except Exception as e:
-    raise e from RuntimeError("MuJoCo not installed. \nYou can install MuJoCo through pip:\n   pip install mujoco")
+    raise ModuleNotFoundError(f"{e}\nMuJoCo not installed. \nYou can install MuJoCo through pip:\n   pip install mujoco") from None
 
 # Constants
 BODY = mujoco.mjtObj.mjOBJ_BODY
 GEOM = mujoco.mjtObj.mjOBJ_GEOM
+SITE = mujoco.mjtObj.mjOBJ_SITE
 JOINT = mujoco.mjtObj.mjOBJ_JOINT
 KEY = mujoco.mjtObj.mjOBJ_KEY
 ACTUATOR = mujoco.mjtObj.mjOBJ_ACTUATOR
+
+CONNECT = mujoco.mjtEq.mjEQ_CONNECT
+WELD = mujoco.mjtEq.mjEQ_WELD
 
 
 def save_state_to_keyframe(model: mujoco.MjModel, data: mujoco.MjData, k: int, time: Optional[float] = None, include_act: bool = True, include_mocap: bool = True) -> None:
@@ -74,23 +79,23 @@ def save_state_to_keyframe(model: mujoco.MjModel, data: mujoco.MjData, k: int, t
     if not (0 <= k < model.nkey):
         raise IndexError(f"keyframe index {k} out of range [0, {model.nkey})")
 
-    nq, nv, na, nm = model.nq, model.nv, model.na, model.nmocap
+    na, nm = model.na, model.nmocap
 
     # time
     model.key_time[k] = data.time if time is None else float(time)
 
     # generalized position/velocity
-    model.key_qpos[k * nq : (k + 1) * nq] = data.qpos
-    model.key_qvel[k * nv : (k + 1) * nv] = data.qvel
+    model.key_qpos[k, :] = data.qpos
+    model.key_qvel[k, :] = data.qvel
 
     # activations (if any actuators with dynamics)
     if include_act and na > 0:
-        model.key_act[k * na : (k + 1) * na] = data.act
+        model.key_act[k, :] = data.act
 
     # mocap bodies (if any)
     if include_mocap and nm > 0:
-        model.key_mpos[k * (3 * nm) : (k + 1) * (3 * nm)] = data.mocap_pos.ravel()
-        model.key_mquat[k * (4 * nm) : (k + 1) * (4 * nm)] = data.mocap_quat.ravel()
+        model.key_mpos[k, :] = data.mocap_pos.ravel()
+        model.key_mquat[k, :] = data.mocap_quat.ravel()
 
 
 def get_keyframe_qpos(model: mujoco.MjModel, name: str) -> np.ndarray:
@@ -209,10 +214,62 @@ def get_body_children(model: mujoco.MjModel, name_or_id: Union[int, str]) -> Lis
         Child body ids (may be empty).
     """
     bid = get_body_id(model, name_or_id)
-    return np.where(model.body_parentid == bid)[0].astype(int).tolist()
+    child_ids = np.where(model.body_parentid == bid)[0]
+    return child_ids[child_ids != bid].astype(int).tolist()
 
 
-def get_body_descendants(model: mujoco.MjModel, name_or_id: Union[int, str, Iterable[Union[int, str]]], include_self: bool = False, dedup: bool = True) -> List[int]:
+def get_root_body_of_body(model: mujoco.MjModel, name_or_id: Union[int, str, Iterable[Union[int, str]]], del_dup: bool = True) -> List[int]:
+    """
+    Root body ids of the non-world tree containing the given body/bodies.
+
+    The root body is the highest ancestor below worldbody. If the input body is
+    itself directly under worldbody, that body id is returned.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    name_or_id : Union[int, str, Iterable[Union[int, str]]]
+        One body identifier or an iterable of body identifiers.
+    del_dup : bool, optional
+        If `True`, remove duplicates when multiple bodies are passed.
+
+    Returns
+    -------
+    list of int
+        Root body ids.
+
+    Raises
+    ------
+    ValueError
+        If worldbody is passed, since it has no non-world root body.
+    """
+
+    def _root_for_one(b) -> int:
+        bid = get_body_id(model, b)
+        if bid == 0:
+            raise ValueError("Worldbody has no non-world root body")
+
+        cur = bid
+        parent = int(model.body_parentid[cur])
+        while parent != 0:
+            cur = parent
+            parent = int(model.body_parentid[cur])
+        return cur
+
+    if isinstance(name_or_id, Iterable) and not isinstance(name_or_id, (str, bytes)):
+        out: List[int] = []
+        for b in name_or_id:
+            out.append(_root_for_one(b))
+        if del_dup:
+            seen: set[int] = set()
+            out = [b for b in out if (b not in seen and not seen.add(b))]
+        return out
+    else:
+        return [_root_for_one(name_or_id)]
+
+
+def get_body_descendants(model: mujoco.MjModel, name_or_id: Union[int, str, Iterable[Union[int, str]]], include_self: bool = False, del_dup: bool = True) -> List[int]:
     """
     All descendant body ids for one or more roots.
 
@@ -224,7 +281,7 @@ def get_body_descendants(model: mujoco.MjModel, name_or_id: Union[int, str, Iter
         Root body identifier or iterable of root body identifiers.
     include_self : bool, optional
         If `True`, include each root body in the result.
-    dedup : bool, optional
+    del_dup : bool, optional
         If `True`, avoid duplicates if subtrees overlap.
 
     Returns
@@ -242,7 +299,7 @@ def get_body_descendants(model: mujoco.MjModel, name_or_id: Union[int, str, Iter
     children = [[] for _ in range(model.nbody)]
     for b in range(model.nbody):
         p = int(model.body_parentid[b])
-        if p >= 0:
+        if p >= 0 and p != b:
             children[p].append(b)
 
     out: List[int] = []
@@ -251,10 +308,10 @@ def get_body_descendants(model: mujoco.MjModel, name_or_id: Union[int, str, Iter
         stack = [root] if include_self else children[root].copy()
         while stack:
             cur = stack.pop()
-            if dedup and cur in seen:
+            if del_dup and cur in seen:
                 continue
             out.append(cur)
-            if dedup:
+            if del_dup:
                 seen.add(cur)
             stack.extend(children[cur])
     return out
@@ -284,7 +341,7 @@ def get_body_names(model: mujoco.MjModel, ids: Iterable[int]) -> List[str]:
     return names
 
 
-def get_geoms_of_body(model: mujoco.MjModel, name_or_id: Union[int, str, Iterable[Union[int, str]]], dedup: bool = True) -> List[int]:
+def get_geoms_of_body(model: mujoco.MjModel, name_or_id: Union[int, str, Iterable[Union[int, str]]], del_dup: bool = True) -> List[int]:
     """
     Geom ids directly attached to the given body/bodies (no descendants).
 
@@ -294,7 +351,7 @@ def get_geoms_of_body(model: mujoco.MjModel, name_or_id: Union[int, str, Iterabl
         Loaded MuJoCo model.
     name_or_id : Union[int, str, Iterable[Union[int, str]]]
         One body identifier or an iterable of body identifiers.
-    dedup : bool, optional
+    del_dup : bool, optional
         If `True`, remove duplicates when multiple bodies are passed.
 
     Returns
@@ -313,12 +370,457 @@ def get_geoms_of_body(model: mujoco.MjModel, name_or_id: Union[int, str, Iterabl
         out: List[int] = []
         for b in name_or_id:
             out.extend(_geoms_for_one(b))
-        if dedup:
+        if del_dup:
             seen: set[int] = set()
             out = [g for g in out if (g not in seen and not seen.add(g))]
         return out
     else:
         return _geoms_for_one(name_or_id)
+
+
+def get_site_id(model: mujoco.MjModel, name_or_id: Union[int, str]) -> int:
+    """
+    Resolve a site name or id to an integer site ID.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    name_or_id : Union[int, str]
+        Site identifier as an integer id or site name.
+
+    Returns
+    -------
+    int
+        Site id.
+
+    Raises
+    ------
+    ValueError
+        If a site with the given name does not exist.
+    """
+    if isinstance(name_or_id, int):
+        if not (0 <= name_or_id < model.nsite):
+            raise ValueError(f"site index {name_or_id} out of range [0, {model.nsite})")
+        return int(name_or_id)
+    sid = mujoco.mj_name2id(model, SITE, name_or_id)
+    if sid < 0:
+        raise ValueError(f"Site '{name_or_id}' not found")
+    return sid
+
+
+def get_sites_of_body(model: mujoco.MjModel, name_or_id: Union[int, str, Iterable[Union[int, str]]], del_dup: bool = True) -> List[int]:
+    """
+    Sorted site ids directly attached to the given body/bodies (no descendants).
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    name_or_id : Union[int, str, Iterable[Union[int, str]]]
+        One body identifier or an iterable of body identifiers.
+    del_dup : bool, optional
+        If `True`, remove duplicates when multiple bodies are passed.
+
+    Returns
+    -------
+    list of int
+        Sorted site ids.
+    """
+
+    def _sites_for_one(b) -> List[int]:
+        bid = get_body_id(model, b)
+        return np.where(model.site_bodyid == bid)[0].astype(int).tolist()
+
+    if isinstance(name_or_id, Iterable) and not isinstance(name_or_id, (str, bytes)):
+        out: List[int] = []
+        for b in name_or_id:
+            out.extend(_sites_for_one(b))
+        if del_dup:
+            out = list(set(out))
+        return sorted(out)
+    else:
+        return sorted(_sites_for_one(name_or_id))
+
+
+def get_all_geoms_for_tree_with_site(model: mujoco.MjModel, site_id: Union[int, str]) -> List[int]:
+    """
+    List all geoms in the non-world body tree containing a site.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    site_id : Union[int, str]
+        Site id or name.
+
+    Returns
+    -------
+    list of int
+        Geom ids attached to the root body containing ``site_id`` and all of
+        that root body's descendants.
+    """
+    sid = get_site_id(model, site_id)
+    if not (0 <= sid < model.nsite):
+        raise ValueError(f"site index {sid} out of range [0, {model.nsite})")
+
+    body_id = int(model.site_bodyid[sid])
+    root_body_id = get_root_body_of_body(model, body_id)[0]
+    body_tree_ids = get_body_descendants(model, root_body_id, include_self=True, del_dup=True)
+    return get_geoms_of_body(model, body_tree_ids, del_dup=True)
+
+
+def _free_joint_addresses(model: mujoco.MjModel, body_id: int) -> Optional[Tuple[int, int]]:
+    """
+    Return qpos/qvel addresses for the free joint attached to a body.
+
+    Returns ``None`` if the body has no free joint.
+    """
+    if not 0 <= body_id < model.nbody:
+        raise ValueError(f"body index {body_id} out of range [0, {model.nbody})")
+
+    jadr = int(model.body_jntadr[body_id])
+    jnum = int(model.body_jntnum[body_id])
+    for jid in range(jadr, jadr + jnum):
+        if int(model.jnt_type[jid]) == int(mujoco.mjtJoint.mjJNT_FREE):
+            return int(model.jnt_qposadr[jid]), int(model.jnt_dofadr[jid])
+
+    return None
+
+
+def move_free_body(model: mujoco.MjModel, data: mujoco.MjData, body_id: Union[int, str], pose: Any) -> None:
+    """
+    Move a body controlled by a free joint to a target pose.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    data : mujoco.MjData
+        MuJoCo runtime data associated with ``model``.
+    body_id : Union[int, str]
+        Body id or name. If the body has no free joint, no action is taken.
+    pose : Any
+        Target body pose as a 7D pose ``[px, py, pz, qw, qx, qy, qz]`` or a
+        4x4 homogeneous transformation matrix.
+
+    Raises
+    ------
+    ValueError
+        If ``body_id`` is invalid or ``pose`` is not a supported shape.
+    """
+    bid = get_body_id(model, body_id)
+    addresses = _free_joint_addresses(model, bid)
+    if addresses is None:
+        return
+    qposadr, qveladr = addresses
+
+    pose_arr = np.asarray(pose, dtype=float)
+    if pose_arr.shape == (4, 4):
+        x = map_pose(T=pose_arr, out="x")
+    elif pose_arr.shape == (7,):
+        x = map_pose(x=pose_arr, out="x")
+    else:
+        raise ValueError(f"Pose shape {pose_arr.shape} not supported")
+
+    data.qpos[qposadr : qposadr + 3] = x[:3]
+    data.qpos[qposadr + 3 : qposadr + 7] = x[3:]
+    data.qvel[qveladr : qveladr + 6] = 0.0
+    mujoco.mj_forward(model, data)
+
+
+def check_object_weld(model: mujoco.MjModel, data: mujoco.MjData, body_id: Union[int, str], recursive: bool = True) -> List[int]:
+    """
+    List active weld equality constraints involving sites in a body subtree.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    data : mujoco.MjData
+        MuJoCo runtime data associated with ``model``.
+    body_id : Union[int, str]
+        Body id or name defining the object tree.
+    recursive : bool, optional
+        If ``True`` (default), also include active weld equality constraints
+        connected through recursively welded object trees.
+
+    Returns
+    -------
+    list of int
+        Active weld equality ids whose first or second site belongs to the
+        body subtree rooted at ``body_id``. If ``recursive`` is ``True``, ids
+        from recursively connected welded object trees are included too.
+    """
+
+    def _site_ids_in_tree(root_body_id: int) -> set[int]:
+        body_tree_ids = get_body_descendants(model, root_body_id, include_self=True, del_dup=True)
+        return set(get_sites_of_body(model, body_tree_ids, del_dup=True))
+
+    def _direct_welds_for_sites(site_ids: set[int]) -> List[int]:
+        if not site_ids:
+            return []
+
+        direct_weld_ids: List[int] = []
+        for eid in range(model.neq):
+            if int(data.eq_active[eid]) == 0:
+                continue
+
+            eq = model.equality(eid)
+            if int(eq.type[0]) != int(WELD):
+                continue
+
+            site1_id = int(eq.obj1id[0])
+            site2_id = int(eq.obj2id[0])
+            if site1_id in site_ids or site2_id in site_ids:
+                direct_weld_ids.append(eid)
+
+        return direct_weld_ids
+
+    root_body_id = get_body_id(model, body_id)
+    if not recursive:
+        return _direct_welds_for_sites(_site_ids_in_tree(root_body_id))
+
+    weld_ids: List[int] = []
+    seen_weld_ids: set[int] = set()
+    visited_body_roots: set[int] = set()
+    pending_body_roots: List[int] = [root_body_id]
+
+    while pending_body_roots:
+        current_body_root = pending_body_roots.pop(0)
+        if current_body_root in visited_body_roots:
+            continue
+        visited_body_roots.add(current_body_root)
+
+        site_ids = _site_ids_in_tree(current_body_root)
+        for eid in _direct_welds_for_sites(site_ids):
+            if eid not in seen_weld_ids:
+                weld_ids.append(eid)
+                seen_weld_ids.add(eid)
+
+            eq = model.equality(eid)
+            for site_id in (int(eq.obj1id[0]), int(eq.obj2id[0])):
+                if site_id in site_ids or not (0 <= site_id < model.nsite):
+                    continue
+
+                next_body_id = int(model.site_bodyid[site_id])
+                if next_body_id == 0:
+                    continue
+                next_body_root = get_root_body_of_body(model, next_body_id)[0]
+                if next_body_root not in visited_body_roots:
+                    pending_body_roots.append(next_body_root)
+
+    return weld_ids
+
+
+def weld_objects(model: mujoco.MjModel, data: mujoco.MjData, eq_id: Union[int, str]) -> None:
+    """
+    Align two weld sites and activate the weld equality constraint.
+
+    The equality is expected to be a site-based weld where ``eq_obj1id`` is the
+    fixed site and ``eq_obj2id`` is the object site. The object body is resolved
+    from ``model.site_bodyid[eq_obj2id]``, then the non-world root body of that
+    tree is moved so the object site matches the fixed site before the weld is
+    activated.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    data : mujoco.MjData
+        MuJoCo runtime data associated with ``model``.
+    eq_id : Union[int, str]
+        Weld equality id or name.
+
+    Raises
+    ------
+    ValueError
+        If the equality is not a weld or the object root body cannot be moved
+        through a free joint.
+    """
+
+    eq = model.equality(eq_id)
+    eid = int(eq.id)
+
+    if int(eq.type[0]) != int(WELD):
+        raise ValueError(f"Equality {eq_id!r} is not a weld")
+
+    fixed_site_id = int(eq.obj1id[0])
+    object_site_id = int(eq.obj2id[0])
+    if not (0 <= fixed_site_id < model.nsite):
+        raise ValueError(f"fixed site id {fixed_site_id} from equality {eq_id!r} is invalid")
+    if not (0 <= object_site_id < model.nsite):
+        raise ValueError(f"object site id {object_site_id} from equality {eq_id!r} is invalid")
+
+    object_body_id = int(model.site_bodyid[object_site_id])
+    object_root_body_id = get_root_body_of_body(model, object_body_id)[0]
+
+    data.eq_active[eid] = 0
+    mujoco.mj_forward(model, data)
+
+    p_body = np.asarray(data.body(object_root_body_id).xpos, dtype=float).copy()
+    R_body = np.asarray(data.body(object_root_body_id).xmat, dtype=float).reshape(3, 3).copy()
+    p_object_site = np.asarray(data.site_xpos[object_site_id], dtype=float).copy()
+    R_object_site = np.asarray(data.site_xmat[object_site_id], dtype=float).reshape(3, 3).copy()
+    p_fixed_site = np.asarray(data.site_xpos[fixed_site_id], dtype=float).copy()
+    R_fixed_site = np.asarray(data.site_xmat[fixed_site_id], dtype=float).reshape(3, 3).copy()
+
+    R_body_to_site = R_body.T @ R_object_site
+    p_body_to_site = R_body.T @ (p_object_site - p_body)
+
+    R_body_new = R_fixed_site @ R_body_to_site.T
+    p_body_new = p_fixed_site - R_body_new @ p_body_to_site
+
+    move_free_body(model, data, object_root_body_id, map_pose(p=p_body_new, R=R_body_new))
+    data.eq_active[eid] = 1
+    mujoco.mj_forward(model, data)
+
+
+def weld_all_objects(model: mujoco.MjModel, data: mujoco.MjData, body_id: Union[int, str]) -> List[int]:
+    """
+    Recursively weld all active object welds starting from a root body.
+
+    Traversal follows the site-based weld convention used by ``weld_objects``:
+    ``eq.obj1id`` is the fixed/parent site and ``eq.obj2id`` is the object/child
+    site that gets moved into alignment. Only active weld constraints are
+    considered.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    data : mujoco.MjData
+        MuJoCo runtime data associated with ``model``.
+    body_id : Union[int, str]
+        Root body id or name from which recursive welding starts.
+
+    Returns
+    -------
+    list of int
+        Weld equality ids processed in traversal order.
+    """
+
+    def _site_ids_in_tree(root_body_id: int) -> set[int]:
+        body_tree_ids = get_body_descendants(model, root_body_id, include_self=True, del_dup=True)
+        return set(get_sites_of_body(model, body_tree_ids, del_dup=True))
+
+    processed_weld_ids: List[int] = []
+    processed_weld_set: set[int] = set()
+    visited_roots: set[int] = set()
+
+    def _weld_from(root_body_id: int) -> None:
+        if root_body_id in visited_roots:
+            return
+        visited_roots.add(root_body_id)
+
+        site_ids = _site_ids_in_tree(root_body_id)
+        if not site_ids:
+            return
+
+        for eid in check_object_weld(model, data, root_body_id, recursive=False):
+            if eid in processed_weld_set:
+                continue
+
+            eq = model.equality(eid)
+            if int(eq.type[0]) != int(WELD):
+                continue
+
+            fixed_site_id = int(eq.obj1id[0])
+            object_site_id = int(eq.obj2id[0])
+
+            if fixed_site_id not in site_ids:
+                continue
+            if not (0 <= object_site_id < model.nsite):
+                continue
+
+            object_body_id = int(model.site_bodyid[object_site_id])
+            object_root_body_id = get_root_body_of_body(model, object_body_id)[0]
+            if object_root_body_id in visited_roots:
+                continue
+
+            weld_objects(model, data, eid)
+            processed_weld_ids.append(eid)
+            processed_weld_set.add(eid)
+            _weld_from(object_root_body_id)
+
+    _weld_from(get_body_id(model, body_id))
+    return processed_weld_ids
+
+
+def geoms_of_welded_objects(model: mujoco.MjModel, data: mujoco.MjData, body_id: Union[int, str]) -> List[int]:
+    """
+    List geoms of all objects recursively welded to a root body tree.
+
+    Traversal follows active site-based welds where ``eq.obj1id`` belongs to
+    the current object tree and ``eq.obj2id`` belongs to the next welded object.
+    The geoms of ``body_id`` itself are not included.
+
+    Parameters
+    ----------
+    model : mujoco.MjModel
+        Loaded MuJoCo model.
+    data : mujoco.MjData
+        MuJoCo runtime data associated with ``model``.
+    body_id : Union[int, str]
+        Root body id or name from which welded objects are discovered.
+
+    Returns
+    -------
+    list of int
+        Geom ids of all recursively welded child object trees.
+    """
+
+    def _site_ids_in_tree(root_body_id: int) -> set[int]:
+        body_tree_ids = get_body_descendants(model, root_body_id, include_self=True, del_dup=True)
+        return set(get_sites_of_body(model, body_tree_ids, del_dup=True))
+
+    geom_ids: List[int] = []
+    seen_geoms: set[int] = set()
+    visited_roots: set[int] = set()
+    processed_welds: set[int] = set()
+
+    def _add_geoms(root_body_id: int) -> None:
+        body_tree_ids = get_body_descendants(model, root_body_id, include_self=True, del_dup=True)
+        for geom_id in get_geoms_of_body(model, body_tree_ids, del_dup=True):
+            if geom_id not in seen_geoms:
+                geom_ids.append(geom_id)
+                seen_geoms.add(geom_id)
+
+    def _collect_from(root_body_id: int) -> None:
+        if root_body_id in visited_roots:
+            return
+        visited_roots.add(root_body_id)
+
+        site_ids = _site_ids_in_tree(root_body_id)
+        if not site_ids:
+            return
+
+        for eid in check_object_weld(model, data, root_body_id, recursive=False):
+            if eid in processed_welds:
+                continue
+
+            eq = model.equality(eid)
+            if int(eq.type[0]) != int(WELD):
+                continue
+
+            fixed_site_id = int(eq.obj1id[0])
+            object_site_id = int(eq.obj2id[0])
+            if fixed_site_id not in site_ids:
+                continue
+            if not (0 <= object_site_id < model.nsite):
+                continue
+
+            object_body_id = int(model.site_bodyid[object_site_id])
+            object_root_body_id = get_root_body_of_body(model, object_body_id)[0]
+            if object_root_body_id in visited_roots:
+                continue
+
+            processed_welds.add(eid)
+            _add_geoms(object_root_body_id)
+            _collect_from(object_root_body_id)
+
+    _collect_from(get_body_id(model, body_id))
+    return geom_ids
 
 
 def get_geom_names(model: mujoco.MjModel, geom_ids: Iterable[SupportsInt]) -> List[str]:
@@ -424,7 +926,7 @@ def get_bodies_of_geoms(model: mujoco.MjModel, geoms: Iterable[Union[int, str]],
     return out
 
 
-def get_joints_under_body(model: mujoco.MjModel, parent_body: Union[int, str]) -> List[str]:
+def get_joints_under_body(model: mujoco.MjModel, parent_body: Union[int, str]) -> Tuple[List[str], List[int]]:
     """
     Return a list of all joint names in the subtree rooted at the given body.
 
@@ -437,7 +939,7 @@ def get_joints_under_body(model: mujoco.MjModel, parent_body: Union[int, str]) -
 
     Returns
     -------
-    list of str
+    Tuple[List[str], List[int]]
         Names of all joints in that subtree (excluding unnamed joints).
     """
     root_bid = get_body_id(model, parent_body)
@@ -559,8 +1061,7 @@ def min_body_env_distance_x(model: mujoco.MjModel, data: mujoco.MjData, body_nam
     fromto : np.ndarray or None
         Segment [x1,y1,z1,x2,y2,z2] in world coordinates, or None.
     """
-    # Make sure transforms, broadphase, etc. are up to date
-    mujoco.mj_forward(model, data)
+    data = copy(data)
 
     if distmax is None:
         distmax = float(model.stat.extent) * 2.0
@@ -579,7 +1080,7 @@ def min_body_env_distance_x(model: mujoco.MjModel, data: mujoco.MjData, body_nam
 
     fromto = np.zeros(6, dtype=float)
 
-    print(f"Computing min distance between body {body_name_or_id} geoms {body_geom_ids} and env geoms {env_geom_ids}")
+    # print(f"Computing min distance between body {body_name_or_id} geoms {body_geom_ids} and env geoms {env_geom_ids}")
     for g_body in body_geom_ids:
         for g_env in env_geom_ids:
             d = mujoco.mj_geomDistance(model, data, g_body, g_env, distmax, fromto)
@@ -587,7 +1088,7 @@ def min_body_env_distance_x(model: mujoco.MjModel, data: mujoco.MjData, body_nam
                 mindist = d
                 best_pair = (g_body, g_env)
                 best_fromto = fromto.copy()
-                print(f"New min dist: {mindist} between geoms {best_pair} ffromto {best_fromto}")
+                # print(f"New min dist: {mindist} between geoms {best_pair} ffromto {best_fromto}")
 
     if best_pair is None:
         return distmax, None, None
@@ -596,7 +1097,12 @@ def min_body_env_distance_x(model: mujoco.MjModel, data: mujoco.MjData, body_nam
 
 
 def min_robot_env_distance_x(
-    model: mujoco.MjModel, data: mujoco.MjData, robot_roots: Union[int, str, Iterable[Union[int, str]]], distmax: Optional[float] = None, exclude_bodies: Optional[Union[int, str, Iterable[Union[int, str]]]] = None, env_bodies: Optional[Union[int, str, Iterable[Union[int, str]]]] = None
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    robot_roots: Union[int, str, Iterable[Union[int, str]]],
+    distmax: Optional[float] = None,
+    exclude_bodies: Optional[Union[int, str, Iterable[Union[int, str]]]] = None,
+    env_bodies: Optional[Union[int, str, Iterable[Union[int, str]]]] = None,
 ) -> tuple[float, Optional[Dict[str, Any]], Optional[np.ndarray]]:
     """
     Compute the minimal signed distance between robot and environment geoms.
@@ -634,8 +1140,7 @@ def min_robot_env_distance_x(
         World-coordinate segment ``[x1, y1, z1, x2, y2, z2]`` returned by the
         MuJoCo distance query, or `None` when no pair is found.
     """
-
-    mujoco.mj_forward(model, data)
+    data = copy(data)
 
     if distmax is None:
         distmax = float(model.stat.extent) * 2.0
@@ -658,10 +1163,10 @@ def min_robot_env_distance_x(
     if isinstance(robot_roots, Iterable) and not isinstance(robot_roots, (str, bytes)):
         robot_body_list: list[int] = []
         for root in robot_roots:
-            robot_body_list.extend(get_body_descendants(model, root, include_self=True, dedup=False))
+            robot_body_list.extend(get_body_descendants(model, root, include_self=True, del_dup=False))
         robot_bodies = set(robot_body_list)
     else:
-        robot_bodies = set(get_body_descendants(model, robot_roots, include_self=True, dedup=True))
+        robot_bodies = set(get_body_descendants(model, robot_roots, include_self=True, del_dup=True))
 
     # -- 2) Environment bodies ---------------------------------------------------
     if env_bodies is not None:
@@ -683,7 +1188,7 @@ def min_robot_env_distance_x(
     global_fromto: Optional[np.ndarray] = None
 
     for b in robot_bodies:
-        d, pair, fromto = min_body_env_distance(
+        d, pair, fromto = min_body_env_distance_x(
             model,
             data,
             body_name_or_id=b,
@@ -748,7 +1253,7 @@ def min_body_env_distance(
     fromto : np.ndarray or None
         Segment [x1,y1,z1,x2,y2,z2] in world coordinates, or None.
     """
-    mujoco.mj_forward(model, data)
+    data = copy(data)
 
     if distmax is None:
         distmax = float(model.stat.extent) * 2.0
@@ -876,7 +1381,7 @@ def min_robot_env_distance(
     If `contype` is provided, only geom pairs compatible with MuJoCo
     `contype`/`conaffinity` filtering are considered.
     """
-    mujoco.mj_forward(model, data)
+    data = copy(data)
 
     if distmax is None:
         distmax = float(model.stat.extent) * 2.0
@@ -899,10 +1404,10 @@ def min_robot_env_distance(
     if isinstance(robot_roots, Iterable) and not isinstance(robot_roots, (str, bytes)):
         robot_body_list: list[int] = []
         for root in robot_roots:
-            robot_body_list.extend(get_body_descendants(model, root, include_self=True, dedup=False))
+            robot_body_list.extend(get_body_descendants(model, root, include_self=True, del_dup=False))
         robot_bodies = set(robot_body_list)
     else:
-        robot_bodies = set(get_body_descendants(model, robot_roots, include_self=True, dedup=True))
+        robot_bodies = set(get_body_descendants(model, robot_roots, include_self=True, del_dup=True))
 
     # -- 2) Environment bodies -------------------------------------------------
     if env_bodies is not None:
@@ -984,7 +1489,8 @@ def check_collisions(q: Sequence[float], model: mujoco.MjModel, data: mujoco.MjD
         con = work.contact[i]
         if con.geom1 not in robot_geoms and con.geom2 not in robot_geoms:
             continue
-        return True
+        if con.dist < clearance:
+            return True
     return False
 
 
@@ -1025,10 +1531,7 @@ def check_path_for_collisions(path: np.ndarray, robot: Any, clearance: float = 0
     if path.ndim == 1:
         return check_collisions(path, _model, _data, robot_geoms_ids, qaddr, clearance=clearance)
     else:
-        return np.array(
-            [check_collisions(path[i], _model, _data, robot_geoms_ids, qaddr, clearance=clearance) for i in range(path.shape[0])],
-            dtype=bool,
-        )
+        return np.array([check_collisions(path[i], _model, _data, robot_geoms_ids, qaddr, clearance=clearance) for i in range(path.shape[0])], dtype=bool)
 
 
 def get_actuator_range(model: mujoco.MjModel, actuator_name: Union[int, str]) -> np.ndarray:
@@ -1172,7 +1675,7 @@ def project_to_camera_view(pts: np.ndarray, camera_matrix: np.ndarray) -> np.nda
     x = xs / s
     y = ys / s
 
-    return np.array((x, y))
+    return np.column_stack((x, y))
 
 
 def compute_camera_matrix_from_free_camera(cam: mujoco.MjvCamera, model: mujoco.MjModel, height: int, width: int) -> np.ndarray:

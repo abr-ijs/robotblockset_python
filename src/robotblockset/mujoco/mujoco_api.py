@@ -1104,6 +1104,7 @@ class mjInterface(object):
     """Creation of MuJoCo interface"""
 
     def __init__(self, host="localhost", port=50000):
+        self.Name = "simMuJoCo"
         self._soc = None
         self._host = host
         self._port = port

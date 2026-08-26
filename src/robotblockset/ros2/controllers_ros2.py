@@ -25,7 +25,7 @@ try:
     from rclpy.task import Future
     from rclpy.action import ActionClient
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy")
+    raise RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy") from None
 
 try:
     from builtin_interfaces.msg import Duration
@@ -36,7 +36,7 @@ try:
     from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
     from lifecycle_msgs.msg import State
 except Exception as e:
-    raise e from RuntimeError("Problems with importin ROS2 messages. Check if all are installed.")
+    raise RuntimeError("Problems with importin ROS2 messages. Check if all are installed.") from None
 
 from robotblockset.tools import rbs_object, matrix, vector, isvector, ismatrix, isscalar, rbs_type
 from robotblockset.robots import robot, MotionResultCodes, CommandModeCodes
@@ -717,7 +717,7 @@ class RosControllerInterface(rbs_object):
         ROS 2 node used to create communication entities.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         """
         Initialize a `RosControllerInterface` instance.
 
@@ -922,7 +922,7 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         """Return the Cartesian damping scaling factor."""
         return self.D
 
-    def SetCartesianStiffness(self, stiffness: ArrayLike, hold_pose: bool = True, **kwargs) -> int:
+    def SetCartesianStiffness(self, stiffness: ArrayLike, hold_pose: bool = True, **kwargs: Any) -> int:
         """
         Update Cartesian stiffness.
 
@@ -1668,7 +1668,7 @@ class JointTrajectoryControllerInterface(RosControllerInterface):
         - Updates ``motion_result`` with the final action result error code.
         - Sets ``motion_done`` to ``True`` indicating motion completion.
         - Logs success or error based on trajectory outcome.
-        - If motion was aborted, sets ``_abort = True`` on the robot instance (if available).
+        - If motion was aborted, sets ``_abort_motion = True`` on the robot instance (if available).
 
         Returns
         -------
@@ -1688,7 +1688,7 @@ class JointTrajectoryControllerInterface(RosControllerInterface):
         self._robot._command.mode = CommandModeCodes.JOINT_TRAJ.value
         if status == GoalStatus.STATUS_ABORTED:
             if hasattr(self, "_robot"):
-                setattr(self._robot, "_abort", True)
+                setattr(self._robot, "_abort_motion", True)
 
     def qtraj_feedback_callback(self, feedback_msg: FollowJointTrajectory.Feedback) -> None:
         """

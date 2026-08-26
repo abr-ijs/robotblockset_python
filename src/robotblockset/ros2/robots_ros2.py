@@ -25,13 +25,13 @@ try:
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.qos import qos_profile_sensor_data
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy")
+    raise RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy") from None
 
 try:
     from sensor_msgs.msg import JointState
     from geometry_msgs.msg import WrenchStamped
 except Exception as e:
-    raise e from RuntimeError("Problems with importing ROS2 messages. Check if all are installed.")
+    raise RuntimeError("Problems with importing ROS2 messages. Check if all are installed.") from None
 
 from robotblockset.robots import robot, MotionResultCodes
 from robotblockset.tools import rbs_type, isvector, vector
@@ -448,7 +448,7 @@ class robot_ros2(robot):
             # both use "fr3_arm_controller") — the reverse_map would collapse them to one
             # entry, so we must confirm the actual interface object is correct too.
             if self._control_strategy == new_strategy and self.controller is not None and self.controller is ci.get(new_strategy):
-                self.Message(f"Not switching; already using '{new_strategy}'", 2)
+                self.DebugMessage(f"Not switching; already using '{new_strategy}'")
                 return
 
         # Stop motion before switching.  For action-backed controllers, first
@@ -480,7 +480,7 @@ class robot_ros2(robot):
         # Prepare switch request
         if target_controller_name not in active_controller_names:
             if not self._control_helper.switch_controllers(stop_list=active_controller_names, start_list=[target_controller_name]):
-                self.Message("Switching failed. Check ROS2 logs!", 0)
+                self.ErrorMessage("Switching failed. Check ROS2 logs!")
                 return False
 
         # Activate controller interface
@@ -488,7 +488,7 @@ class robot_ros2(robot):
         self.controller = controller_instance
         self.controller.Activate(robot=self, node=self._node)
         self._control_strategy = new_strategy
-        self.Message(f"Strategy set to '{new_strategy}'", 2)
+        self.DebugMessage(f"Strategy set to '{new_strategy}'")
 
     # Status
     def isConnected(self) -> bool:
@@ -739,7 +739,7 @@ class robot_ros2(robot):
                 raise Exception("%s: GoTo_x: NAN xdot value" % self.Name)
             if not isvector(trq, dim=6):
                 raise Exception("%s: GoTo_x: NAN trq value" % self.Name)
-            self.Message(f"pose: {x}, vel: {xdot}, trq: {trq}", 4)
+            self.WarningMessage(f"pose: {x}, vel: {xdot}, trq: {trq}")
 
             res = self.controller.GoTo_X(x, xdot, trq, wait, **kwargs)
             if res == MotionResultCodes.MOTION_SUCCESS.value:

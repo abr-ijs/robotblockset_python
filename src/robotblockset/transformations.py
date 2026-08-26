@@ -1,7 +1,7 @@
 """Transformation representation utilities.
 
-Utilities for transformations between different representations.
-of spatial and other variables
+Utilities for converting spatial and related variables between different
+representations.
 
 Copyright (c) 2024- Jozef Stefan Institute
 
@@ -14,14 +14,42 @@ from scipy.linalg import eigh
 import quaternionic as Quaternion
 
 from robotblockset.tools import _eps, rbs_type, check_shape, isscalar, isvector, vector, ismatrix, ismatrixarray, isskewsymmetric, matrix, isquaternion, normalize, vecnormalize, getunit
-from robotblockset.rbs_typing import ArrayLike, EulerAnglesType, HomogeneousMatrixType, HomogeneousMatricesType, Pose3DType, Poses3DType, QuaternionType, QuaternionObjectArrayType, QuaternionsType, RotationMatrixType, RotationMatricesType, TwistType, Vector3DType, Vectors3DType
+from robotblockset.rbs_typing import (
+    ArrayLike,
+    EulerAnglesType,
+    HomogeneousMatricesType,
+    HomogeneousMatrixType,
+    Pose3DType,
+    Poses3DType,
+    QuaternionObjectArrayType,
+    QuaternionType,
+    QuaternionsType,
+    RotationMatricesType,
+    RotationMatrixType,
+    TwistType,
+    Vector3DType,
+    Vectors3DType,
+)
 
 
-def map_pose(x: ArrayLike = None, T: ArrayLike = None, pa: ArrayLike = None, pRPY: ArrayLike = None, Q: ArrayLike = None, R: ArrayLike = None, A: ArrayLike = None, p: ArrayLike = None, RPY: ArrayLike = None, p2d: ArrayLike = None, out: str = "x", unit: str = "rad") -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+def map_pose(
+    x: Optional[ArrayLike] = None,
+    T: Optional[ArrayLike] = None,
+    pa: Optional[ArrayLike] = None,
+    pRPY: Optional[ArrayLike] = None,
+    Q: Optional[ArrayLike] = None,
+    R: Optional[ArrayLike] = None,
+    A: Optional[ArrayLike] = None,
+    p: Optional[ArrayLike] = None,
+    RPY: Optional[ArrayLike] = None,
+    p2d: Optional[ArrayLike] = None,
+    out: str = "x",
+    unit: str = "rad",
+) -> Union[np.ndarray, np.number, Tuple[Vectors3DType, RotationMatricesType]]:
     """
     Map and transform pose data between different representations.
 
-    This function supports multiple input formats and outputs the pose in a specified form:
+    This function accepts multiple input formats and returns the pose in the requested format:
 
     - Input formats include position and orientation in quaternion, rotation matrix, axis-angle,
       roll-pitch-yaw (RPY), or transformation matrix.
@@ -42,7 +70,7 @@ def map_pose(x: ArrayLike = None, T: ArrayLike = None, pa: ArrayLike = None, pRP
         A 6-element vector with the first 3 elements representing position and the last 3 as axis-angle.
 
     pRPY : ArrayLike, optional
-        A 6-element vector with the first 3 elements representing position and the last 3-elements roll-pitch-yaw (RPY) vector.
+        A 6-element vector containing three position coordinates followed by three roll-pitch-yaw (RPY) angles.
 
     Q : ArrayLike, optional
         A 4-element quaternion representing orientation.
@@ -63,7 +91,7 @@ def map_pose(x: ArrayLike = None, T: ArrayLike = None, pa: ArrayLike = None, pRP
         A 3-element vector (x, y, theta) representing a 2D pose, where theta is an axis-angle representation.
 
     out : str, optional
-        Specifies the output format (default 'x'):
+        Output format. The default is `"x"`:
 
         - 'x' or 'Pose': Full pose as position and quaternion.
         - 'T' or 'TransformationMatrix': 4x4 transformation matrix.
@@ -93,7 +121,7 @@ def map_pose(x: ArrayLike = None, T: ArrayLike = None, pa: ArrayLike = None, pRP
         - Axis-angle representation.
         - Roll-pitch-yaw representation.
         - Position vector.
-        - Or any other specified format.
+        - Another supported format listed above.
 
     Raises
     ------
@@ -105,7 +133,7 @@ def map_pose(x: ArrayLike = None, T: ArrayLike = None, pa: ArrayLike = None, pRP
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     if x is not None:
         x = rbs_type(x)
@@ -231,10 +259,10 @@ def map_pose(x: ArrayLike = None, T: ArrayLike = None, pa: ArrayLike = None, pRP
 
 def checkx(x: ArrayLike) -> Poses3DType:
     """
-    Make quaternion scalar component positive.
+    Normalize quaternion signs in a Cartesian pose or pose path.
 
-    This function ensures that the scalar component of the quaternion in a spatial pose is positive.
-    It checks the quaternion part of a pose, and if the scalar component is negative, it negates the entire quaternion.
+    For a single pose, make the quaternion's scalar component positive. For a pose path,
+    flip successive quaternion signs as needed to maintain continuity.
 
     Parameters
     ----------
@@ -245,15 +273,13 @@ def checkx(x: ArrayLike) -> Poses3DType:
     Returns
     -------
     Poses3DType
-        Pose with the quaternion scalar component made positive. The quaternion part of the pose is adjusted
-        if the scalar component is negative.
+        Pose with a positive quaternion scalar component, or a pose path with continuous quaternion signs.
 
     Notes
     -----
     - If the input is a single 7-element pose vector, the function checks whether the scalar component of the quaternion
       (the first element of the quaternion) is negative. If so, it negates the quaternion.
-    - If the input is an array of poses, the function iterates over each pose and ensures the quaternion scalar is positive
-      by adjusting the corresponding quaternion.
+    - For an array of poses, the function flips signs to keep adjacent quaternions in the same hemisphere.
     - The function assumes the input `x` has a shape that includes a quaternion as the last 4 elements in the pose,
       i.e., the quaternion is expected to be in the form [w, x, y, z].
 
@@ -280,10 +306,10 @@ def checkx(x: ArrayLike) -> Poses3DType:
 
 def checkQ(Q: ArrayLike) -> QuaternionsType:
     """
-    Make quaternion scalar component positive.
+    Normalize quaternion signs in a quaternion or quaternion path.
 
-    This function ensures that the scalar component of the quaternion is positive.
-    If the scalar component of the quaternion is negative, the quaternion is negated to make the scalar positive.
+    For a single quaternion, make the scalar component positive. For a quaternion path,
+    flip successive signs as needed to maintain continuity.
 
     Parameters
     ----------
@@ -294,8 +320,7 @@ def checkQ(Q: ArrayLike) -> QuaternionsType:
     Returns
     -------
     QuaternionsType
-        Quaternion(s) with the scalar component made positive. If the scalar component of the quaternion was negative,
-        the entire quaternion is negated.
+        Quaternion with a positive scalar component, or a quaternion path with continuous signs.
 
     Raises
     ------
@@ -305,8 +330,8 @@ def checkQ(Q: ArrayLike) -> QuaternionsType:
     Notes
     -----
     - The input `Q` is expected to be a 4-element vector or a higher-dimensional array where the last dimension represents quaternions.
-    - If the scalar component (first element) of the quaternion is negative, the entire quaternion is negated.
-    - The function uses dot products to check the sign of the scalar components for arrays of quaternions.
+    - For a single quaternion, a negative scalar component causes the entire quaternion to be negated.
+    - For an array, dot products between adjacent quaternions determine whether a sign flip is required.
 
     """
     Q = rbs_type(Q)
@@ -420,13 +445,13 @@ def q2Q(Q: ArrayLike) -> QuaternionObjectArrayType:
     Convert a quaternion array to a quaternion object.
 
     This function takes an array representing a quaternion (or an array of quaternions)
-    and converts it into a quaternion object. A quaternion object allows for easier manipulation and conversion
+    and converts it into a quaternion object. The object simplifies manipulation and conversion
     to other representations (e.g., rotation matrix, axis-angle).
 
     Parameters
     ----------
     Q : ArrayLike
-        The input quaternion(s) to be converted. This can either be a single 4-element quaternion or an array
+        Quaternion or quaternions to convert. This can be a single 4-element quaternion or an array
         of quaternions where the last dimension is of size 4.
 
     Returns
@@ -454,21 +479,21 @@ def q2Q(Q: ArrayLike) -> QuaternionObjectArrayType:
 
 
 def Q2q(Q: QuaternionObjectArrayType) -> QuaternionsType:
-    """Quaternion object to quaternion array
+    """Convert a quaternion object to a quaternion array.
 
     Parameters
     ----------
     Q : QuaternionObjectArrayType
-        quaternion object
+        Quaternion object.
 
     Returns
     -------
     array-like
-        quaternion (4,) or (..., 4)
+        Quaternion with shape (4,) or (..., 4).
     Raises
     ------
     TypeError
-        Input is not quaternion object
+        If the input is not a quaternion object.
     """
     if isquaternion(Q):
         return Q.ndarray
@@ -477,40 +502,40 @@ def Q2q(Q: QuaternionObjectArrayType) -> QuaternionsType:
 
 
 def q2r(Q: ArrayLike) -> RotationMatricesType:
-    """Quaternion to rotation matrix
+    """Convert a quaternion to a rotation matrix.
 
     Parameters
     ----------
     Q : ArrayLike
-        quaternion (4,) or (...,4)
+        Quaternion with shape (4,) or (..., 4).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or (..., 3, 3)
+        Rotation matrix with shape (3, 3) or (..., 3, 3).
     """
     _Q = np.copy(Q)
     return Quaternion.array(_Q).to_rotation_matrix
 
 
 def q2t(Q: ArrayLike) -> HomogeneousMatricesType:
-    """Quaternion to homogenous matrix
+    """Convert a quaternion to a homogeneous transformation matrix.
 
     Parameters
     ----------
     Q : ArrayLike
-        quaternion (4,) or (...,4)
+        Quaternion with shape (4,) or (..., 4).
 
     Returns
     -------
     array-like
-        rotation matrix (4, 4) or (..., 4, 4)
+        Homogeneous transformation matrix with shape (4, 4) or (..., 4, 4).
     """
     return map_pose(Q=Q, out="T")
 
 
 def q2x(Q: ArrayLike) -> Poses3DType:
-    """Quaternion to pose
+    """Convert a quaternion to a Cartesian pose.
 
     Parameters
     ----------
@@ -526,7 +551,7 @@ def q2x(Q: ArrayLike) -> Poses3DType:
 
 
 def r2q(R: ArrayLike) -> QuaternionsType:
-    """Rotation matrix to quaternion
+    """Convert a rotation matrix to a quaternion.
 
     Parameters
     ----------
@@ -547,23 +572,23 @@ def r2q(R: ArrayLike) -> QuaternionsType:
     return Q
 
 
-def rp2t(R: ArrayLike, p: ArrayLike, out: str = "T") -> Union[HomogeneousMatricesType, Poses3DType, Tuple[Vectors3DType, RotationMatricesType]]:
-    """Convert rotation and/or translation to homogenous matrix
+def rp2t(R: ArrayLike, p: ArrayLike, out: str = "T") -> Union[HomogeneousMatrixType, Pose3DType, Tuple[Vector3DType, RotationMatrixType]]:
+    """Convert a rotation and translation to a homogeneous transformation matrix.
 
     Parameters
     ----------
     R : ArrayLike
-        rotation matrix (3, 3)
+        Rotation matrix (3, 3).
     p : ArrayLike
-        translation vector (3,)
+        Translation vector (3,).
     out : str, optional
-        output form (``T``: Homogenous matrix, ``X``: pose array,
-        ``pR``: rotation matrix and translation))
+        Output format (``T``: homogeneous matrix, ``X``: pose array,
+        or ``pR``: position and rotation matrix).
 
 
     Returns
     -------
-    HomogeneousMatricesType or Poses3DType or tuple[Vectors3DType, RotationMatricesType]
+    HomogeneousMatrixType or Pose3DType or tuple[Vector3DType, RotationMatrixType]
         Homogeneous matrix, pose array, or translation and rotation pair,
         depending on `out`.
     """
@@ -578,15 +603,15 @@ def rp2t(R: ArrayLike, p: ArrayLike, out: str = "T") -> Union[HomogeneousMatrice
 
 
 def p2t(p: ArrayLike, out: str = "T") -> Union[HomogeneousMatricesType, Poses3DType, Tuple[Vectors3DType, RotationMatricesType]]:
-    """Convert translation to homogenous matrix
+    """Convert a translation to a homogeneous transformation matrix.
 
     Parameters
     ----------
     p : ArrayLike
-        translation vector (3,)
+        Translation vector (3,).
     out : str, optional
-        output form (``T``: Homogenous matrix, ``X``: pose array,
-        ``pR``: rotation matrix and translation))
+        Output format (``T``: homogeneous matrix, ``X``: pose array,
+        or ``pR``: position and rotation matrix).
 
 
     Returns
@@ -598,18 +623,18 @@ def p2t(p: ArrayLike, out: str = "T") -> Union[HomogeneousMatricesType, Poses3DT
     return map_pose(p=p, out=out)
 
 
-def x2x(x: ArrayLike) -> Poses3DType:
-    """Any pose to Cartesian pose
+def x2x(x: ArrayLike) -> Pose3DType:
+    """Convert a supported pose representation to a Cartesian pose.
 
     Parameters
     ----------
     x : ArrayLike
-        Pose (7,) or (4,4) or (3, 4)
+        Pose with shape (7,), (4, 4), or (3, 4).
 
     Returns
     -------
     array-like
-        Cartesian pose (7,)
+        Cartesian pose (7,).
     """
     x = rbs_type(x)
     if x.shape == (4, 4):
@@ -625,17 +650,17 @@ def x2x(x: ArrayLike) -> Poses3DType:
 
 
 def x2t(x: ArrayLike) -> HomogeneousMatricesType:
-    """Cartesian pose to homogenous matrix
+    """Convert a Cartesian pose to a homogeneous transformation matrix.
 
     Parameters
     ----------
     x : ArrayLike
-        Cartesian pose (7,) or (...,7)
+        Cartesian pose with shape (7,) or (..., 7).
 
     Returns
     -------
     array-like
-        homogenous matrix (4, 4) or (..., 4, 4)
+        Homogeneous transformation matrix with shape (4, 4) or (..., 4, 4).
     """
     x = rbs_type(x)
     if isvector(x, dim=7):
@@ -647,17 +672,17 @@ def x2t(x: ArrayLike) -> HomogeneousMatricesType:
 
 
 def x2pa(x: ArrayLike) -> np.ndarray:
-    """Cartesian pose to position + axis/angle
+    """Convert a Cartesian pose to position and axis-angle form.
 
     Parameters
     ----------
     x : ArrayLike
-        Cartesian pose (7,) or (...,7)
+        Cartesian pose with shape (7,) or (..., 7).
 
     Returns
     -------
     array-like
-        position+axis/angle (6,) or (..., 6)
+        Position and axis-angle vector with shape (6,) or (..., 6).
     """
     x = rbs_type(x)
     if isvector(x, dim=7):
@@ -669,7 +694,7 @@ def x2pa(x: ArrayLike) -> np.ndarray:
 
 
 def x2prpy(x: ArrayLike) -> np.ndarray:
-    """Cartesian pose to position + RPY Euler angles
+    """Convert a Cartesian pose to position and RPY angles.
 
     Parameters
     ----------
@@ -683,7 +708,7 @@ def x2prpy(x: ArrayLike) -> np.ndarray:
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     x = rbs_type(x)
     if isvector(x, dim=7):
@@ -695,12 +720,12 @@ def x2prpy(x: ArrayLike) -> np.ndarray:
 
 
 def pa2x(pa: ArrayLike) -> Poses3DType:
-    """Position + axis/angle to Cartesian pose
+    """Convert position and axis-angle form to a Cartesian pose.
 
     Parameters
     ----------
     pa : ArrayLike
-        position+axis/angle (6,4) or (..., 6)
+        Position and axis-angle vector with shape (6,) or (..., 6).
 
     Returns
     -------
@@ -718,12 +743,12 @@ def pa2x(pa: ArrayLike) -> Poses3DType:
 
 
 def t2x(T: ArrayLike) -> Poses3DType:
-    """Homogenous matrix to cartesian pose
+    """Convert a homogeneous transformation matrix to a Cartesian pose.
 
     Parameters
     ----------
     T : ArrayLike
-        Cartesian pose represented as homogenous matrix (..., 4, 4)
+        Cartesian pose represented by a homogeneous matrix with shape (..., 4, 4).
 
     Returns
     -------
@@ -740,17 +765,17 @@ def t2x(T: ArrayLike) -> Poses3DType:
 
 
 def t2q(T: ArrayLike) -> QuaternionsType:
-    """Homogenous matrix to quaternions
+    """Extract quaternions from homogeneous transformation matrices.
 
     Parameters
     ----------
     T : ArrayLike
-        Cartesian pose represented as homogenous matrix (..., 4, 4)
+        Cartesian pose represented by a homogeneous matrix with shape (..., 4, 4).
 
     Returns
     -------
     array-like
-        quaternions (...,4)
+        Quaternions with shape (..., 4).
     """
     T = rbs_type(T)
     if check_shape(T, shape=(4, 4)):
@@ -761,12 +786,12 @@ def t2q(T: ArrayLike) -> QuaternionsType:
 
 
 def t2p(T: ArrayLike) -> Vectors3DType:
-    """Extract position form homogenous matrix
+    """Extract position from a homogeneous transformation matrix.
 
     Parameters
     ----------
     T : ArrayLike
-        Cartesian pose represented as homogenous matrix (..., 4, 4)
+        Cartesian pose represented by a homogeneous matrix with shape (..., 4, 4).
 
     Returns
     -------
@@ -781,12 +806,12 @@ def t2p(T: ArrayLike) -> Vectors3DType:
 
 
 def t2r(T: ArrayLike) -> RotationMatricesType:
-    """Extract rotation matrix from homogenous matrix
+    """Extract a rotation matrix from a homogeneous transformation matrix.
 
     Parameters
     ----------
     T : ArrayLike
-        Cartesian pose represented as homogenous matrix (..., 4, 4)
+        Cartesian pose represented by a homogeneous matrix with shape (..., 4, 4).
 
     Returns
     -------
@@ -801,12 +826,12 @@ def t2r(T: ArrayLike) -> RotationMatricesType:
 
 
 def t2rp(T: ArrayLike) -> Tuple[RotationMatricesType, Vectors3DType]:
-    """Extract rotation matrix from homogenous matrix
+    """Extract rotation and position from a homogeneous transformation matrix.
 
     Parameters
     ----------
     T : ArrayLike
-        Cartesian pose represented as homogenous matrix (..., 4, 4)
+        Cartesian pose represented by a homogeneous matrix with shape (..., 4, 4).
 
     Returns
     -------
@@ -821,12 +846,12 @@ def t2rp(T: ArrayLike) -> Tuple[RotationMatricesType, Vectors3DType]:
 
 
 def t2prpy(T: ArrayLike, unit: str = "rad") -> np.ndarray:
-    """Homogenous matrix to position and RPY Euler angles
+    """Convert a homogeneous transformation matrix to position and RPY angles.
 
     Parameters
     ----------
     T : ArrayLike
-        Cartesian pose represented as homogenous matrix (..., 4, 4)
+        Cartesian pose represented by a homogeneous matrix with shape (..., 4, 4).
 
     Returns
     -------
@@ -835,7 +860,7 @@ def t2prpy(T: ArrayLike, unit: str = "rad") -> np.ndarray:
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     T = rbs_type(T)
     if check_shape(T, shape=(4, 4)):
@@ -847,7 +872,7 @@ def t2prpy(T: ArrayLike, unit: str = "rad") -> np.ndarray:
 
 
 def q2rpy(Q: ArrayLike, unit: str = "rad") -> np.ndarray:
-    """Quaternion to RPY Euler angles
+    """Convert a quaternion to RPY angles.
 
     Parameters
     ----------
@@ -861,7 +886,7 @@ def q2rpy(Q: ArrayLike, unit: str = "rad") -> np.ndarray:
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     _fac = getunit(unit=unit)
     Q = rbs_type(Q)
@@ -891,7 +916,7 @@ def q2rpy(Q: ArrayLike, unit: str = "rad") -> np.ndarray:
 
 
 def r2rpy(R: ArrayLike, unit: str = "rad") -> np.ndarray:
-    """Rotation matrix to RPY Euler angles
+    """Convert a rotation matrix to RPY angles.
 
     Parameters
     ----------
@@ -905,37 +930,37 @@ def r2rpy(R: ArrayLike, unit: str = "rad") -> np.ndarray:
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     _Q = r2q(R)
     return q2rpy(_Q, unit=unit)
 
 
 def rpy2q(rpy: ArrayLike, out: str = "Q", unit: str = "rad") -> Union[QuaternionsType, RotationMatricesType]:
-    """Euler angles RPY to quaternion or rotation matrix
+    """Convert RPY angles to a quaternion or rotation matrix.
 
     Parameters
     ----------
     rpy : ArrayLike
-        Euler angles Roll or RPY 
+        Roll angle or roll-pitch-yaw angles.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
     unit : str, optional
         angular unit (``rad`` or ``deg``)
 
     Returns
     -------
     q : array-like
-        quaternion (..., 4) or rotation matrix (..., 4, 4)
+        Quaternion with shape (..., 4) or rotation matrix with shape (..., 3, 3).
 
     Raises
     ------
     TypeError
-        Not supported input or output form
+        If an input or output format is unsupported.
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     rpy = rbs_type(rpy)
     _fac = getunit(unit=unit)
@@ -966,35 +991,28 @@ def rpy2q(rpy: ArrayLike, out: str = "Q", unit: str = "rad") -> Union[Quaternion
 
 
 def rpy2r(rpy: ArrayLike, unit: str = "rad") -> RotationMatricesType:
-    """Euler angles RPY to rotation matrix
+    """Convert RPY angles to a rotation matrix.
 
     Parameters
     ----------
     rpy : ArrayLike
-        Euler angles Roll or RPY
+        Roll angle or roll-pitch-yaw angles.
     unit : str, optional
         angular unit (``rad`` or ``deg``)
-
-    Args
-    ----
-    p : float or array-like, optional
-        Euler angle pitch
-    y : float or array-like, optional
-        Euler angle yaw
 
     Returns
     -------
     array-like
-        rotation matrix
+        Rotation matrix.
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the input format is unsupported.
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     return rpy2q(rpy, out="R", unit=unit)
 
@@ -1017,165 +1035,171 @@ def prpy2t(prpy: ArrayLike, unit: str = "rad") -> HomogeneousMatricesType:
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     prpy = rbs_type(prpy)
     return map_pose(p=prpy[..., :3], RPY=prpy[..., 3:], out="T", unit=unit)
 
 
 def prpy2x(prpy: ArrayLike, unit: str = "rad") -> Poses3DType:
-    """Pose defined by translation Euler angles RPY to pose
+    """Convert position and RPY angles to a Cartesian pose.
 
     Parameters
     ----------
     prpy : ArrayLike
-        Position and Euler angles Roll or RPY
-    out: str, optional
-        output form (``T``: Homogenous matrix, ``X``: pose array,
-        ``pR``: rotation matrix and translation))
+        Position and roll-pitch-yaw angles with shape (..., 6).
     unit : str, optional
-        angular unit (``rad`` or ``deg``)
+        Angular unit (``rad`` or ``deg``).
 
     Returns
     -------
     array-like
-        poses (..., 7)
-
-    Raises
-    ------
-    ValueError
-        Not supported output form
+        Cartesian poses with shape (..., 7).
 
     Notes
     -----
-    RPY rotaions are: Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])
+    RPY rotations use the convention `Rz(rpy[2]) @ Ry(rpy[1]) @ Rx(rpy[0])`.
     """
     prpy = rbs_type(prpy)
     return map_pose(p=prpy[..., :3], RPY=prpy[..., 3:], out="x", unit=unit)
 
 
-def spatial2x(x: ArrayLike, strict: bool = False) -> Poses3DType:
-    """
-    Convert a spatial representation SE3 into a pose (position + quaternion).
+def spatial2x(x: ArrayLike, strict: bool = False) -> Pose3DType:
+    """Convert a spatial representation to a 3D pose vector.
 
-    This function accepts several common spatial representations of a pose or
-    transform (such as rotation matrices, position vectors, quaternions, or
-    pose vectors) and converts them into a pose vector `[x, y, z, qw, qx, qy, qz]`.
+    The returned pose uses the convention
+    ``[x, y, z, qw, qx, qy, qz]``.
 
     Parameters
     ----------
     x : ArrayLike
-        Input spatial representation. The following formats are supported:
+        Input spatial representation. Supported formats are:
 
-        - (4, 4): Homogeneous transformation matrix (returned unchanged).
-        - (3, 3): Rotation matrix `R`.
-        - (7,): Pose vector `[x, y, z, qw, qx, qy, qz]`.
-        - (3,): Position vector `p`.
-        - (4,): Quaternion `Q = [qw, qx, qy, qz]`.
-        - (6,): Pose as position + axis-angle vector `[x, y, z, rx, ry, rz]`.
+        - ``(4, 4)``: homogeneous transformation matrix
+        - ``(7,)``: pose vector
+          ``[x, y, z, qw, qx, qy, qz]``
+        - ``(6,)``: position and rotation vector
+          ``[x, y, z, rx, ry, rz]``
+
+        When ``strict=False``, the following partial representations
+        are also accepted:
+
+        - ``(3, 3)``: rotation matrix
+        - ``(3,)``: position vector
+        - ``(4,)``: quaternion ``[qw, qx, qy, qz]``
+
     strict : bool, optional
-        If True, only accept full SE3 representations (4x4 matrices or 7-element pose vectors).
-        If False, accept SO3 or position vectors and fill in missing components with
-        identity rotation or zero position respectively.
+        If ``True``, accept only complete SE(3) representations:
+        ``(4, 4)``, ``(7,)``, or ``(6,)``.
+
+        If ``False``, also accept position-only and orientation-only
+        representations. Missing position components are set to zero,
+        and missing orientation components are set to the identity
+        rotation.
 
     Returns
     -------
-    Poses3DType
-        Pose vector `(7,)` or pose array `(..., 7)` representing the same
-        spatial pose as the input.
+    Pose3DType
+        Pose vector with shape ``(7,)``.
 
     Raises
     ------
     ValueError
-        If the input shape is not one of the supported formats.
-
-    Notes
-    -----
-    - The function always outputs a valid SE(3) transformation matrix.
-    - If input in not SE3 but only SO3 (e.g. rotation matrix or quaternion) or position
-      vector, the output pose will have an identity rotation or zero position respectively.
+        If the input shape is unsupported.
     """
-    _x = rbs_type(x)
-    if _x.shape == (4, 4):
-        _xx = map_pose(T=_x)
-    elif _x.shape == (3, 3) and not strict:
-        _xx = map_pose(R=_x)
-    elif isvector(_x, dim=7):
-        _xx = map_pose(x=_x)
-    elif isvector(_x, dim=3) and not strict:
-        _xx = map_pose(p=_x)
-    elif isvector(_x, dim=4) and not strict:
-        _xx = map_pose(Q=_x)
-    elif isvector(_x, dim=6):
-        _xx = map_pose(pa=_x)
-    else:
-        raise ValueError(f"Input argument shape {_x .shape} not supported")
-    return _xx
+    x = rbs_type(x)
+
+    if x.shape == (4, 4):
+        return map_pose(T=x)
+
+    if isvector(x, dim=7):
+        return map_pose(x=np.asarray(x).reshape(7))
+
+    if isvector(x, dim=6):
+        return map_pose(pa=np.asarray(x).reshape(6))
+
+    if not strict:
+        if x.shape == (3, 3):
+            return map_pose(R=x)
+
+        if isvector(x, dim=3):
+            return map_pose(p=np.asarray(x).reshape(3))
+
+        if isvector(x, dim=4):
+            return map_pose(Q=np.asarray(x).reshape(4))
+
+    raise ValueError(f"Input argument shape {x.shape} is not supported")
 
 
-def spatial2t(T: ArrayLike, strict: bool = False) -> HomogeneousMatricesType:
-    """
-    Convert a spatial representation SE3 into a 4x4 homogeneous transformation matrix.
-
-    This function accepts several common spatial representations of a pose or
-    transform (such as rotation matrices, position vectors, quaternions, or
-    pose vectors) and converts them into a homogeneous transformation matrix `T`.
+def spatial2t(
+    T: ArrayLike,
+    strict: bool = False,
+) -> HomogeneousMatrixType:
+    """Convert a spatial representation to a homogeneous matrix.
 
     Parameters
     ----------
     T : ArrayLike
-        Input spatial representation. The following formats are supported:
+        Input spatial representation. Supported formats are:
 
-        - (4, 4): Homogeneous transformation matrix (returned unchanged).
-        - (3, 3): Rotation matrix `R`.
-        - (7,): Pose vector `[x, y, z, qw, qx, qy, qz]`.
-        - (3,): Position vector `p`.
-        - (4,): Quaternion `Q = [qw, qx, qy, qz]`.
-        - (6,): Pose as position + axis-angle vector `[x, y, z, rx, ry, rz]`.
+        - ``(4, 4)``: homogeneous transformation matrix
+        - ``(7,)``: pose vector
+          ``[x, y, z, qw, qx, qy, qz]``
+        - ``(6,)``: position and rotation vector
+          ``[x, y, z, rx, ry, rz]``
+
+        When ``strict=False``, the following partial representations
+        are also accepted:
+
+        - ``(3, 3)``: rotation matrix
+        - ``(3,)``: position vector
+        - ``(4,)``: quaternion ``[qw, qx, qy, qz]``
+
     strict : bool, optional
-        If True, only accept full SE3 representations (4x4 matrices or 7-element pose vectors).
-        If False, accept SO3 or position vectors and fill in missing components with
-        identity rotation or zero position respectively.
+        If ``True``, accept only complete SE(3) representations:
+        ``(4, 4)``, ``(7,)``, and ``(6,)``.
+
+        If ``False``, also accept position-only and orientation-only
+        representations. Missing position is set to zero and missing
+        orientation is set to the identity rotation.
 
     Returns
     -------
-    HomogeneousMatricesType
-        Homogeneous transformation matrix `(4, 4)` or array of matrices
-        `(..., 4, 4)` representing the same spatial pose as the input.
+    HomogeneousMatrixType
+        Homogeneous transformation matrix with shape ``(4, 4)``.
 
     Raises
     ------
     ValueError
-        If the input shape is not one of the supported formats.
-
-    Notes
-    -----
-    - The function always outputs a valid SE(3) transformation matrix.
-    - If input in not SE3 but only SO3 (e.g. rotation matrix or quaternion) or position
-      vector, the output pose will have an identity rotation or zero position respectively.
-
+        If the input shape is unsupported.
     """
-    _x = rbs_type(T)
-    if _x.shape == (4, 4):
-        _xx = _x
-    elif _x.shape == (3, 3) and not strict:
-        _xx = map_pose(R=_x, out="T")
-    elif isvector(_x, dim=7):
-        _xx = map_pose(x=_x, out="T")
-    elif isvector(_x, dim=3) and not strict:
-        _xx = map_pose(p=_x, out="T")
-    elif isvector(_x, dim=4) and not strict:
-        _xx = map_pose(Q=_x, out="T")
-    elif isvector(_x, dim=6):
-        _xx = map_pose(pa=_x, out="T")
-    else:
-        raise ValueError(f"Input argument shape {_x .shape} not supported")
-    return _xx
+    x = rbs_type(T)
+
+    if x.shape == (4, 4):
+        return np.asarray(x).copy()
+
+    if isvector(x, dim=7):
+        return map_pose(x=np.asarray(x).reshape(7), out="T")
+
+    if isvector(x, dim=6):
+        return map_pose(pa=np.asarray(x).reshape(6), out="T")
+
+    if not strict:
+        if x.shape == (3, 3):
+            return map_pose(R=x, out="T")
+
+        if isvector(x, dim=3):
+            return map_pose(p=np.asarray(x).reshape(3), out="T")
+
+        if isvector(x, dim=4):
+            return map_pose(Q=np.asarray(x).reshape(4), out="T")
+
+    raise ValueError(f"Input argument shape {x.shape} is not supported")
 
 
 def t4rpy(rpy: EulerAnglesType) -> RotationMatrixType:
     """
-    Matrix to convert Euler angles RPY velocities to rotation velocities
+    Calculate the matrix that maps RPY rates to angular velocity
     for R = rot_z(rpy[0]) * rot_y(rpy[1]) * rot_x(rpy[2]).
 
     Parameters
@@ -1186,10 +1210,10 @@ def t4rpy(rpy: EulerAnglesType) -> RotationMatrixType:
     Returns
     -------
     RotationMatrixType
-        Transformation matrix `(3, 3)`.
+        Rate-transformation matrix `(3, 3)`.
     """
     rpy = rbs_type(rpy)
-    if isvector(rpy, dim=3) == 3:
+    if isvector(rpy, dim=3):
         c2 = np.cos(rpy[1])
         s2 = np.sin(rpy[1])
         c3 = np.cos(rpy[0])
@@ -1199,7 +1223,7 @@ def t4rpy(rpy: EulerAnglesType) -> RotationMatrixType:
 
 def t42point_sets(p1: ArrayLike, p2: ArrayLike) -> HomogeneousMatrixType:
     """
-    Find a rigid transformation matrix between two poses of a rigid object defined by two sets of points.
+    Estimate the rigid transformation that aligns two corresponding point sets.
 
     Parameters
     ----------
@@ -1244,29 +1268,29 @@ def t42point_sets(p1: ArrayLike, p2: ArrayLike) -> HomogeneousMatrixType:
     return T
 
 
-def rot_x(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix for rotation around x-axis
+def rot_x(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation about the x-axis.
 
     Parameters
     ----------
     phi : float
-        rotation angle
+        Rotation angle.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
     unit : str, optional
-        angular unit (``rad`` or ``deg``)
+        Angular unit (``rad`` or ``deg``).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or quaternion (4,)
+        Rotation matrix (3, 3) or quaternion (4,).
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format is unsupported.
     TypeError
-        Parameters is not scalar
+        If `phi` is not a scalar.
     """
     if isscalar(phi):
         phi = phi * getunit(unit=unit)
@@ -1283,29 +1307,29 @@ def rot_x(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatric
         raise TypeError("Parameter has to be scalar")
 
 
-def rot_y(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix for rotation around y-axis
+def rot_y(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation about the y-axis.
 
     Parameters
     ----------
     phi : float
-        rotation angle
+        Rotation angle.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
     unit : str, optional
-        angular unit (``rad`` or ``deg``)
+        Angular unit (``rad`` or ``deg``).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or quaternion (4,)
+        Rotation matrix (3, 3) or quaternion (4,).
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format is unsupported.
     TypeError
-        Parameters is not scalar
+        If `phi` is not a scalar.
     """
     if isscalar(phi):
         phi = np.array(phi) * getunit(unit=unit)
@@ -1322,29 +1346,29 @@ def rot_y(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatric
         raise TypeError("Parameter has to be scalar")
 
 
-def rot_z(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix for rotation around z-axis
+def rot_z(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation about the z-axis.
 
     Parameters
     ----------
     phi : float
-        rotation angle
+        Rotation angle.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
     unit : str, optional
-        angular unit (``rad`` or ``deg``)
+        Angular unit (``rad`` or ``deg``).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or quaternion (4,)
+        Rotation matrix (3, 3) or quaternion (4,).
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format is unsupported.
     TypeError
-        Incorect parameter type
+        If `phi` is not a scalar.
     """
     if isscalar(phi):
         phi = np.array(phi) * getunit(unit=unit)
@@ -1361,89 +1385,108 @@ def rot_z(phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatric
         raise TypeError("Parameter has to be scalar")
 
 
-def rot_v(v: ArrayLike, *phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix for rotation around v-axis
+def rot_v(v: ArrayLike, *phi: float, out: str = "Q", unit: str = "rad") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation about an arbitrary axis.
 
-    if phi is not defined, rotation angle equals norm of ``v``
+    If ``phi`` is omitted, ``v`` is interpreted as a rotation vector:
+    its direction is the rotation axis and its norm is the rotation
+    angle in radians.
 
     Parameters
     ----------
     v : ArrayLike
-        3-dimensional rotation axis
-    *phi : int or float, optional
-        rotation angle
-    out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
-    unit : str, optional
-        angular unit (``rad`` or ``deg``)
+        Rotation axis with shape ``(3,)``. If ``phi`` is omitted,
+        ``v`` is interpreted as a rotation vector.
+    *phi : float, optional
+        Rotation angle. At most one value may be supplied.
+    out : {"R", "Q"}, optional
+        Output representation:
+
+        - ``"R"``: rotation matrix
+        - ``"Q"``: quaternion
+    unit : {"rad", "deg"}, optional
+        Unit of ``phi``. This parameter is ignored when ``phi`` is
+        omitted because the rotation-vector norm is always in radians.
 
     Returns
     -------
-    array-like
-        rotation matrix (3, 3) or quaternion (4,)
+    RotationMatrixType or QuaternionType
+        Rotation matrix with shape ``(3, 3)`` or quaternion with
+        shape ``(4,)``.
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format or angular unit is unsupported, or if a
+        nonzero rotation is requested about a zero-length axis.
     TypeError
-        Incorect parameter type
+        If the rotation angle is not scalar or more than one angle is
+        supplied.
     """
     v = vector(v, dim=3)
-    if out == "R":
-        if not phi:
-            phi = np.linalg.norm(v)
-            v = v / phi
-            unit = "rad"
+    out = out.upper()
+    unit = unit.lower()
+
+    if len(phi) > 1:
+        raise TypeError("At most one rotation angle may be supplied")
+
+    norm_v = np.linalg.norm(v)
+
+    if len(phi) == 0:
+        # v is a rotation vector; its norm is the angle in radians.
+        angle = norm_v
+
+        if norm_v == 0:
+            axis = np.array([1.0, 0.0, 0.0])
         else:
-            phi = phi[0]
-            v = v / np.linalg.norm(v)
-        if isscalar(phi):
-            phi = np.array(phi) * getunit(unit=unit)
-            cx = np.cos(phi)
-            sx = np.sin(phi)
-            vx = 1 - cx
-            R = np.array(
-                [
-                    [cx, -v[2] * sx, v[1] * sx],
-                    [v[2] * sx, cx, -v[0] * sx],
-                    [-v[1] * sx, v[0] * sx, cx],
-                ]
-            )
-            vv = v.reshape(3, 1)
-            R = (vv @ vv.T) * vx + R
-            return R
-        else:
-            raise TypeError("Parameter has to be scalar")
-    elif out == "Q":
-        if not phi:
-            return Quaternion.array.from_rotation_vector(v).ndarray
-        else:
-            v = v / np.linalg.norm(v) * phi[0]
-            return Quaternion.array.from_rotation_vector(v).ndarray
+            axis = v / norm_v
     else:
-        raise ValueError(f"Output form {out} not supported")
+        angle = phi[0]
+
+        if not isscalar(angle):
+            raise TypeError("Rotation angle must be scalar")
+
+        angle = float(angle) * getunit(unit=unit)
+
+        if norm_v == 0:
+            if np.isclose(angle, 0.0):
+                axis = np.array([1.0, 0.0, 0.0])
+            else:
+                raise ValueError("Rotation axis must be nonzero for a nonzero angle")
+        else:
+            axis = v / norm_v
+
+    if out == "R":
+        K = v2s(axis)
+
+        return np.eye(3) + np.sin(angle) * K + (1.0 - np.cos(angle)) * (K @ K)
+
+    if out == "Q":
+        rotation_vector = axis * angle
+        return Quaternion.array.from_rotation_vector(rotation_vector).ndarray
+
+    raise ValueError(f"Output format {out!r} is not supported; use 'R' or 'Q'")
 
 
-def vx2r(v: ArrayLike, out: str = "R") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix to rotate x-axis to vector
+def vx2r(v: ArrayLike, out: str = "R") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation that aligns the x-axis with a vector.
 
     Parameters
     ----------
     v : ArrayLike
-        3-dimensional vector
+        Three-dimensional target vector.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or quaternion (4,)
+        Rotation matrix (3, 3) or quaternion (4,).
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format is unsupported.
     """
     _v = vector(v, dim=3)
     _v = _v / np.linalg.norm(_v)
@@ -1466,25 +1509,25 @@ def vx2r(v: ArrayLike, out: str = "R") -> Union[RotationMatricesType, Quaternion
         raise ValueError(f"Output form {out} not supported")
 
 
-def vy2r(v: ArrayLike, out: str = "R") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix to rotate y-axis to vector
+def vy2r(v: ArrayLike, out: str = "R") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation that aligns the y-axis with a vector.
 
     Parameters
     ----------
     v : ArrayLike
-        3-dimensional vector
+        Three-dimensional target vector.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or quaternion (4,)
+        Rotation matrix (3, 3) or quaternion (4,).
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format is unsupported.
     """
     _v = vector(v, dim=3)
     _v = _v / np.linalg.norm(_v)
@@ -1507,25 +1550,25 @@ def vy2r(v: ArrayLike, out: str = "R") -> Union[RotationMatricesType, Quaternion
         raise ValueError(f"Output form {out} not supported")
 
 
-def vz2r(v: ArrayLike, out: str = "R") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix to rotate z-axis to vector
+def vz2r(v: ArrayLike, out: str = "R") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation that aligns the z-axis with a vector.
 
     Parameters
     ----------
     v : ArrayLike
-        3-dimensional vector
+        Three-dimensional target vector.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or quaternion (4,)
+        Rotation matrix (3, 3) or quaternion (4,).
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format is unsupported.
     """
     _v = vector(v, dim=3)
     _v = _v / np.linalg.norm(_v)
@@ -1548,25 +1591,25 @@ def vz2r(v: ArrayLike, out: str = "R") -> Union[RotationMatricesType, Quaternion
         raise ValueError(f"Output form {out} not supported")
 
 
-def vv2r(u: ArrayLike, v: ArrayLike, out: str = "R") -> Union[RotationMatricesType, QuaternionsType]:
-    """Rotation matrix to rotate vector u to vector v
+def vv2r(u: ArrayLike, v: ArrayLike, out: str = "R") -> Union[RotationMatrixType, QuaternionType]:
+    """Generate a rotation that aligns vector `u` with vector `v`.
 
     Parameters
     ----------
     u, v : array-like
-        3-dimensional vectors
+        Three-dimensional vectors.
     out : str, optional
-        output form (``R``: rotation matrix, ``Q``: quaternion)
+        Output format (``R``: rotation matrix or ``Q``: quaternion).
 
     Returns
     -------
     array-like
-        rotation matrix (3, 3) or quaternion (4,)
+        Rotation matrix (3, 3) or quaternion (4,).
 
     Raises
     ------
     ValueError
-        Not supported output form
+        If the output format is unsupported.
     """
     _v = vector(v, dim=3)
     _v = _v / np.linalg.norm(_v)
@@ -1597,7 +1640,7 @@ def vv2r(u: ArrayLike, v: ArrayLike, out: str = "R") -> Union[RotationMatricesTy
 
 
 def q2v(Q: ArrayLike) -> np.ndarray:
-    """Axis/angle from quaternion
+    """Convert a quaternion to an axis-angle vector.
 
     Parameters
     ----------
@@ -1614,7 +1657,7 @@ def q2v(Q: ArrayLike) -> np.ndarray:
 
 
 def r2v(R: ArrayLike) -> np.ndarray:
-    """Axis/angle from rotation matrix
+    """Convert a rotation matrix to an axis-angle vector.
 
     Parameters
     ----------
@@ -1631,7 +1674,7 @@ def r2v(R: ArrayLike) -> np.ndarray:
 
 
 def v2r(v: ArrayLike) -> RotationMatricesType:
-    """Axis/angle to rotation matrix
+    """Convert an axis-angle vector to a rotation matrix.
 
     Parameters
     ----------
@@ -1655,25 +1698,25 @@ def v2r(v: ArrayLike) -> RotationMatricesType:
 
 
 def ang4v(v1: ArrayLike, v2: ArrayLike, *vn: ArrayLike, unit: str = "rad") -> float:
-    """Absolute angle between two vectors
+    """Calculate the absolute or signed angle between two vectors.
 
-    If vector ``vn`` is given, the angle is signed assuming ``vn`` is
-    pointing in the same side as the normal.
+    If ``vn`` is provided, return a signed angle whose sign is determined by
+    the direction of ``vn`` relative to the vectors' cross product.
 
 
     Parameters
     ----------
     v1, v2 : array-like
-        3-dimensional vectors
+        Three-dimensional vectors.
     *vn : array-like, optional
-        vector pointing in the direction of the normal
+        Vector defining the positive normal direction.
     unit : str, optional
-        angular unit (``rad`` or ``deg``), by default ``rad``
+        Angular unit (``rad`` or ``deg``). The default is ``rad``.
 
     Returns
     -------
     array-like
-        angle between vectors
+        Angle between the vectors.
     """
     v1 = vector(v1, dim=3)
     v2 = vector(v2, dim=3)
@@ -1690,7 +1733,7 @@ def ang4v(v1: ArrayLike, v2: ArrayLike, *vn: ArrayLike, unit: str = "rad") -> fl
 
 
 def side4v(v1: ArrayLike, v2: ArrayLike, vn: ArrayLike) -> int:
-    """Side of plane (v1,v2) vector vn is
+    """Determine which side of the plane defined by `v1` and `v2` contains `vn`.
 
     Parameters
     ----------
@@ -1699,7 +1742,7 @@ def side4v(v1: ArrayLike, v2: ArrayLike, vn: ArrayLike) -> int:
     Returns
     -------
     int
-        1: on same side as normal; -1: on opposite side; 0: on plane
+        `1` on the normal side, `-1` on the opposite side, or `0` on the plane.
     """
     v1 = vector(v1, dim=3)
     v2 = vector(v2, dim=3)
@@ -1709,7 +1752,7 @@ def side4v(v1: ArrayLike, v2: ArrayLike, vn: ArrayLike) -> int:
 
 
 def v2s(v: Vector3DType) -> RotationMatrixType:
-    """Map vector to matrix operator performing cross product
+    """Map a vector to its skew-symmetric cross-product matrix.
 
     Parameters
     ----------
@@ -1727,7 +1770,7 @@ def v2s(v: Vector3DType) -> RotationMatrixType:
 
 
 def skew(v: Vector3DType) -> RotationMatrixType:
-    """Map vector to matrix operator performing cross product
+    """Map a vector to its skew-symmetric cross-product matrix.
 
     Parameters
     ----------
@@ -1743,7 +1786,7 @@ def skew(v: Vector3DType) -> RotationMatrixType:
 
 
 def s2v(S: RotationMatrixType) -> Vector3DType:
-    """Generate vector from skew-symmetric matrix
+    """Recover a vector from a skew-symmetric matrix.
 
     Parameters
     ----------
@@ -1758,7 +1801,7 @@ def s2v(S: RotationMatrixType) -> Vector3DType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If `S` is not a 3x3 skew-symmetric matrix.
     """
     if ismatrix(S, shape=(3, 3)) and isskewsymmetric(S):
         v = np.array([S[2, 1] - S[1, 2], S[0, 2] - S[2, 0], S[1, 0] - S[0, 1]]) / 2
@@ -1768,7 +1811,7 @@ def s2v(S: RotationMatrixType) -> Vector3DType:
 
 
 def invskew(S: RotationMatrixType) -> Vector3DType:
-    """Generate vector from skew-symmetric matrix
+    """Recover a vector from a skew-symmetric matrix.
 
     Parameters
     ----------
@@ -1784,10 +1827,10 @@ def invskew(S: RotationMatrixType) -> Vector3DType:
 
 
 def qerr(Q2: ArrayLike, *Q1: ArrayLike) -> Vectors3DType:
-    """Error of quaternions
+    """Calculate the orientation error between two quaternions.
 
-    Error (axis/angle) between Q2 and Q1. If Q1 is ommited then Q2 is comapred
-    to unit quaternion
+    Calculate the axis-angle error between `Q2` and `Q1`. If `Q1` is omitted,
+    compare `Q2` with the identity quaternion.
 
     Parameters
     ----------
@@ -1804,7 +1847,7 @@ def qerr(Q2: ArrayLike, *Q1: ArrayLike) -> Vectors3DType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the quaternion arrays have unsupported shapes.
     """
     Q2 = np.array(Q2)
     Q2 = uniqueQuaternionPath(Q2)
@@ -1830,7 +1873,7 @@ def qerr(Q2: ArrayLike, *Q1: ArrayLike) -> Vectors3DType:
 
 
 def qexp(Q: ArrayLike) -> QuaternionsType:
-    """Exp of quaternions
+    """Calculate the quaternion exponential.
 
     Parameters
     ----------
@@ -1845,7 +1888,7 @@ def qexp(Q: ArrayLike) -> QuaternionsType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the input does not have a final dimension of four.
     """
     Q = rbs_type(Q)
     if Q.shape[-1] == 4:
@@ -1855,7 +1898,7 @@ def qexp(Q: ArrayLike) -> QuaternionsType:
 
 
 def qinv(Q: ArrayLike) -> QuaternionsType:
-    """Inverse of quaternion
+    """Calculate the inverse of a quaternion.
 
     Parameters
     ----------
@@ -1870,7 +1913,7 @@ def qinv(Q: ArrayLike) -> QuaternionsType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the input does not have a final dimension of four.
     """
     Q = rbs_type(Q)
     if Q.shape[-1] == 4:
@@ -1880,7 +1923,7 @@ def qinv(Q: ArrayLike) -> QuaternionsType:
 
 
 def qlog(Q: ArrayLike) -> QuaternionsType:
-    """Log of quaternions
+    """Calculate the quaternion logarithm.
 
     Parameters
     ----------
@@ -1895,7 +1938,7 @@ def qlog(Q: ArrayLike) -> QuaternionsType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the input does not have a final dimension of four.
     """
     Q = np.array(Q)
     if Q.shape[-1] == 4:
@@ -1905,48 +1948,65 @@ def qlog(Q: ArrayLike) -> QuaternionsType:
 
 
 def qmean(Q: QuaternionsType) -> QuaternionType:
-    """Mean of quaternions
+    """Calculate the mean quaternion.
 
     Parameters
     ----------
     Q : QuaternionsType
-        Quaternion array `(4,)` or `(..., 4)`.
+        Quaternion array with shape ``(4,)`` or ``(..., 4)``.
+        Quaternions are assumed to use the ``[w, x, y, z]`` convention.
 
     Returns
     -------
     QuaternionType
-        Mean quaternion `(4,)`.
+        Unit mean quaternion with shape ``(4,)``.
 
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the input does not have a final dimension of four.
+    ValueError
+        If the input is empty or contains a zero-length quaternion.
     """
-    q = np.array(Q)
-    if Q.shape[-1] == 4:
-        A = np.zeros((4, 4))
-        n = q.shape[0]
-        for i in range(n):
-            qq = q[i, :]
-            if qq[0] < 0:
-                qq = -qq
-            A = np.outer(qq, qq) + A
-        A = (1.0 / n) * A
-        _, a = eigh(A, subset_by_index=(3, 3))  # Select the last eigenvalue/eigenvector
-        qm = a.squeeze()
-        return qm
-    else:
-        raise TypeError("Parameter has to be (..., 4) array")
+    q = np.asarray(Q, dtype=float)
+
+    if q.ndim == 0 or q.shape[-1] != 4:
+        raise TypeError(f"Parameter must have shape (4,) or (..., 4), got {q.shape}")
+
+    # Convert a single quaternion or an arbitrary batch to shape (n, 4).
+    q = q.reshape(-1, 4)
+
+    if q.shape[0] == 0:
+        raise ValueError("At least one quaternion is required")
+
+    norms = np.linalg.norm(q, axis=1)
+
+    if np.any(norms == 0):
+        raise ValueError("Input contains a zero-length quaternion")
+
+    q = q / norms[:, None]
+
+    # Markley quaternion averaging matrix.
+    A = q.T @ q / q.shape[0]
+
+    eigenvalues, eigenvectors = np.linalg.eigh(A)
+    qm = eigenvectors[:, np.argmax(eigenvalues)]
+
+    # Resolve the arbitrary eigenvector sign.
+    if qm[0] < 0:
+        qm = -qm
+
+    return qm
 
 
 def qnormalize(q: ArrayLike) -> QuaternionsType:
     """
-    Normalize array of quaternions
+    Normalize an array of quaternions.
 
     Parameters
     ----------
     q : ArrayLike
-        matrix (n, 4)
+        Quaternion array with shape (n, 4).
 
     Returns
     -------
@@ -1956,13 +2016,13 @@ def qnormalize(q: ArrayLike) -> QuaternionsType:
     Raises
     ------
     TypeError
-        Wrong argument shape or type
+        If the argument has an unsupported shape or type.
     """
     return q2Q(q).normalized.ndarray
 
 
 def qmtimes(Q1: ArrayLike, Q2: ArrayLike) -> QuaternionsType:
-    """Multiply quaternion
+    """Multiply two quaternions or quaternion arrays.
 
     Parameters
     ----------
@@ -1979,7 +2039,7 @@ def qmtimes(Q1: ArrayLike, Q2: ArrayLike) -> QuaternionsType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the quaternion arrays have incompatible shapes.
     """
     Q1 = rbs_type(Q1)
     Q2 = rbs_type(Q2)
@@ -1994,38 +2054,42 @@ def qmtimes(Q1: ArrayLike, Q2: ArrayLike) -> QuaternionsType:
 
 
 def qrotv(Q: ArrayLike, v: ArrayLike) -> Vectors3DType:
-    """Rotate vectors v by given quaternions Q
+    """Rotate vectors by quaternions.
 
     Parameters
     ----------
     Q : ArrayLike
-        quaternion (4,) or (..., 4)
+        Quaternion with shape ``(4,)`` or ``(..., 4)``.
+        Quaternion convention is ``[qw, qx, qy, qz]``.
+
     v : ArrayLike
-        vectors (3,) or (..., 3)
+        Vector with shape ``(3,)`` or ``(..., 3)``.
 
     Returns
     -------
     Vectors3DType
-        Rotated vector `(3,)` or array of vectors `(..., 3)`.
+        Rotated vector with shape ``(3,)`` or array of vectors
+        with shape ``(..., 3)``.
 
     Raises
     ------
     TypeError
-        Parameter shape error
+        If an input has an unsupported shape.
     """
     Q = rbs_type(Q)
-    if Q.shape[-1] == 4:
-        if v.shape[-1] == 3:
-            _vr = Quaternion.array(Q).rotate(v)
-            return _vr
-        else:
-            raise TypeError("Parameter v has to be (..., 4) array")
-    else:
-        raise TypeError("Parameter Q has to be (..., 4) array")
+    v = rbs_type(v)
+
+    if Q.ndim == 0 or Q.shape[-1] != 4:
+        raise TypeError(f"Parameter Q must have shape (4,) or (..., 4), got {Q.shape}")
+
+    if v.ndim == 0 or v.shape[-1] != 3:
+        raise TypeError(f"Parameter v must have shape (3,) or (..., 3), got {v.shape}")
+
+    return Quaternion.array(Q).rotate(v)
 
 
 def qtranspose(Q: ArrayLike) -> QuaternionsType:
-    """Transpose of quaternions
+    """Calculate the quaternion conjugate.
 
     Parameters
     ----------
@@ -2040,7 +2104,7 @@ def qtranspose(Q: ArrayLike) -> QuaternionsType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the input does not have a final dimension of four.
     """
     Q = rbs_type(Q)
     if Q.shape[-1] == 4:
@@ -2050,7 +2114,7 @@ def qtranspose(Q: ArrayLike) -> QuaternionsType:
 
 
 def rder(R: ArrayLike, w: ArrayLike) -> RotationMatrixType:
-    """Rotation matrix derivative
+    """Calculate a rotation-matrix derivative.
 
     Parameters
     ----------
@@ -2066,7 +2130,7 @@ def rder(R: ArrayLike, w: ArrayLike) -> RotationMatrixType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If a parameter has an unsupported shape.
     """
     R = rbs_type(R)
     if R.shape == (3, 3):
@@ -2079,10 +2143,10 @@ def rder(R: ArrayLike, w: ArrayLike) -> RotationMatrixType:
 
 
 def rerr(R2: ArrayLike, R1: Optional[ArrayLike] = None) -> Vectors3DType:
-    """Error between to rotation matrices
+    """Calculate the orientation error between two rotation matrices.
 
-    Angle between R2 and R1. If R1 is ommited then R2 is comapred
-    to identity matrix
+    Calculate the angular error between `R2` and `R1`. If `R1` is omitted,
+    compare `R2` with the identity matrix.
 
     Parameters
     ----------
@@ -2094,33 +2158,33 @@ def rerr(R2: ArrayLike, R1: Optional[ArrayLike] = None) -> Vectors3DType:
     Returns
     -------
     array-like
-        distance between quaternions (3,) or (...,3)
+        Rotation-error vector with shape (3,) or (..., 3).
 
     Raises
     ------
     TypeError
-        Parameter shape error
+        If a parameter has an unsupported shape.
     """
     R2 = rbs_type(R2)
     if R1 is not None:
         R1 = rbs_type(R1)
     if ismatrixarray(R2, shape=(3, 3)):
-        if len(R1) == 0:
+        if R1 is None or len(R1) == 0:
             _err = qerr(r2q(R2))
         else:
             if not R1.shape == R2.shape:
                 raise TypeError(f"Input shapes R1: {R1 .shape} and R2: {R2 .shape} are not equal")
-            _err = qerr(r2q(R2 @ R1.T))
+            _err = qerr(r2q(R2 @ np.swapaxes(R1, -1, -2)))
         return _err
     else:
         raise TypeError(f"Input R2: {R2 .shape} not supported")
 
 
 def rmean(R2: ArrayLike, R1: Optional[ArrayLike] = None) -> RotationMatrixType:
-    """Mean of two rotation matrices
+    """Calculate the mean of two rotation matrices.
 
-    Angle between R2 and R1. If R1 is ommited then R2 is comapred
-    to identity matrix
+    Calculate the midpoint rotation between `R2` and `R1`. If `R1` is omitted,
+    use the identity matrix.
 
     Parameters
     ----------
@@ -2132,21 +2196,21 @@ def rmean(R2: ArrayLike, R1: Optional[ArrayLike] = None) -> RotationMatrixType:
     Returns
     -------
     array-like
-        mean rotation matrix (3,3)
+        Mean rotation matrix (3, 3).
 
     Raises
     ------
     TypeError
-        Parameter shape error
+        If a parameter has an unsupported shape.
     """
     R2 = rbs_type(R2)
     if R1 is not None:
         R1 = rbs_type(R1)
     if ismatrixarray(R2, shape=(3, 3)):
-        if len(R1) == 0:
+        if R1 is None or len(R1) == 0:
             R1 = np.eye(3)
         else:
-            R1 = rbs_type(R1[0])
+            R1 = rbs_type(R1)
         if not R1.shape == R2.shape:
             raise TypeError(f"Input shapes R1: {R1 .shape} and R2: {R2 .shape} are not equal")
         _v = r2v(R2 @ R1.T)
@@ -2156,7 +2220,7 @@ def rmean(R2: ArrayLike, R1: Optional[ArrayLike] = None) -> RotationMatrixType:
 
 
 def rexp(w: ArrayLike) -> RotationMatrixType:
-    """Exp of rotation
+    """Calculate the exponential map of a rotation vector.
 
     Parameters
     ----------
@@ -2171,7 +2235,7 @@ def rexp(w: ArrayLike) -> RotationMatrixType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If `w` is not a three-element vector.
     """
     w = rbs_type(w)
     if isvector(w, dim=3):
@@ -2186,47 +2250,66 @@ def rexp(w: ArrayLike) -> RotationMatrixType:
 
 
 def rlog(R: ArrayLike) -> Vector3DType:
-    """Log of rotation matrix
+    """Calculate the logarithmic map of a rotation matrix.
 
     Parameters
     ----------
     R : ArrayLike
-        rotation matrix (3, 3)
+        Rotation matrix with shape (3, 3).
 
     Returns
     -------
     array-like
-        rotation vector (3,)
+        Rotation vector with shape (3,).
 
     Raises
     ------
     ValueError
-        Parameter is not rotation matrix
+        If the input is not a valid rotation matrix.
     TypeError
-        Parameter is not rotation matrix
+        If the input does not have shape (3, 3).
     """
     R = rbs_type(R)
-    if R.shape == (3, 3):
-        if np.isclose(np.linalg.det(R), 1.0, atol=1e-10):
-            tr = np.trace(R)
-            if np.isclose(tr, 3.0, atol=1e-10):
-                w = np.array([0, 0, 0])
-            elif np.isclose(tr, -1.0, atol=1e-10):
-                k = np.argmax(np.diag(R))
-                II = np.eye(3)
-                w = np.pi * normalize(R[:, k] + II[:, k])
-            else:
-                theta = np.arccos((tr - 1) / 2)
-                w = theta * s2v((R - R.T) / (2 * np.sin(theta)))
+    if R.shape != (3, 3):
+        raise TypeError("Parameter R must be an array of shape (3, 3)")
+
+    if not (np.allclose(R.T @ R, np.eye(3), atol=1e-10) and np.isclose(np.linalg.det(R), 1.0, atol=1e-10)):
+        raise ValueError("Input matrix is not a valid rotation matrix")
+
+    cos_theta = np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)
+    theta = np.arccos(cos_theta)
+
+    # Rotation close to zero
+    if np.isclose(theta, 0.0, atol=1e-10):
+        return np.zeros(3, dtype=R.dtype)
+
+    # Rotation close to pi
+    if np.isclose(theta, np.pi, atol=1e-8):
+        # R + I = 2 * u * u.T for a rotation by pi.
+        A = (R + np.eye(3)) / 2.0
+
+        k = np.argmax(np.diag(A))
+        axis = np.zeros(3, dtype=R.dtype)
+
+        axis[k] = np.sqrt(max(A[k, k], 0.0))
+
+        if axis[k] > 1e-10:
+            for j in range(3):
+                if j != k:
+                    axis[j] = A[j, k] / axis[k]
         else:
-            raise ValueError("Input matrix is not a rotation matrix")
-        return w
-    else:
-        raise ValueError("Input matrix is not a rotation matrix")
+            # Numerical fallback
+            eigenvalues, eigenvectors = np.linalg.eigh(R)
+            axis = eigenvectors[:, np.argmin(np.abs(eigenvalues - 1.0))]
+
+        axis = axis / np.linalg.norm(axis)
+        return theta * axis
+
+    return theta * s2v((R - R.T) / (2.0 * np.sin(theta)))
 
 
 def wexp(w: ArrayLike) -> RotationMatrixType:
-    """Exp of rotation velocity
+    """Calculate the exponential map of a rotation-velocity vector.
 
     Parameters
     ----------
@@ -2241,24 +2324,26 @@ def wexp(w: ArrayLike) -> RotationMatrixType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If `w` is not a three-element vector.
     """
     w = rbs_type(w)
-    if isvector(w, dim=3):
-        _fi = np.linalg.norm(w)
-        if _fi < _eps:
-            return np.eye(3)
-        else:
-            _K = v2s(w) / _fi
-            return np.eye(3) + 2 * np.cos(_fi / 2) * np.sin(_fi / 2) * _K + 2 * np.cos(_fi / 2) * _K @ _K
-    else:
-        raise TypeError("Parameter w has o be array (3, )")
+    if not isvector(w, dim=3):
+        raise TypeError("Parameter w has to be an array of shape (3,)")
+
+    fi = np.linalg.norm(w)
+
+    if fi < _eps:
+        return np.eye(3)
+
+    K = v2s(w / fi)  # equivalent to v2s(w) / fi
+
+    return np.eye(3) + np.sin(fi) * K + (1 - np.cos(fi)) * (K @ K)
 
 
 def xerr(x2: ArrayLike, x1: Optional[ArrayLike] = None, use_rot: bool = True) -> np.ndarray:
-    """Cartesian pose error
+    """Calculate the error between two Cartesian poses.
 
-    Distance and angle betwee x2 and x1
+    Calculate the position and orientation error between `x2` and `x1`.
 
     Parameters
     ----------
@@ -2267,7 +2352,7 @@ def xerr(x2: ArrayLike, x1: Optional[ArrayLike] = None, use_rot: bool = True) ->
     x1 : ArrayLike, optional
         Cartesian pose (7,) or (..., 7)
     use_rot : bool, optional
-        Use rotation matrices for error calculation
+        Whether to use rotation matrices for the orientation-error calculation.
 
     Returns
     -------
@@ -2277,7 +2362,7 @@ def xerr(x2: ArrayLike, x1: Optional[ArrayLike] = None, use_rot: bool = True) ->
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the pose arrays have unsupported shapes.
     """
     x2 = rbs_type(x2)
     if x1 is None:
@@ -2308,25 +2393,25 @@ def xerr(x2: ArrayLike, x1: Optional[ArrayLike] = None, use_rot: bool = True) ->
         raise TypeError("Parameters have to be (..., 7) array")
 
 
-def xerrnorm(ex: ArrayLike, scale: ArrayLike = [1, 1]) -> np.ndarray:
-    """Cartesian pose error norm
+def xerrnorm(ex: ArrayLike, scale: ArrayLike = [1, 1]) -> Union[np.floating, np.ndarray]:
+    """Calculate the norm of a Cartesian pose error.
 
     Parameters
     ----------
     ex : ArrayLike
         Cartesian pose error (6,) or (..., 6)
     scale : ArrayLike, optional
-        SE3 norm scale (2,)
+        SE(3) norm scaling factors (2,).
 
     Returns
     -------
-    numpy.ndarray
+    numpy.floating or numpy.ndarray
         Cartesian pose norm scalar or array of norms.
 
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the error array has an unsupported shape.
     """
     ex = rbs_type(ex)
     if isscalar(scale):
@@ -2341,12 +2426,12 @@ def xerrnorm(ex: ArrayLike, scale: ArrayLike = [1, 1]) -> np.ndarray:
 
 
 def xmean(x: ArrayLike) -> Pose3DType:
-    """Mean of pose (SE3)
+    """Calculate the mean of a set of SE(3) poses.
 
     Parameters
     ----------
     x : ArrayLike
-        poses (..., 7)
+        Poses with shape (..., 7).
 
     Returns
     -------
@@ -2356,7 +2441,7 @@ def xmean(x: ArrayLike) -> Pose3DType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If the pose array has an unsupported shape.
     """
     x = np.array(x)
     if x.shape[-1] == 7:
@@ -2369,12 +2454,12 @@ def xmean(x: ArrayLike) -> Pose3DType:
 
 def xnormalize(x: ArrayLike) -> Poses3DType:
     """
-    Normalize quaternion part of array of poses
+    Normalize the quaternion components of an array of poses.
 
     Parameters
     ----------
     x : ArrayLike
-        matrix (n, 7)
+        Pose array with shape (n, 7).
 
     Returns
     -------
@@ -2384,7 +2469,7 @@ def xnormalize(x: ArrayLike) -> Poses3DType:
     Raises
     ------
     TypeError
-        Wrong argument shape or type
+        If the argument has an unsupported shape or type.
     """
     x = rbs_type(x)
     if check_shape(x, shape=7):
@@ -2394,16 +2479,16 @@ def xnormalize(x: ArrayLike) -> Poses3DType:
 
 
 def terr(T2: ArrayLike, T1: ArrayLike) -> TwistType:
-    """Homogenous matrix distance
+    """Calculate the error between two homogeneous transformation matrices.
 
-    Distance between T2 and T1
+    Calculate the translation and rotation error between `T2` and `T1`.
 
     Parameters
     ----------
     T2 : ArrayLike
-        Homogenous matrix (4, 4)
-    T2 : ArrayLike
-        Homogenous matrix (4, 4)
+        Homogeneous transformation matrix (4, 4).
+    T1 : ArrayLike
+        Homogeneous transformation matrix (4, 4).
 
     Returns
     -------
@@ -2418,14 +2503,14 @@ def terr(T2: ArrayLike, T1: ArrayLike) -> TwistType:
 
 
 def tmean(T2: ArrayLike, T1: ArrayLike) -> HomogeneousMatrixType:
-    """Mean of two poses (SE3)
+    """Calculate the mean of two SE(3) poses.
 
     Parameters
     ----------
     T2 : ArrayLike
-        Homogenous matrix (4, 4)
-    T2 : ArrayLike
-        Homogenous matrix (4, 4)
+        Homogeneous transformation matrix (4, 4).
+    T1 : ArrayLike
+        Homogeneous transformation matrix (4, 4).
 
     Returns
     -------
@@ -2435,7 +2520,7 @@ def tmean(T2: ArrayLike, T1: ArrayLike) -> HomogeneousMatrixType:
     Raises
     ------
     TypeError
-        Parameter shape error
+        If a parameter is not a 4x4 matrix.
     """
     T2 = matrix(T2, shape=(4, 4))
     T1 = matrix(T1, shape=(4, 4))
@@ -2444,379 +2529,417 @@ def tmean(T2: ArrayLike, T1: ArrayLike) -> HomogeneousMatrixType:
     return rp2t(Rmean, pmean)
 
 
+def _frame6_matrix(R: RotationMatrixType, p: Vector3DType, typ: Optional[str]) -> np.ndarray:
+    """Construct the transformation matrix for a 6D vector."""
+    Z = np.zeros((3, 3))
+    A = np.block([[R, Z], [Z, R]])
+
+    if typ == "Twist":
+        # Twist ordering: [linear velocity, angular velocity]
+        A[:3, 3:6] = v2s(p) @ R
+
+    elif typ == "Wrench":
+        # Wrench ordering: [force, moment]
+        A[3:6, :3] = v2s(p) @ R
+
+    return A
+
+
 def frame2world(x: ArrayLike, T: ArrayLike, typ: Optional[str] = None) -> np.ndarray:
-    """Map variable from given frame to world frame
+    """Map a variable from a local frame to the world frame.
 
     Parameters
     ----------
     x : ArrayLike
-        argument to map:
-        - pose (n, 7) or (n, 4, 4) or (n, 3, 4)
-        - position (n, 3)
-        - orientation (n, 4) or (3, 3)
-        - velocity or force (n x 6)
-    T : ArrayLike
-        source frame in which variable is given:
-        - translation and rotation (4, 4) or (3, 4) or (7, )
-        - translation (3, )
-        - rotation (3, 3) or (4, )
-    typ : str, optional
-        Transformation type (None, ``Twist`` or ``Wrench``)
+        Variable to transform:
 
+        - pose: ``(7,)``, ``(4, 4)``, ``(3, 4)``,
+          ``(n, 7)``, ``(n, 4, 4)``, or ``(n, 3, 4)``
+        - position: ``(3,)`` or ``(n, 3)``
+        - orientation: ``(4,)``, ``(3, 3)``,
+          ``(n, 4)``, or ``(n, 3, 3)``
+        - twist: ``(6,)`` or ``(n, 6)``, ordered as
+          ``[linear, angular]``
+        - wrench: ``(6,)`` or ``(n, 6)``, ordered as
+          ``[force, moment]``
+
+    T : ArrayLike
+        Source-frame pose:
+
+        - pose: ``(7,)``, ``(4, 4)``, or ``(3, 4)``
+        - translation: ``(3,)``
+        - rotation: ``(4,)`` or ``(3, 3)``
+
+    typ : {None, "Twist", "Wrench"}, optional
+        Interpretation of six-dimensional input vectors.
 
     Returns
     -------
-    array-like
-        mapped argument
+    np.ndarray
+        Variable expressed in the world frame.
 
     Raises
     ------
     TypeError
-        Wrong input size
+        If an input has an unsupported shape.
+    ValueError
+        If `typ` has an unsupported value.
     """
     T = rbs_type(T)
-    if T.shape == (4, 4) or T.shape == (3, 4):
+
+    # Extract world position and orientation of the source frame.
+    if T.shape in {(4, 4), (3, 4)}:
         p0 = T[:3, 3]
         R0 = T[:3, :3]
     elif isvector(T, dim=7):
+        T = np.asarray(T).reshape(-1)
         p0 = T[:3]
         R0 = q2r(T[3:7])
     elif T.shape == (3, 3):
         p0 = np.zeros(3)
         R0 = T
     elif isvector(T, dim=4):
+        T = np.asarray(T).reshape(-1)
         p0 = np.zeros(3)
         R0 = q2r(T)
     elif isvector(T, dim=3):
-        p0 = T
+        p0 = np.asarray(T).reshape(3)
         R0 = np.eye(3)
     else:
-        raise TypeError(f"Wrong frame shape {T .shape}")
+        raise TypeError(f"Wrong frame shape {T.shape}")
 
+    if typ not in {None, "Twist", "Wrench"}:
+        raise ValueError("Parameter typ must be None, 'Twist', or 'Wrench'")
+
+    T0 = rp2t(R0, p0)
     x = rbs_type(x)
+
+    # Single homogeneous pose.
     if x.shape == (4, 4):
-        return rp2t(R0, p0) @ x
-    elif x.shape == (3, 4):
-        tmp = rp2t(R0, p0) @ x
-        return tmp[:3, :]
-    elif x.shape == (3, 3):
+        return T0 @ x
+
+    # Single 3x4 pose.
+    if x.shape == (3, 4):
+        x_h = np.eye(4, dtype=np.result_type(x, T0))
+        x_h[:3, :] = x
+        return (T0 @ x_h)[:3, :]
+
+    # Single rotation matrix.
+    if x.shape == (3, 3):
         return R0 @ x
-    else:
-        if isvector(x):
-            if isvector(x, dim=7):
-                pB = x[:3]
-                RB = q2r(x[3:7])
-                xx = map_pose(p=R0 @ pB + p0, R=R0 @ RB)
-            elif isvector(x, dim=4):
-                RB = q2r(x)
-                xx = r2q(R0 @ RB)
-            elif isvector(x, dim=3):
-                pB = x.flatten()
-                xx = R0 @ pB + p0
-            elif isvector(x, dim=6):
-                RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
-                if typ == "Wrench":  # wrench (F)
-                    RR[3:6, :3] = v2s(p0) @ R0
-                elif typ == "Twist":  # twist (v)
-                    RR[:3, 3:6] = v2s(p0) @ R0
-                xx = RR @ x
-            else:
-                raise TypeError("Wrong input vector size")
-        elif len(x.shape) == 2:
-            n = x.shape[0]
-            xx = np.copy(x)
-            RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
-            if typ == "Wrench":  # wrench (F)
-                RR[3:6, :3] = v2s(p0) @ R0
-            elif typ == "Twist":  # twist (v)
-                RR[:3, 3:6] = v2s(p0) @ R0
-            for i in range(0, n):
-                if check_shape(x, 7):
-                    pB = x[i, :3]
-                    RB = q2r(x[i, 3:7])
-                    xx[i, :] = map_pose(p=R0 @ pB + p0, R=R0 @ RB)
-                elif check_shape(x, 4):
-                    RB = q2r(x[i, :4])
-                    xx[i, :] = r2q(R0 @ RB)
-                elif check_shape(x, 3):
-                    pB = x[i, :3]
-                    xx[i, :] = R0 @ pB + p0
-                elif check_shape(x, 6):
-                    xx[i, :] = RR @ x[i, :]
-                else:
-                    raise TypeError(f"Wrong input vector size {x .shape}")
-        elif len(x.shape) == 3:
-            n = x.shape[0]
-            xx = np.copy(x)
-            for i in range(0, n):
-                if ismatrixarray(x, shape=4):
-                    pB = x[i, :3, 3]
-                    RB = x[i, :3, :3]
-                    xx[i, :, :] = map_pose(p=R0 @ pB + p0, R=R0 @ RB, out="T")
-                elif ismatrixarray(x, shape=3):
-                    xx[i, :, :] = R0 @ x[i, :3, :3]
-                else:
-                    raise TypeError(f"Wrong input vector shape {x .shape}")
-        else:
-            raise TypeError(f"Wrong input vector shape {x .shape}")
-        return xx
+
+    # Single vector.
+    if isvector(x):
+        x = np.asarray(x).reshape(-1)
+
+        if x.size == 7:
+            pB = x[:3]
+            RB = q2r(x[3:7])
+            return map_pose(p=R0 @ pB + p0, R=R0 @ RB)
+
+        if x.size == 4:
+            return r2q(R0 @ q2r(x))
+
+        if x.size == 3:
+            return R0 @ x + p0
+
+        if x.size == 6:
+            return _frame6_matrix(R0, p0, typ) @ x  
+
+        raise TypeError(f"Wrong input vector size {x.size}")
+
+    # Batch of vectors.
+    if x.ndim == 2:
+        n, m = x.shape
+
+        if m == 7:
+            result = np.empty((n, 7), dtype=np.result_type(x, R0, p0))
+            for i in range(n):
+                result[i] = map_pose(p=R0 @ x[i, :3] + p0, R=R0 @ q2r(x[i, 3:7]))
+            return result
+
+        if m == 4:
+            result = np.empty((n, 4), dtype=np.result_type(x, R0))
+            for i in range(n):
+                result[i] = r2q(R0 @ q2r(x[i]))
+            return result
+
+        if m == 3:
+            return x @ R0.T + p0
+
+        if m == 6:
+            A = _frame6_matrix(R0, p0, typ)
+            return x @ A.T
+
+        raise TypeError(f"Wrong input array shape {x.shape}")
+
+    # Batch of matrices.
+    if x.ndim == 3:
+        n = x.shape[0]
+
+        if x.shape[1:] == (4, 4):
+            return np.einsum("ij,njk->nik", T0, x)
+
+        if x.shape[1:] == (3, 4):
+            result = np.empty(
+                (n, 3, 4),
+                dtype=np.result_type(x, T0),
+            )
+            for i in range(n):
+                x_h = np.eye(4, dtype=result.dtype)
+                x_h[:3, :] = x[i]
+                result[i] = (T0 @ x_h)[:3, :]
+            return result
+
+        if x.shape[1:] == (3, 3):
+            return np.einsum("ij,njk->nik", R0, x)
+
+        raise TypeError(f"Wrong input matrix-array shape {x.shape}")
+
+    raise TypeError(f"Wrong input shape {x.shape}")
 
 
 def world2frame(x: ArrayLike, T: ArrayLike, typ: Optional[str] = None) -> np.ndarray:
-    """Map variable from world frame to given frame
+    """Map a variable from the world frame to a given frame.
 
     Parameters
     ----------
     x : ArrayLike
-        argument to map:
-        - pose (n, 7) or (n, 4, 4) or (n, 3, 4)
-        - position (n, 3)
-        - orientation (n, 4) or (3, 3)
-        - velocity or force (n x 6)
-    T : ArrayLike
-        target frame to which variable is maped:
-        - translation and rotation (4, 4) or (3, 4) or (7, )
-        - translation (3, )
-        - rotation (3, 3) or (4, )
-    typ : str, optional
-        Transformation type (None, ``Twist`` or ``Wrench``)
+        Variable to transform:
 
+        - pose: ``(7,)``, ``(4, 4)``, ``(3, 4)``,
+          ``(n, 7)``, ``(n, 4, 4)``, or ``(n, 3, 4)``
+        - position: ``(3,)`` or ``(n, 3)``
+        - orientation: ``(4,)``, ``(3, 3)``,
+          ``(n, 4)``, or ``(n, 3, 3)``
+        - twist: ``(6,)`` or ``(n, 6)``, ordered as
+          ``[linear, angular]``
+        - wrench: ``(6,)`` or ``(n, 6)``, ordered as
+          ``[force, moment]``
+
+    T : ArrayLike
+        Target-frame pose relative to the world frame:
+
+        - pose: ``(7,)``, ``(4, 4)``, or ``(3, 4)``
+        - translation: ``(3,)``
+        - rotation: ``(4,)`` or ``(3, 3)``
+
+    typ : {None, "Twist", "Wrench"}, optional
+        Interpretation of six-dimensional vectors.
 
     Returns
     -------
-    array-like
-        mapped argument
+    np.ndarray
+        Variable expressed in the target frame.
 
     Raises
     ------
     TypeError
-        Wrong input vector size
+        If an input has an unsupported shape.
+    ValueError
+        If `typ` has an unsupported value.
     """
     T = rbs_type(T)
-    if T.shape == (4, 4) or T.shape == (3, 4):
-        p0 = T[:3, 3]
-        R0 = T[:3, :3]
+
+    # Extract the world pose of the target frame.
+    if T.shape in {(4, 4), (3, 4)}:
+        p = T[:3, 3]
+        R = T[:3, :3]
+
     elif isvector(T, dim=7):
-        p0 = T[:3]
-        R0 = q2r(T[3:7])
+        T = np.asarray(T).reshape(-1)
+        p = T[:3]
+        R = q2r(T[3:7])
+
     elif T.shape == (3, 3):
-        p0 = np.zeros(3)
-        R0 = T
+        p = np.zeros(3)
+        R = T
+
     elif isvector(T, dim=4):
-        p0 = np.zeros(3)
-        R0 = q2r(T)
+        T = np.asarray(T).reshape(-1)
+        p = np.zeros(3)
+        R = q2r(T)
+
     elif isvector(T, dim=3):
-        p0 = T
-        R0 = np.eye(3)
-    else:
-        raise TypeError(f"Wrong frame shape {T .shape}")
+        p = np.asarray(T).reshape(3)
+        R = np.eye(3)
 
-    R0 = R0.T
-    p0 = -R0 @ p0
-
-    x = rbs_type(x)
-    if x.shape == (4, 4):
-        return rp2t(R0, p0) @ x
-    elif x.shape == (3, 4):
-        tmp = rp2t(R0, p0) @ x
-        return tmp[:3, :]
-    elif x.shape == (3, 3):
-        return R0 @ x
     else:
-        if isvector(x):
-            if isvector(x, dim=7):
-                pB = x[:3]
-                RB = q2r(x[3:7])
-                xx = map_pose(p=R0 @ pB + p0, R=R0 @ RB)
-            elif isvector(x, dim=4):
-                RB = q2r(x)
-                xx = r2q(R0 @ RB)
-            elif isvector(x, dim=3):
-                pB = x.flatten()
-                xx = R0 @ pB + p0
-            elif isvector(x, dim=6):
-                RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
-                if typ == "Wrench":  # wrench (F)
-                    RR[3:6, :3] = v2s(p0) @ R0
-                elif typ == "Twist":  # twist (v)
-                    RR[:3, 3:6] = v2s(p0) @ R0
-                xx = RR @ x
-            else:
-                raise TypeError(f"Wrong input vector size {x .shape}")
-        elif len(x.shape) == 2:
-            n = x.shape[0]
-            xx = np.copy(x)
-            RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
-            if typ == "Wrench":  # wrench (F)
-                RR[3:6, :3] = v2s(p0) @ R0
-            elif typ == "Twist":  # twist (v)
-                RR[:3, 3:6] = v2s(p0) @ R0
-            for i in range(0, n):
-                if check_shape(x, 7):
-                    pB = x[i, :3]
-                    RB = q2r(x[i, 3:7])
-                    xx[i, :] = map_pose(p=R0 @ pB + p0, R=R0 @ RB)
-                elif check_shape(x, 4):
-                    RB = q2r(x[i, :4])
-                    xx[i, :] = r2q(R0 @ RB)
-                elif check_shape(x, 3):
-                    pB = x[i, :3]
-                    xx[i, :] = R0 @ pB + p0
-                elif check_shape(x, 6):
-                    xx[i, :] = RR @ x[i, :]
-                else:
-                    raise TypeError(f"Wrong input vector shape {x .shape}")
-        elif len(x.shape) == 3:
-            n = x.shape[0]
-            xx = np.copy(x)
-            for i in range(0, n):
-                if ismatrixarray(x, shape=4):
-                    pB = x[i, :3, 3]
-                    RB = x[i, :3, :3]
-                    xx[i, :, :] = map_pose(p=R0 @ pB + p0, R=R0 @ RB, out="T")
-                elif ismatrixarray(x, shape=3):
-                    xx[i, :, :] = R0 @ x[i, :3, :3]
-                else:
-                    raise TypeError(f"Wrong input vector shape {x .shape}")
-        else:
-            raise TypeError(f"Wrong input vector shape {x .shape}")
-        return xx
+        raise TypeError(f"Wrong frame shape {T.shape}")
+
+    # Invert world_T_frame to obtain frame_T_world.
+    R_inv = R.T
+    p_inv = -R_inv @ p
+
+    T_inv = rp2t(R_inv, p_inv)
+
+    return frame2world(x, T_inv, typ=typ)
 
 
 def frame2world2d(x: ArrayLike, T: ArrayLike) -> np.ndarray:
-    """Map variable from frame to world in 2D (x-y plane)
+    """Map a variable from a local 2D frame to the world frame.
 
     Parameters
     ----------
     x : ArrayLike
-        argument to map:
-        - pose (x,y,theta) (n, 3) or (3, )
-        - position (x,y) (n, 2) or (2, )
+        Variable to transform:
+
+        - pose ``(x, y, theta)`` with shape ``(3,)`` or ``(n, 3)``
+        - position ``(x, y)`` with shape ``(2,)`` or ``(n, 2)``
+
     T : ArrayLike
-        target frame (x,y,theta) origin in world (3, )
+        Local-frame pose ``(x, y, theta)`` expressed in the world
+        frame, with shape ``(3,)``.
 
     Returns
     -------
-    array-like
-        mapped argument
+    np.ndarray
+        Variable expressed in the world frame.
 
     Raises
     ------
     TypeError
-        Wrong input vector size
+        If an input has an unsupported shape.
     """
     T = rbs_type(T)
-    if isvector(T, dim=3):
-        p0 = T[:2]
-        theta0 = T[2]
-        R0 = rot_z(theta0, out="R")[:2, :2]
-    else:
-        raise TypeError("Wrong frame")
+
+    if not isvector(T, dim=3):
+        raise TypeError(f"Wrong frame shape {T.shape}; expected (3,)")
+
+    T = np.asarray(T).reshape(3)
+
+    p0 = T[:2]
+    theta0 = T[2]
+    R0 = rot_z(theta0, out="R")[:2, :2]
 
     x = rbs_type(x)
+
     if isvector(x):
-        if isvector(x, dim=3):
-            xx = np.hstack((R0 @ x[:2] + p0, x[2] + theta0))
-        elif isvector(x, dim=2):
-            xx = R0 @ x[:2] + p0
-        else:
-            raise TypeError("Wrong input vector size")
-    elif len(x.shape) == 2:
-        n = x.shape[0]
-        xx = np.copy(x)
-        for i in range(0, n):
-            if check_shape(x, 3):
-                xx[i, :] = np.hstack((R0 @ x[i, :2] + p0, x[i, 2] + theta0))
-            elif check_shape(x, 2):
-                xx[i, :] = R0 @ x[i, :2] + p0
-            else:
-                raise TypeError("Wrong input vector size")
-    return xx
+        x = np.asarray(x).reshape(-1)
+
+        if x.size == 2:
+            return R0 @ x + p0
+
+        if x.size == 3:
+            return np.hstack((R0 @ x[:2] + p0, x[2] + theta0))
+
+        raise TypeError(f"Wrong input vector size {x.size}; expected 2 or 3")
+
+    if x.ndim == 2:
+        if x.shape[1] == 2:
+            return x @ R0.T + p0
+
+        if x.shape[1] == 3:
+            result = np.empty_like(
+                x,
+                dtype=np.result_type(x, R0, p0),
+            )
+            result[:, :2] = x[:, :2] @ R0.T + p0
+            result[:, 2] = x[:, 2] + theta0
+            return result
+
+        raise TypeError(f"Wrong input array shape {x.shape}; expected (n, 2) or (n, 3)")
+
+    raise TypeError(f"Wrong input shape {x.shape}; expected (2,), (3,), (n, 2), or (n, 3)")
 
 
 def world2frame2d(x: ArrayLike, T: ArrayLike) -> np.ndarray:
-    """Map variable from world to given frame in 2D (x-y plane)
+    """Map a variable from the world frame to a local 2D frame.
 
     Parameters
     ----------
     x : ArrayLike
-        argument to map:
-        - pose (x,y,theta) (n, 3) or (3, )
-        - position (x,y) (n, 2) or (2, )
+        Variable to transform:
+
+        - pose ``(x, y, theta)`` with shape ``(3,)`` or ``(n, 3)``
+        - position ``(x, y)`` with shape ``(2,)`` or ``(n, 2)``
+
     T : ArrayLike
-        target frame (x,y,theta) origin in world (3, )
+        Local-frame pose ``(x, y, theta)`` expressed in the world
+        frame, with shape ``(3,)``.
 
     Returns
     -------
-    array-like
-        mapped argument
+    np.ndarray
+        Variable expressed in the local frame.
 
     Raises
     ------
     TypeError
-        Wrong input vector size
+        If an input has an unsupported shape.
     """
     T = rbs_type(T)
-    if isvector(T, dim=3):
-        p0 = T[:2]
-        theta0 = T[2]
-        R0 = rot_z(theta0, out="R")[:2, :2]
-    else:
-        raise TypeError("Wrong frame")
 
-    R0 = R0.T
-    p0 = -R0 @ p0
-    theta0 = -theta0
+    if not isvector(T, dim=3):
+        raise TypeError(f"Wrong frame shape {T.shape}; expected (3,)")
+
+    T = np.asarray(T).reshape(3)
+
+    p0 = T[:2]
+    theta0 = T[2]
+    R0 = rot_z(theta0, out="R")[:2, :2]
 
     x = rbs_type(x)
+
     if isvector(x):
-        if isvector(x, dim=3):
-            xx = np.hstack((R0 @ x[:2] + p0, x[2] + theta0))
-        elif isvector(x, dim=2):
-            xx = R0 @ x[:2] + p0
-        else:
-            raise TypeError("Wrong input vector size")
-    elif len(x.shape) == 2:
-        n = x.shape[0]
-        xx = np.copy(x)
-        for i in range(0, n):
-            if check_shape(x, 3):
-                xx[i, :] = np.hstack((R0 @ x[i, :2] + p0, x[i, 2] + theta0))
-            elif check_shape(x, 2):
-                xx[i, :] = R0 @ x[i, :2] + p0
-            else:
-                raise TypeError("Wrong input vector size")
-    return xx
+        x = np.asarray(x).reshape(-1)
+
+        if x.size == 2:
+            return R0.T @ (x - p0)
+
+        if x.size == 3:
+            return np.hstack(
+                (
+                    R0.T @ (x[:2] - p0),
+                    x[2] - theta0,
+                )
+            )
+
+        raise TypeError(f"Wrong input vector size {x.size}; expected 2 or 3")
+
+    if x.ndim == 2:
+        if x.shape[1] == 2:
+            return (x - p0) @ R0
+
+        if x.shape[1] == 3:
+            result = np.empty_like(x, dtype=np.result_type(x, R0, p0))
+            result[:, :2] = (x[:, :2] - p0) @ R0
+            result[:, 2] = x[:, 2] - theta0
+            return result
+
+        raise TypeError(f"Wrong input array shape {x.shape};expected (n, 2) or (n, 3)")
+
+    raise TypeError(f"Wrong input shape {x.shape}; expected (2,), (3,), (n, 2), or (n, 3)")
 
 
 def uniqueCartesianPath(x: ArrayLike) -> Poses3DType:
-    """Make quaternion scalar component positive
+    """Make quaternion signs continuous along a Cartesian path.
 
     Parameters
     ----------
     x : ArrayLike
-        spatial pose to check
+        Spatial pose or pose path to check.
 
     Returns
     -------
     array-like
-        pose with positive quaternion scalar component
+        Pose path with continuous quaternion signs.
     """
     return checkx(x)
 
 
 def uniqueQuaternionPath(Q: ArrayLike) -> QuaternionsType:
-    """Make quaternion scalar component positive
+    """Make quaternion signs continuous along a quaternion path.
 
     Parameters
     ----------
     Q : ArrayLike
-        quaternion to check
+        Quaternion or quaternion path to check.
 
     Returns
     -------
     quaternion array
-        quaternion with positive scalar component
+        Quaternion path with continuous signs.
     """
     return checkQ(Q)
 

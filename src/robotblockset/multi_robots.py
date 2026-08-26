@@ -382,13 +382,13 @@ class multi_robots(robot):
         ----------
         x : ArrayLike
             one of the following shapes:
-            - (7,) : pose (position and quaternion)
-            - (4, 4) : transformation matrix
-            - (3,) : position vector
-            - (4,) : quaternion
-            - (3, 3) : rotation matrix
-            - (6,) : twist (linear and angular velocity)
-            - (3, 4) : homogeneous matrix without the last row (assumed to be 3x4)
+            - (nr, 7) : pose (position and quaternion)
+            - (nr, 4, 4) : transformation matrix
+            - (nr, 3) : position vector
+            - (nr, 4) : quaternion
+            - (nr, 3, 3) : rotation matrix
+            - (nr, 6) : twist (linear and angular velocity)
+            - (nr, 3, 4) : homogeneous matrix without the last row (assumed to be 3x4)
 
         Returns
         -------
@@ -437,6 +437,8 @@ class multi_robots(robot):
         self._command.trq = np.zeros(self.nj)
         self._command.u = np.zeros(self.nj)
         self._command.ux = np.zeros((self.nr, 6))
+        self._command.uq = np.zeros(self.nj)
+        self._command.uNS = np.zeros(self.nj)                
         self._command.x = np.zeros((self.nr, 7))
         self._command.rx = np.zeros((self.nr, 7))
         self._command.v = np.zeros((self.nr, 6))
@@ -531,32 +533,25 @@ class multi_robots(robot):
         self._command.trq = np.zeros(self.nj)
         self._command.x = copy.deepcopy(self._actual.x)
         self._command.rx = copy.deepcopy(self._actual.x)
-        self._command.v = np.zeros(6)
-        self._command.rv = np.zeros(6)
-        self._command.FT = np.zeros(6)
+        self._command.v = np.zeros((self.nr, 6))
+        self._command.rv = np.zeros((self.nr, 6))
+        self._command.FT = np.zeros((self.nr, 6))
         self._command.trq = np.zeros(self.nj)
         sleep(0.1)
         self.Update()
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
 
         if do_move:
-            self.Message("Moving to actual configuration", 2)
+            self.DebugMessage("Moving to actual configuration")
             if not self.Start():
                 return MotionResultCodes.NOT_READY.value
 
-            if self._semaphore._value <= 0:
-                self.Message("Not executed due to active threads!")
-                return MotionResultCodes.CLOSE_TO_TARGET.value
-
-            self._semaphore.acquire()
-
             if self._control_strategy.startswith("Joint"):
-                self._last_status = self.GoTo_q(self._command.q, np.zeros(self.nj), np.zeros(self.nj), 1, **kwargs)
-            else:
-                self._last_status = self.GoTo_T(self._command.x, wait=1, **kwargs)
+                self._last_status = self.JMove(self._command.q, wait=1, **kwargs)
+            elif self._control_strategy.startswith("Cartesian"):
+                self._last_status = self.CMove(self._command.x, wait=1, **kwargs)
 
             self.Stop()
-            self._semaphore.release()
             return self._last_status
         else:
             return MotionResultCodes.MOTION_SUCCESS.value
@@ -783,7 +778,8 @@ class multi_robots(robot):
         -------
         np.ndarray
             The end-effector velocity in the specified output form.
-            The shape is either (6,) for the full twist or (3,) for linear or angular components.
+            The shape is ``(nr, 6)`` for the full twist or ``(nr, 3)`` for
+            linear or angular components.
 
         Raises
         ------
@@ -811,21 +807,22 @@ class multi_robots(robot):
             else:
                 raise ValueError(f"State '{state}' not supported")
             _J = self.Jacobi(_qq)
+            _vv = (_J @ _qqdot).reshape(self.nr, 6)
 
             if check_option(task_space, "World"):
-                _vv = self.BaseToWorld(_J @ _qqdot, typ="Twist")
+                _vv = self.BaseToWorld(_vv, typ="Twist")
             elif check_option(task_space, "Object"):
-                _vv = self.BaseToWorld(_J @ _qqdot, typ="Twist")
-                _vv = self.WorldToObject(_vv)
+                _vv = self.BaseToWorld(_vv, typ="Twist")
+                _vv = self.WorldToObject(_vv, typ="Twist")
             elif check_option(task_space, "Robot"):
-                _vv = _J @ _qqdot
+                pass
             else:
                 raise ValueError(f"Task space '{task_space}' not supported")
         elif check_option(kinematics, "Robot"):
             if check_option(state, "Actual"):
-                _vv = copy.deepcopy(self._actual.v)
+                _vv = np.asarray(self._actual.v).reshape(self.nr, 6).copy()
             elif check_option(state, "Commanded"):
-                _vv = copy.deepcopy(self._command.v)
+                _vv = np.asarray(self._command.v).reshape(self.nr, 6).copy()
             else:
                 raise ValueError(f"State '{state}' not supported")
 
@@ -833,7 +830,7 @@ class multi_robots(robot):
                 _vv = self.BaseToWorld(_vv, typ="Twist")
             elif check_option(task_space, "Object"):
                 _vv = self.BaseToWorld(_vv, typ="Twist")
-                _vv = self.WorldToObject(_vv)
+                _vv = self.WorldToObject(_vv, typ="Twist")
             elif check_option(task_space, "Robot"):
                 pass
             else:
@@ -844,9 +841,9 @@ class multi_robots(robot):
         if check_option(out, "Twist"):
             return _vv
         elif check_option(out, "Linear"):
-            return _vv[:3]
+            return _vv[:, :3]
         elif check_option(out, "Angular"):
-            return _vv[3:]
+            return _vv[:, 3:]
         else:
             raise ValueError(f"Output form '{out}' not supported")
 
@@ -874,7 +871,8 @@ class multi_robots(robot):
         Returns
         -------
         np.ndarray
-            The force/torque data in the specified output form. The shape varies depending on the `out` option.
+            Batched force/torque data. The shape is ``(nr, 6)`` for a wrench
+            and ``(nr, 3)`` for force or torque components.
 
         Raises
         ------
@@ -897,64 +895,80 @@ class multi_robots(robot):
         if refresh:
             self.GetState()
 
+        def rotate_wrenches(wrenches: np.ndarray, rotations: np.ndarray) -> np.ndarray:
+            """Rotate batched force and torque components without shifting their origins."""
+            return np.hstack(
+                (
+                    np.einsum("nij,nj->ni", rotations, wrenches[:, :3]),
+                    np.einsum("nij,nj->ni", rotations, wrenches[:, 3:]),
+                )
+            )
+
         if check_option(state, "Actual"):
-            _R = q2r(self._actual.x[3:])
+            rotations = q2r(self._actual.x[:, 3:])
             if check_option(source, "External"):
-                if self.FTSensor:
-                    _FT = self.FTSensor.GetFT(avg_time=avg_time)
-                    _FT2TCP = np.linalg.pinv(self.FTSensorFrame) @ self.TCP
-                    Rsensor = self.R @ _FT2TCP[:3, :3].T
-                    _FT -= -(-9.81 * self.FTSensor.Load.mass * np.hstack((Rsensor[2, :], v2s(self.FTSensor.Load.COM) @ Rsensor[2, :])))
-                    _FT = world2frame(_FT, _FT2TCP, typ="Wrench")
-                else:
-                    raise ValueError("No FT sensor assigned to robot")
+                if self.FTSensor is None or len(self.FTSensor) != self.nr:
+                    sensor_count = 0 if self.FTSensor is None else len(self.FTSensor)
+                    raise ValueError(f"Expected {self.nr} FT sensors, got {sensor_count}")
+                _FT = np.zeros((self.nr, 6))
+                for i, sensor in enumerate(self.FTSensor):
+                    if sensor is None:
+                        raise ValueError(f"No FT sensor assigned to robot {i}")
+                    sensor_ft = np.asarray(sensor.GetFT(avg_time=avg_time), dtype=float).reshape(6)
+                    sensor_frame = self.FTSensorFrame[i]
+                    sensor_to_tcp = np.linalg.pinv(sensor_frame) @ self.TCP[i]
+                    sensor_rotation = rotations[i] @ self.TCP[i, :3, :3].T @ sensor_frame[:3, :3]
+                    gravity_wrench = -9.81 * sensor.Load.mass * np.hstack((sensor_rotation[2, :], v2s(sensor.Load.COM) @ sensor_rotation[2, :]))
+                    sensor_ft += gravity_wrench
+                    _FT[i] = world2frame(sensor_ft, sensor_to_tcp, typ="Wrench")
             elif check_option(source, "Robot"):
                 if check_option(kinematics, "Robot"):
-                    _FT = self._actual.FT
+                    _FT = np.asarray(self._actual.FT, dtype=float).reshape(self.nr, 6).copy()
                 elif check_option(kinematics, "Calculated"):
-                    _J = self.Jacobi()
-                    _FT = np.linalg.pinv(_J.T) @ self._actual.trqExt
-                    _FT = np.hstack((_R.T @ _FT[:3], _R.T @ _FT[3:]))
+                    J = self.Jacobi()
+                    base_wrench = (np.linalg.pinv(J.T) @ self._actual.trqExt).reshape(self.nr, 6)
+                    _FT = rotate_wrenches(base_wrench, np.transpose(rotations, (0, 2, 1)))
                 else:
                     raise ValueError(f"Kinematics calculation '{kinematics}' not supported")
             else:
                 raise ValueError(f"Source '{source}' not supported")
 
-            if check_option(task_space, "World"):
-                _FT = np.hstack((_R @ _FT[:3], _R @ _FT[3:]))
-                _FT = self.BaseToWorld(_FT, typ="Wrench")
-            elif check_option(task_space, "Object"):
-                _FT = np.hstack((_R @ _FT[:3], _R @ _FT[3:]))
-                _FT = self.BaseToWorld(_FT, typ="Wrench")
-                _FT = self.WorldToObject(_FT, typ="Wrench")
-            elif check_option(task_space, "Robot"):
-                _FT = np.hstack((_R @ _FT[:3], _R @ _FT[3:]))
-            elif check_option(task_space, "Tool"):
-                pass
+            if check_option(task_space, "Tool"):
+                _F = _FT
             else:
-                raise ValueError(f"Task space '{task_space}' not supported")
+                robot_wrench = rotate_wrenches(_FT, rotations)
+                if check_option(task_space, "Robot"):
+                    _F = robot_wrench
+                elif check_option(task_space, "World"):
+                    _F = self.BaseToWorld(robot_wrench, typ="Wrench")
+                elif check_option(task_space, "Object"):
+                    _F = self.BaseToWorld(robot_wrench, typ="Wrench")
+                    _F = self.WorldToObject(_F, typ="Wrench")
+                else:
+                    raise ValueError(f"Task space '{task_space}' not supported")
         elif check_option(state, "Commanded"):
-            _FT = copy.deepcopy(self._command.FT)
-            if check_option(task_space, "World"):
-                _FT = self.BaseToWorld(_FT, typ="Wrench")
+            robot_wrench = np.asarray(self._command.FT, dtype=float).reshape(self.nr, 6).copy()
+            if check_option(task_space, "Robot"):
+                _F = robot_wrench
+            elif check_option(task_space, "World"):
+                _F = self.BaseToWorld(robot_wrench, typ="Wrench")
             elif check_option(task_space, "Object"):
-                _FT = self.BaseToWorld(_FT, typ="Wrench")
-                _FT = self.WorldToObject(_FT, typ="Wrench")
-            elif check_option(task_space, "Robot"):
-                pass
+                _F = self.BaseToWorld(robot_wrench, typ="Wrench")
+                _F = self.WorldToObject(_F, typ="Wrench")
             elif check_option(task_space, "Tool"):
-                _FT = np.hstack((_R.T @ _FT[:3], _R.T @ _FT[3:]))
+                rotations = q2r(self._command.x[:, 3:])
+                _F = rotate_wrenches(robot_wrench, np.transpose(rotations, (0, 2, 1)))
             else:
                 raise ValueError(f"Task space '{task_space}' not supported")
         else:
             raise ValueError(f"State '{state}' not supported")
 
         if check_option(out, "Wrench"):
-            return _FT
+            return _F
         elif check_option(out, "Force"):
-            return _FT[:3]
+            return _F[:, :3]
         elif check_option(out, "Torque"):
-            return _FT[3:]
+            return _F[:, 3:]
         else:
             raise ValueError(f"Output form '{out}' not supported")
 
@@ -1014,11 +1028,12 @@ class multi_robots(robot):
         Parameters
         ----------
         q : np.ndarray
-            Desired joint positions for the trajectory (n, nr, nj), where n is the number of trajectory points.
+            Desired joint positions for the combined trajectory (n, nj), where
+            ``nj`` is the sum of the sub-robots' joint counts.
         qdot : np.ndarray
-            Desired joint velocities for the trajectory (n, nr, nj), where n is the number of trajectory points.
+            Desired joint velocities for the combined trajectory (n, nj).
         qddot : np.ndarray
-            Desired joint accelerations for the trajectory (n, nr, nj), where n is the number of trajectory points.
+            Desired joint accelerations for the combined trajectory (n, nj).
         time : TimesType
             Time points for the trajectory (n,).
         Returns
@@ -1026,13 +1041,36 @@ class multi_robots(robot):
         int
             Status code (0 for success, non-zero for failure).
         """
+        q = np.asarray(q)
+        qdot = np.asarray(qdot)
+        qddot = np.asarray(qddot)
+        time = np.asarray(time).reshape(-1)
+
+        expected_nj = sum(r.nj for r in self.robots)
+        if q.ndim != 2 or q.shape[1] != expected_nj:
+            raise ValueError(f"Expected q with shape (n, {expected_nj}), got {q.shape}")
+        if qdot.shape != q.shape:
+            raise ValueError(f"Expected qdot with shape {q.shape}, got {qdot.shape}")
+        if qddot.shape != q.shape:
+            raise ValueError(f"Expected qddot with shape {q.shape}, got {qddot.shape}")
+        if time.size != q.shape[0]:
+            raise ValueError(f"Expected time with {q.shape[0]} elements, got {time.size}")
+
         _i = 0
-        for i, r in enumerate(self.robots):
-            _q = q[:, i, _i : _i + r.nj]
-            _qdot = qdot[_i : _i + r.nj]
-            _qddot = qddot[_i : _i + r.nj]
+        for r in self.robots:
+            _q = q[:, _i : _i + r.nj]
+            _qdot = qdot[:, _i : _i + r.nj]
+            _qddot = qddot[:, _i : _i + r.nj]
             _i += r.nj
             self._last_status = r.GoTo_qtraj(_q, _qdot, _qddot, time)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                return self._last_status
+            
+        self._command.q = q[-1, :]
+        self._command.qdot = np.zeros(self.nj)
+        x = self.Kinmodel(self._command.q)[0]
+        self._command.x = x
+        self._command.v = np.zeros(self.nr,6)
         return self._last_status
 
     # Task space motion
@@ -1131,7 +1169,9 @@ class multi_robots(robot):
         Parameters
         ----------
         x : Union[Poses3DType, HomogeneousMatricesType]
-            Target end-effector pose in Cartesian space (nr, 7) or (nr, 4, 4).
+            Target end-effector poses in Cartesian space. For a single time
+            point, the shape is ``(nr, 7)`` or ``(nr, 4, 4)``. For a path,
+            the shape is ``(n, nr, 7)`` or ``(n, nr, 4, 4)``.
         t : TimesType
             Time vector for trajectory (n,).
         wait : float, optional
@@ -1200,7 +1240,7 @@ class multi_robots(robot):
         if task_DOF is None:
             task_DOF = self._default.TaskDOF
         else:
-            task_DOF = vector(task_DOF, dim=6)
+            task_DOF = vector(task_DOF, dim=self.nr * 6)
         if task_cont_space is None:
             task_cont_space = self._default.TaskContSpace
         if null_space_task is None:
@@ -1219,7 +1259,7 @@ class multi_robots(robot):
             else:
                 raise ValueError(f"Task space '{task_space}' not supported")
         if v_ns is None:
-            v_ns = np.zeros(6)
+            v_ns = np.zeros((self.nr, 6))
         if qdot_ns is None:
             qdot_ns = np.zeros(self.nj)
 
@@ -1228,12 +1268,16 @@ class multi_robots(robot):
         if Kns is None:
             Kns = self._default.Kns
 
-        self.Message("Cartesian motion -> joint motion", 2)
+        self.DebugMessage("Cartesian motion -> joint motion")
 
         N = len(t)
         q_init = self.GetJointPos(state=state)
         if N == 1:
-            rx = x2x(x)
+            rx = self.spatial(x)
+            if rx.shape == (self.nr, 4, 4):
+                rx = t2x(rx)
+            elif rx.shape != (self.nr, 7):
+                raise ValueError(f"Target pose shape {rx.shape} not supported")
             q_path, self._last_status = self.IKin(
                 rx,
                 q_init,
@@ -1252,16 +1296,22 @@ class multi_robots(robot):
                 Kns=Kns,
                 save_path=True,
             )
-            _time = np.arange(0.0, t + self.tsamp, self.tsamp * traj_samp_fac)
-            _time[-1] = t
-            _s = np.linspace(0, t, q_path.shape[0])
-            _s[-1] = t
+            _tend = float(np.asarray(t).reshape(-1)[0])
+            _time = np.arange(0.0, _tend + self.tsamp, self.tsamp * traj_samp_fac)
+            _time[-1] = _tend
+            _s = np.linspace(0, _tend, q_path.shape[0])
+            _s[-1] = _tend
             qi = interpPath(_s, q_path, _time)
         else:
-            if x.ndim == 3:
-                rx = uniqueCartesianPath(t2x(x))
+            x = np.asarray(x)
+            if x.shape == (N, self.nr, 4, 4):
+                rx = t2x(x.reshape(-1, 4, 4)).reshape(N, self.nr, 7)
+            elif x.shape == (N, self.nr, 7):
+                rx = np.array(x, copy=True)
             else:
-                rx = uniqueCartesianPath(x)
+                raise ValueError(f"Cartesian path shape {x.shape} not supported")
+            for i in range(self.nr):
+                rx[:, i, :] = uniqueCartesianPath(rx[:, i, :])
             q_path, self._last_status = self.IKinPath(
                 rx,
                 q_init,
@@ -1578,8 +1628,9 @@ class multi_robots(robot):
                 _i += self.robots[i].nj
 
             u = uq + uNS
-            self._command.u = u
-            np.clip(u, -self.qdot_max, self.qdot_max)
+            self._command.uq = uq
+            self._command.uNS = uNS
+            u = np.clip(u, -self.qdot_max, self.qdot_max)
             rq = qq + u * self.tsamp
             if self.CheckJointLimits(rq):
                 self._command.mode = imode
@@ -1642,7 +1693,7 @@ class multi_robots(robot):
                 _t_traj = self.simtime()
                 while (self.simtime() - _t_traj) < (time[-1] + wait):
                     self._last_control_time = self.simtime()
-                    if self._abort:
+                    if self._abort_motion:
                         self.WarningMessage("Motion aborted by user")
                         self.StopMotion()
                         return MotionResultCodes.MOTION_ABORTED.value
@@ -1661,7 +1712,7 @@ class multi_robots(robot):
         else:
             # Cartesian-based control strategy
             for xt, vt in zip(xi, vi):
-                if self._abort:
+                if self._abort_motion:
                     self.WarningMessage("Motion aborted by user")
                     self.StopMotion()
                     return MotionResultCodes.MOTION_ABORTED.value
@@ -1674,7 +1725,7 @@ class multi_robots(robot):
                         self.StopMotion()
                         return self._last_status
                 self._last_status = self.GoTo_T(xt, vt, FT, wait=0, **kwargs)
-                if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+                if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                     self.WarningMessage("Motion aborted")
                     self.StopMotion()
                     return self._last_status
@@ -1791,11 +1842,11 @@ class multi_robots(robot):
                 else:
                     p0, R0 = self.GetPose(out="pR", state=state, task_space=task_space, kinematics=kwargs["kinematics"])
                     if x[i].shape == (3, 3):
-                        rT[i] = map_pose(R=x[i], p=p0, out="T")
+                        rT[i] = map_pose(R=x[i], p=p0[i], out="T")
                     elif isvector(x[i], dim=4):
-                        rT[i] = map_pose(Q=x[i], p=p0, out="T")
-                    elif isvector(x, dim=3):
-                        rT[i] = map_pose(p=x[i], R=R0, out="T")
+                        rT[i] = map_pose(Q=x[i], p=p0[i], out="T")
+                    elif isvector(x[i], dim=3):
+                        rT[i] = map_pose(p=x[i], R=R0[i], out="T")
                     else:
                         raise ValueError(f"Parameter shape {x.shape} not supported")
 
@@ -1803,8 +1854,8 @@ class multi_robots(robot):
         rx = np.array(t2x(rT))
 
         dist = xerr(rx, self._command.x)
-        if np.max(np.linalg.norm(dist[:, :3])) < min_pos_dist and np.max(np.linalg.norm(dist[:, 3:])) < min_ori_dist:
-            self.Message("CMove not executed - close to target", 2)
+        if np.max(np.linalg.norm(dist[:, :3], axis=1)) < min_pos_dist and np.max(np.linalg.norm(dist[:, 3:], axis=1)) < min_ori_dist:
+            self.DebugMessage("CMove not executed - close to target")
             return MotionResultCodes.CLOSE_TO_TARGET.value
 
         if t is not None:
@@ -1822,11 +1873,11 @@ class multi_robots(robot):
                 elif not isscalar(vel_fac):
                     vel_fac = self.spatial(vel_fac, shape=(6,))
                 _vel = self.v_max * vel_fac
-                self.Message(f"CMove started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}", 2)
+                self.DebugMessage(f"CMove started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}")
             else:
                 if isscalar(vel):
                     _vel = np.hstack((np.abs(normalize(dist[:, :3])) * vel, self.v_max[:, 3:]))
-                    self.Message(f"CMove started with velocity {vel:.1f}m/s to \n{rx}", 2)
+                    self.DebugMessage(f"CMove started with velocity {vel:.1f}m/s to \n{rx}")
                 elif isvector(vel, dim=2):
                     _vel = np.hstack((np.abs(normalize(dist[:, :3])) * vel[0], np.abs(normalize(dist[:, 3:])) * vel[1]))
                     # _vel = np.zeros((self.nr, 6))
@@ -1841,16 +1892,16 @@ class multi_robots(robot):
                     #         _vel[i, 3:] = np.ones(3) * vel[1]
                     #     else:
                     #         _vel[i, 3:] = np.abs(dist[i, 3:]) / _norm * vel[1]
-                    self.Message(f"CMove started with velocity {vel[0]:.1f}m/s and {vel[1]:.1f}rd/s to\n{rx}", 2)
+                    self.DebugMessage(f"CMove started with velocity {vel[0]:.1f}m/s and {vel[1]:.1f}rd/s to\n{rx}")
                 else:
                     _vel = self.spatial(vel, shape=(6,))
-                    self.Message(f"CMove started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}", 2)
+                    self.DebugMessage(f"CMove started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}")
             _vel = np.clip(_vel, 0, self.v_max)
-            _vel[np.where(_vel < 1e-3)] = 1e-3
+            _vel = np.where(_vel < 1e-3, np.inf, _vel)
         else:
             _time = np.arange(0.0, t + self.tsamp, self.tsamp)
             _vel = self.v_max
-            self.Message(f"CMove started in {_time[-1]:.1f}s to\n{rx}", 2)
+            self.DebugMessage(f"CMove started in {_time[-1]:.1f}s to\n{rx}")
 
         x0 = self.GetPose(state=state, task_space=task_space, kinematics=kwargs["kinematics"])
         xi = np.zeros((len(_time), self.nr, 7))
@@ -1876,20 +1927,19 @@ class multi_robots(robot):
                 else:
                     raise ValueError(f"Motion can not be executed in robot {i} ({self.robots[i].Name}): Expected execution time {_time[-1]} - actial time {_xi.shape[0] * self.tsamp}")
 
-        if self._semaphore._value <= 0:
+        if not self._semaphore.acquire(blocking=False):
             self.Message("Not executed due to active treads!")
             return MotionResultCodes.ACTIVE_THREADS.value
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = 2
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
-        self._semaphore.acquire()
 
         self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("CMove finished", 2)
-        self._semaphore.release()
+        self.DebugMessage("CMove finished")
         return self._last_status
 
     def CMoveFor(
@@ -1973,7 +2023,7 @@ class multi_robots(robot):
                 else:
                     raise ValueError(f"Parameter shape {dx.shape} not supported")
         rx = t2x(rT)
-        self.Message("CMoveFor -> CMove", 2)
+        self.DebugMessage("CMoveFor -> CMove")
         self._last_status = self.CMove(rx, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space=task_space, added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -2044,7 +2094,7 @@ class multi_robots(robot):
         else:
             raise ValueError(f"Parameter shape {x.shape} not supported")
         rx[:, :3] += dx
-        self.Message("CApproach -> CMove", 2)
+        self.DebugMessage("CApproach -> CMove")
         self._last_status = self.CMove(rx, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space=task_space, added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
@@ -2071,9 +2121,11 @@ class multi_robots(robot):
         Parameters
         ----------
         x : Union[Poses3DType, HomogeneousMatricesType]
-            Target Cartesian pose.
+            Target Cartesian poses, with shape ``(nr, 7)`` or
+            ``(nr, 4, 4)``. Batched positions and orientations are also
+            supported.
         pC : ArrayLike
-            Center of the arc in Cartesian space.
+            Centers of the arcs in Cartesian space, with shape ``(nr, 3)``.
         t : float, optional
             Time to complete the movement, by default None.
         vel : float, optional
@@ -2124,39 +2176,41 @@ class multi_robots(robot):
         else:
             FT = self.spatial(FT, shape=(6,))
 
+        rT = np.zeros((self.nr, 4, 4))
         if check_option(task_space, "Tool"):
             task_space = "World"
             T0 = self.GetPose(out="T", task_space="World", kinematics=kwargs["kinematics"], state=state)
-            rpC = T0[:3, :3] @ pC
-            if x.shape == (4, 4):
-                rT = T0 @ x
-            elif isvector(x, dim=7):
-                rT = T0 @ x2t(x)
-            elif x.shape == (3, 3):
-                rT = T0 @ map_pose(R=x, out="T")
-            elif isvector(x, dim=3):
-                rT = T0 @ map_pose(p=x, out="T")
-            elif isvector(x, dim=4):
-                rT = T0 @ map_pose(Q=x, out="T")
-            else:
-                raise ValueError(f"Parameter shape {x.shape} not supported")
+            rpC = np.zeros((self.nr, 3))
+            for i in range(self.nr):
+                rpC[i] = T0[i, :3, :3] @ pC[i]
+                if x[i].shape == (4, 4):
+                    rT[i] = T0[i] @ x[i]
+                elif isvector(x[i], dim=7):
+                    rT[i] = T0[i] @ x2t(x[i])
+                elif x[i].shape == (3, 3):
+                    rT[i] = T0[i] @ map_pose(R=x[i], out="T")
+                elif isvector(x[i], dim=3):
+                    rT[i] = T0[i] @ map_pose(p=x[i], out="T")
+                elif isvector(x[i], dim=4):
+                    rT[i] = T0[i] @ map_pose(Q=x[i], out="T")
+                else:
+                    raise ValueError(f"Parameter shape {x.shape} not supported")
         else:
             rpC = np.array(pC)
-            if x.shape == (4, 4):
-                rT = x
-            elif isvector(x, dim=7):
-                rT = x2t(x)
-            elif x.shape == (3, 3):
-                p0 = self.GetPos(state=state, task_space=task_space, kinematics=kwargs["kinematics"])
-                rT = map_pose(R=x, p=p0, out="T")
-            elif isvector(x, dim=4):
-                p0 = self.GetPos(state=state, task_space=task_space, kinematics=kwargs["kinematics"])
-                rT = map_pose(Q=x, p=p0, out="T")
-            elif isvector(x, dim=3):
-                R0 = self.GetOri(state=state, out="R", task_space=task_space, kinematics=kwargs["kinematics"])
-                rT = map_pose(p=x, R=R0, out="T")
-            else:
-                raise ValueError(f"Parameter shape {x.shape} not supported")
+            p0, R0 = self.GetPose(out="pR", state=state, task_space=task_space, kinematics=kwargs["kinematics"])
+            for i in range(self.nr):
+                if x[i].shape == (4, 4):
+                    rT[i] = x[i]
+                elif isvector(x[i], dim=7):
+                    rT[i] = x2t(x[i])
+                elif x[i].shape == (3, 3):
+                    rT[i] = map_pose(R=x[i], p=p0[i], out="T")
+                elif isvector(x[i], dim=4):
+                    rT[i] = map_pose(Q=x[i], p=p0[i], out="T")
+                elif isvector(x[i], dim=3):
+                    rT[i] = map_pose(p=x[i], R=R0[i], out="T")
+                else:
+                    raise ValueError(f"Parameter shape {x.shape} not supported")
 
         rx = np.array(t2x(rT))
 
@@ -2175,23 +2229,23 @@ class multi_robots(robot):
                 elif not isscalar(vel_fac):
                     vel_fac = self.spatial(vel_fac)
                 _vel = self.v_max * vel_fac
-                self.Message(f"CArc started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}", 2)
+                self.DebugMessage(f"CArc started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}")
             else:
                 if isscalar(vel):
                     _vel = np.ones((self.nr, 6)) * vel
-                    self.Message(f"CArc started with velocity {vel:.1f}m/s to \n{rx}\n{rpC}", 2)
+                    self.DebugMessage(f"CArc started with velocity {vel:.1f}m/s to \n{rx}\n{rpC}")
                 elif isvector(vel, dim=2):
-                    _vel = np.tile(np.concatenate((_vel[0] * np.ones(3), _vel[1] * np.ones(3))), (self.nr, 1))
-                    self.Message(f"CArc started with velocity {vel[0]:.1f}m/s and {vel[1]:.1f}rd/s to\n{rx}\n{rpC}", 2)
+                    _vel = np.tile(np.concatenate((vel[0] * np.ones(3), vel[1] * np.ones(3))), (self.nr, 1))
+                    self.DebugMessage(f"CArc started with velocity {vel[0]:.1f}m/s and {vel[1]:.1f}rd/s to\n{rx}\n{rpC}")
                 else:
                     _vel = self.spatial(vel)
-                    self.Message(f"CArc started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}\n{rpC}", 2)
+                    self.DebugMessage(f"CArc started with velocity {100 * np.max(_vel / self.v_max):.1f}% to\n{rx}\n{rpC}")
             _vel = np.clip(_vel, 0, self.v_max)
-            _vel[np.where(_vel < 1e-3)[0]] = np.inf
+            _vel = np.where(_vel < 1e-3, np.inf, _vel)
         else:
             _time = np.arange(0.0, t + self.tsamp, self.tsamp)
             _vel = self.v_max
-            self.Message(f"CArc started in {_time[-1]:.1f}s to\n{rx}\n{rpC}", 2)
+            self.DebugMessage(f"CArc started in {_time[-1]:.1f}s to\n{rx}\n{rpC}")
 
         x0 = self.GetPose(state=state, task_space=task_space, kinematics=kwargs["kinematics"])
         xi = np.zeros((len(_time), self.nr, 7))
@@ -2210,23 +2264,22 @@ class multi_robots(robot):
                 _xi, _vi, _ = carctraj(x0[i], rx[i], rpC[i], _time, traj=traj, short=short)
                 xi[:, i, :] = _xi
                 vi[:, i, :] = _vi
-        if self._semaphore._value <= 0:
+        if not self._semaphore.acquire(blocking=False):
             self.Message("Not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.CARTESIAN.value
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
-        self._semaphore.acquire()
 
         self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
         self.Stop()
-        self.Message("CArc finished", 2)
-        self._semaphore.release()
+        self.DebugMessage("CArc finished")
         return self._last_status
 
-    def _CPath(self, path: np.ndarray, t: Union[TimesType, float], direction: str = "Forward", wait: Optional[float] = None, task_space: Optional[str] = None, added_FT: Optional[np.ndarray] = None, state: str = "Commanded", **kwargs: Any) -> int:
+    def _CPath(self, path: np.ndarray, t: Union[TimesType, float], wait: Optional[float] = None, task_space: Optional[str] = None, added_FT: Optional[np.ndarray] = None, state: str = "Commanded", **kwargs: Any) -> int:
         """
         Execute the internal path trajectory movement logic in Cartesian space.
 
@@ -2235,11 +2288,9 @@ class multi_robots(robot):
         Parameters
         ----------
         path : np.ndarray
-            Path in Cartesian space (nr, n, 7).
+            Path in Cartesian space (n, nr, 7).
         t : Union[TimesType, float]
             Time to complete the movement, (n,) or scalar.
-        direction : str, optional
-            Direction of movement, by default "Forward".
         wait : float, optional
             Wait time after movement, by default None.
         task_space : str, optional
@@ -2256,7 +2307,7 @@ class multi_robots(robot):
         int
             Status code of the move (0 if successful, non-zero if failed).
         """
-        if not check_shape(path, shape=(2, 7)):
+        if not check_shape(path, shape=(self.nr, 7)):
             raise ValueError(f"Wrong path size {path.shape}. Must be (...,{self.nr},7)")
         for i in range(self.nr):
             path[:, i, :] = uniqueCartesianPath(path[:, i, :])
@@ -2279,8 +2330,8 @@ class multi_robots(robot):
             if t[0] > 0:
                 path = np.vstack((rx_init, path))
                 t = np.concatenate(([0], t))
+                N += 1
             _s = t
-            N += 1
             t = max(t)
         else:
             if not isscalar(t):
@@ -2309,26 +2360,25 @@ class multi_robots(robot):
         _dist = xerr(path[0, :], rx_init)
         xe = np.amax(np.abs(_dist) / self.v_max) * 2
         if xe > 0.02:
-            self.Message(f"Move to path -> CMove ({_dist})", 2)
+            self.DebugMessage(f"Move to path -> CMove ({_dist})")
             self._last_status = self._CMove(path[0], max(xe, 0.2), traj="Poly", shape=True, wait=0, added_FT=FT, **kwargs)
-            if self._last_status > MotionResultCodes.MOTION_SUCCESS.value:
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                 self.WarningMessage("Robot did not move to path start")
                 return self._last_status
 
-        self.Message(f"CPath started {path.shape[0]} points in {t}s", 2)
-        if self._semaphore._value <= 0:
+        self.DebugMessage(f"CPath started {path.shape[0]} points in {t}s")
+        if not self._semaphore.acquire(blocking=False):
             self.Message("Not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
         if not self.Start():
+            self._semaphore.release()
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.CARTESIAN.value
-        self._semaphore.acquire()
 
         self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
-        self.Message("CPath finished", 2)
+        self.DebugMessage("CPath finished")
         self.Stop()
-        self._semaphore.release()
         return self._last_status
 
     def CRBFPath(self, *args: Any, **kwargs: Any) -> int:
@@ -2407,7 +2457,9 @@ class multi_robots(robot):
                         x_out[i] = RR @ _x + RRb @ self.vBase[i]
                     elif typ == "Wrench":  # wrench (F)
                         RR[3:6, :3] = v2s(p0) @ R0
-                    x_out[i] = RR @ _x
+                        x_out[i] = RR @ _x
+                    else:
+                        x_out[i] = RR @ _x
                 elif _x.shape == (6, self.nj):  # J
                     x_out[i * 6 : (i + 1) * 6] = np.vstack((R0 @ _x[:3], R0 @ _x[3:]))  # TODO: Preveri za premikajočo bazo!
                 else:
@@ -2433,7 +2485,7 @@ class multi_robots(robot):
                 RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
                 if typ == "Twist":  # velocity
                     RRb = np.eye(6)
-                    RRb[:3, 3:] = v2s(self.TBase[robot_num][:3, :3] @ self._actual.x[:3]).T
+                    RRb[:3, 3:] = v2s(self.TBase[robot_num][:3, :3] @ self._actual.x[robot_num, :3]).T
                     return RR @ x + RRb @ self.vBase[robot_num]
                 elif typ == "Wrench":  # wrench (F)
                     RR[3:6, :3] = v2s(p0) @ R0
@@ -2506,18 +2558,20 @@ class multi_robots(robot):
                     if typ == "Twist":  # velocity
                         RRb = np.eye(6)
                         RRb[:3, 3:] = v2s(self.TBase[i][:3, :3] @ self._actual.x[i, :3]).T
-                        x_out[i] = RR @ _x - RRb @ self.vBase[i]
+                        x_out[i] = RR @ (_x - RRb @ self.vBase[i])
                     elif typ == "Wrench":  # wrench (F)
                         RR[3:6, :3] = v2s(p0) @ R0
-                    x_out[i] = RR @ _x
+                        x_out[i] = RR @ _x
+                    else:
+                        x_out[i] = RR @ _x
                 elif _x.shape == (6, self.nj):  # J
                     x_out[i * 6 : (i + 1) * 6] = np.vstack((R0 @ _x[:3], R0 @ _x[3:]))  # TODO: Preveri za premikajočo bazo!
                 else:
                     raise ValueError(f"Parameter shape {_x.shape} not supported")
             return x_out
         elif robot_num >= 0 and robot_num < self.nr:
-            R0 = self.TBase[robot_num][:3, :3]
-            p0 = self.TBase[robot_num][:3, 3]
+            R0 = self.TBase[robot_num][:3, :3].T
+            p0 = -R0 @ self.TBase[robot_num][:3, 3]
             x = np.asarray(x)
             if x.shape == (4, 4):  # T
                 p, R = map_pose(x=x, out="pR")
@@ -2535,8 +2589,8 @@ class multi_robots(robot):
                 RR = np.block([[R0, np.zeros((3, 3))], [np.zeros((3, 3)), R0]])
                 if typ == "Twist":  # velocity
                     RRb = np.eye(6)
-                    RRb[:3, 3:] = v2s(self.TBase[robot_num][:3, :3] @ self._actual.x[:3]).T
-                    return RR @ x + RRb @ self.vBase[robot_num]
+                    RRb[:3, 3:] = v2s(self.TBase[robot_num][:3, :3] @ self._actual.x[robot_num, :3]).T
+                    return RR @ (x - RRb @ self.vBase[robot_num])
                 elif typ == "Wrench":  # wrench (F)
                     RR[3:6, :3] = v2s(p0) @ R0
                 return RR @ x
@@ -2607,7 +2661,8 @@ class multi_robots(robot):
                         RR[3:6, :3] = v2s(p0) @ R0
                     x_out[i] = RR @ _x
                 elif _x.shape == (6, self.nj):  # J
-                    x_out[i * 6 : (i + 1) * 6] = np.vstack((R0 @ _x[i * 6 : i * 6 + 3, :], R0 @ _x[i * 6 + 3 : (i + 1) * 6, :]))  # TODO: Preveri za premikajočo bazo!
+                    x_out[i * 6 : i * 6 + 3, :] = R0 @ _x[:3, :]
+                    x_out[i * 6 + 3 : (i + 1) * 6, :] = R0 @ _x[3:, :]
                 else:
                     raise ValueError(f"Parameter shape {_x.shape} not supported")
             return x_out
@@ -2633,7 +2688,9 @@ class multi_robots(robot):
                     RR[3:6, :3] = v2s(p0) @ R0
                 return RR @ x
             elif x.shape == (6, self.nj):  # J
-                return np.vstack((R0 @ x[:3, :], R0 @ x[3:, :]))  # TODO: Preveri za premikajočo bazo!
+                x_out[i * 6 : i * 6 + 3, :] = R0 @ _x[:3, :]
+                x_out[i * 6 + 3 : (i + 1) * 6, :] = R0 @ _x[3:, :]
+                return x_out
             else:
                 raise ValueError(f"Parameter shape {x.shape} not supported")
 
@@ -2699,13 +2756,14 @@ class multi_robots(robot):
                         RR[3:6, :3] = v2s(p0) @ R0
                     x_out[i] = RR @ _x
                 elif _x.shape == (6, self.nj):  # J
-                    x_out[i * 6 : (i + 1) * 6] = np.vstack((R0 @ _x[i * 6 : i * 6 + 3, :], R0 @ _x[i * 6 + 3 : (i + 1) * 6, :]))  # TODO: Preveri za premikajočo bazo!
+                    x_out[i * 6 : i * 6 + 3, :] = R0 @ _x[:3, :]
+                    x_out[i * 6 + 3 : (i + 1) * 6, :] = R0 @ _x[3:, :]
                 else:
                     raise ValueError(f"Parameter shape {_x.shape} not supported")
             return x_out
         elif robot_num >= 0 and robot_num < self.nr:
-            R0 = self.TObject[robot_num][:3, :3]
-            p0 = self.TObject[robot_num][:3, 3]
+            R0 = self.TObject[robot_num][:3, :3].T
+            p0 = -R0 @ self.TObject[robot_num][:3, 3]
             x = np.asarray(x)
             if x.shape == (4, 4):  # T
                 p, R = map_pose(x=x, out="pR")
@@ -2725,7 +2783,8 @@ class multi_robots(robot):
                     RR[3:6, :3] = v2s(p0) @ R0
                 return RR @ x
             elif x.shape == (6, self.nj):  # J
-                return np.vstack((R0 @ x[:3, :], R0 @ x[3:, :]))  # TODO: Preveri za premikajočo bazo!
+                    x_out[i * 6 : i * 6 + 3, :] = R0 @ _x[:3, :]
+                    x_out[i * 6 + 3 : (i + 1) * 6, :] = R0 @ _x[3:, :]
             else:
                 raise ValueError(f"Parameter shape {x.shape} not supported")
 
@@ -2747,18 +2806,18 @@ class multi_robots(robot):
         Returns
         -------
         np.ndarray
-            Task positions at target pose (n, 7) or (4, 4, n), depending on the output format.
+            Task positions at target pose (n, nr, 7) or (n, nr, 4, 4), depending on the output format.
         """
         if out is None:
             out = self._default.TaskPoseForm
 
         _path = rbs_type(path)
         _n = np.shape(_path)[0]
-        _xpath = np.nan * np.zeros((self.nr, _n, 7))
+        _xpath = np.nan * np.zeros((_n, self.nr, 7))
 
         for i in range(_n):
             _x = self.DKin(_path[i, :])
-            _xpath[:, i, :] = _x
+            _xpath[i, :, :] = _x
 
         return map_pose(x=_xpath, out=out)
 
@@ -2780,14 +2839,15 @@ class multi_robots(robot):
         Kp: Optional[float] = None,
         Kns: Optional[float] = None,
         save_path: bool = False,
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, int]:
         """
         Compute inverse kinematics to find joint positions that achieve a target Cartesian pose.
 
         Parameters
         ----------
         x : np.ndarray
-            Target Cartesian pose (7,) or (4, 4).
+            Target Cartesian poses with shape ``(nr, 7)`` or
+            ``(nr, 4, 4)``.
         q0 : np.ndarray
             Initial joint positions (nj,).
         max_iterations : int, optional
@@ -2799,7 +2859,8 @@ class multi_robots(robot):
         task_space : str, optional
             Task space in which to perform the inverse kinematics, by default "Robot".
         task_DOF : np.ndarray, optional
-            Degrees of freedom of the task, by default None.
+            Degrees of freedom of the stacked tasks, with length ``6 * nr``,
+            by default None.
         null_space_task : str, optional
             Type of null-space task, by default None.
         task_cont_space : str, optional
@@ -2807,7 +2868,7 @@ class multi_robots(robot):
         q_opt : np.ndarray, optional
             Optimal joint positions for null space tasks, by default None.
         v_ns : np.ndarray, optional
-            Null-space velocity for task-space velocity, by default None.
+            Null-space task velocity with shape ``(nr, 6)``, by default None.
         qdot_ns : np.ndarray, optional
             Null-space joint velocities, by default None.
         x_opt : np.ndarray, optional
@@ -2821,8 +2882,10 @@ class multi_robots(robot):
 
         Returns
         -------
-        np.ndarray
-            Joint positions at target pose (nj,).
+        tuple[np.ndarray, int]
+            Joint positions at the target and the inverse-kinematics status
+            code. If ``save_path`` is true, the first element contains the
+            complete joint path.
         """
         if pos_err is None:
             pos_err = self._default.PosErr
@@ -2833,7 +2896,7 @@ class multi_robots(robot):
         if task_DOF is None:
             task_DOF = self._default.TaskDOF
         else:
-            task_DOF = vector(task_DOF, dim=6)
+            task_DOF = vector(task_DOF, dim=self.nr * 6)
         if null_space_task is None:
             null_space_task = self._default.NullSpaceTask
         if q_opt is None:
@@ -2850,7 +2913,7 @@ class multi_robots(robot):
             else:
                 raise ValueError(f"Task space '{task_space}' not supported")
         if v_ns is None:
-            v_ns = np.zeros(6)
+            v_ns = np.zeros((self.nr, 6))
         if qdot_ns is None:
             qdot_ns = np.zeros(self.nj)
 
@@ -2859,11 +2922,13 @@ class multi_robots(robot):
         if Kns is None:
             Kns = self._default.Kns
 
-        _max_err = np.ones(6)
-        _max_err[:3] = pos_err
-        _max_err[3:] = ori_err
+        _max_err = np.tile(np.hstack((np.full(3, pos_err), np.full(3, ori_err))), self.nr)
 
-        rx = x2x(x)
+        rx = self.spatial(x)
+        if rx.shape == (self.nr, 4, 4):
+            rx = t2x(rx)
+        elif rx.shape != (self.nr, 7):
+            raise ValueError(f"Target pose shape {rx.shape} not supported")
         q0 = self.jointvar(q0)
 
         Sind = np.where(np.asarray(task_DOF) > 0)[0]
@@ -2888,37 +2953,36 @@ class multi_robots(robot):
         elif check_option(null_space_task, "ConfOptimization"):
             q_opt = vector(q_opt, dim=self.nj)
         elif check_option(null_space_task, "PoseOptimization"):
-            x_opt = self.Kinmodel(self.q_home)
-            x_opt = x2x(x_opt)
+            x_opt = self.spatial(x_opt)
+            if x_opt.shape == (self.nr, 4, 4):
+                x_opt = t2x(x_opt)
+            elif x_opt.shape != (self.nr, 7):
+                raise ValueError(f"Optimal pose shape {x_opt.shape} not supported")
             if check_option(task_space, "World"):
                 x_opt = self.WorldToBase(x_opt)
             elif check_option(task_space, "Object"):
                 x_opt = self.ObjectToWorld(x_opt)
                 x_opt = self.WorldToBase(x_opt)
         elif check_option(null_space_task, "TaskVelocity"):
-            rv = vector(v_ns, dim=6)
+            rv = self.spatial(v_ns, shape=(6,))
             if check_option(task_space, "World"):
-                rv = self.WorldToBase(rv)
+                rv = self.WorldToBase(rv, typ="Twist")
             elif check_option(task_space, "Object"):
-                rv = self.ObjectToWorld(rv)
-                rv = self.WorldToBase(rv)
+                rv = self.ObjectToWorld(rv, typ="Twist")
+                rv = self.WorldToBase(rv, typ="Twist")
         elif check_option(null_space_task, "JointVelocity"):
             rqdn = vector(qdot_ns, dim=self.nj)
         else:
             raise ValueError(f"Null-space task '{null_space_task}' not supported")
 
-        rp = copy.deepcopy(rx[:3])
-        rR = copy.deepcopy(q2r(rx[3:]))
         _iterations = 0
         qq = q0
         if save_path:
             q_path = q0.reshape((1, self.nj))
 
         while True:
-            p, R, J = self.Kinmodel(qq, out="pR")
-            ep = rp - p
-            eR = qerr(r2q(rR @ R.T))
-            ee = np.hstack((ep, eR))
+            x, J = self.Kinmodel(qq)
+            ee = xerr(rx, x).reshape(-1)
             if np.all(np.abs(ee[Sind]) < _max_err[Sind]):
                 if save_path:
                     return q_path, 0
@@ -2926,13 +2990,14 @@ class multi_robots(robot):
                     return qq, 0
 
             if check_option(task_cont_space, "World"):
-                RC = np.kron(np.eye(2), self.TBase[:3, :3]).T
+                RC = np.block([[self.TBase[i // 2, :3, :3] if i == j else np.zeros((3, 3)) for j in range(self.nr * 2)] for i in range(self.nr * 2)]).T
             elif check_option(task_cont_space, "Robot"):
-                RC = np.eye(6)
+                RC = np.eye(self.nr * 6)
             elif check_option(task_cont_space, "Tool"):
-                RC = np.kron(np.eye(2), R).T
+                R = map_pose(x=x, out="R")
+                RC = np.block([[R[i // 2] if i == j else np.zeros((3, 3)) for j in range(self.nr * 2)] for i in range(self.nr * 2)]).T
             elif check_option(task_cont_space, "Object"):
-                RC = np.kron(np.eye(2), self.TObject[:3, :3]).T
+                RC = np.block([[self.TObject[i // 2, :3, :3] if i == j else np.zeros((3, 3)) for j in range(self.nr * 2)] for i in range(self.nr * 2)]).T
             else:
                 raise ValueError(f"Task space '{task_cont_space}' not supported")
 
@@ -2955,10 +3020,9 @@ class multi_robots(robot):
             elif check_option(null_space_task, "ConfOptimization"):
                 qdn = Kns * (q_opt - qq)
             elif check_option(null_space_task, "PoseOptimization"):
-                een = xerr(x_opt, map_pose(p=p, R=R))
-                qdn = Kns * np.linalg.pinv(J) @ een
+                qdn = Kns * np.linalg.pinv(J) @ xerr(x_opt, x).ravel()
             elif check_option(null_space_task, "TaskVelocity"):
-                qdn = np.linalg.pinv(J) @ rv
+                qdn = np.linalg.pinv(J) @ rv.ravel()
             elif check_option(null_space_task, "JointVelocity"):
                 qdn = rqdn
 
@@ -3003,14 +3067,15 @@ class multi_robots(robot):
         x_opt: Optional[np.ndarray] = None,
         Kp: Optional[float] = None,
         Kns: Optional[float] = None,
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, int]:
         """
         Compute inverse kinematics for a path of Cartesian poses.
 
         Parameters
         ----------
         path : np.ndarray
-            Path in Cartesian space - poses (n,7) or (n,4,4).
+            Path in Cartesian space with shape ``(n, nr, 7)`` or
+            ``(n, nr, 4, 4)``.
         q0 : np.ndarray
             Initial joint positions (nj,).
         max_iterations : int, optional
@@ -3042,22 +3107,26 @@ class multi_robots(robot):
 
         Returns
         -------
-        np.ndarray
-            Joint positions at target pose for each point in the path (n, nj).
+        tuple[np.ndarray, int]
+            Joint positions for each path point, with shape ``(n, nj)``, and
+            the inverse-kinematics status code.
         """
-        if path.ndim == 3:
-            _path = uniqueCartesianPath(t2x(path))
-        elif ismatrix(path, shape=7):
-            _path = uniqueCartesianPath(path)
+        path = np.asarray(path)
+        if path.ndim == 4 and path.shape[1:] == (self.nr, 4, 4):
+            _path = t2x(path.reshape(-1, 4, 4)).reshape(path.shape[0], self.nr, 7)
+        elif path.ndim == 3 and path.shape[1:] == (self.nr, 7):
+            _path = np.array(path, copy=True)
         else:
             raise ValueError(f"Path shape {path.shape} not supported")
+        for i in range(self.nr):
+            _path[:, i, :] = uniqueCartesianPath(_path[:, i, :])
 
         _n = np.shape(_path)[0]
         _qpath = np.nan * np.zeros((_n, self.nj))
         _q = self.jointvar(q0)
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
         for i in range(_n):
-            _x = _path[i, :]
+            _x = _path[i]
             try:
                 _q, self._last_status = self.IKin(
                     _x,
@@ -3078,10 +3147,10 @@ class multi_robots(robot):
                 )
                 _qpath[i, :] = _q
                 if self._last_status != 0:
-                    self.Message(f"No IKin solution found for path point sample {i}", 2)
+                    self.ErrorMessage(f"No IKin solution found for path point sample {i}")
                     return _qpath, self._last_status
             except Exception:
-                self.Message(f"No solution found for path point sample {i}", 2)
+                self.ErrorMessage(f"No solution found for path point sample {i}")
                 self._last_status = 3
                 break
         return _qpath, self._last_status
@@ -3142,7 +3211,7 @@ class multi_robots(robot):
         if task_DOF is None:
             task_DOF = self._default.TaskDOF
         else:
-            task_DOF = vector(task_DOF, dim=6)
+            task_DOF = vector(task_DOF, dim=self.nr * 6)
 
         # Get the Jacobian matrix for the given joint positions
         J = self.Jacobi(q, task_space=task_space)
@@ -3245,97 +3314,229 @@ class multi_robots(robot):
                     self.Load[robot_num].inertia = inertia
 
     # TCP
-    def SetTCP(self, tcp: Optional[np.ndarray] = None, frame: str = "Gripper", robot_num: Optional[int] = None) -> None:
-        """
-        Set the Tool Center Point (TCP) of robots in combined system.
+    def SetTCP(self, tcp: Optional[ArrayLike] = None, frame: str = "Gripper", robot_num: Optional[int] = None) -> None:
+        """Set the Tool Center Point (TCP) for one or all sub-robots.
 
         Parameters
         ----------
-        tcp : np.ndarray, optional
-            The transformation matrix or pose of the TCP. Default is the identity matrix.
+        tcp : ArrayLike, optional
+            TCP specification. Accepted forms are:
+
+            - ``None``: reset the selected robot or all robots to their
+            default TCP
+            - ``(7,)``: one pose applied to the selected robot, or to all
+            robots when ``robot_num=None``
+            - ``(4, 4)``: one homogeneous transformation applied to the
+            selected robot, or to all robots when ``robot_num=None``
+            - ``(nr, 7)``: one pose for each robot
+            - ``(nr, 4, 4)``: one homogeneous transformation for each robot
+
         frame : str, optional
-            The frame to which the TCP is referenced. Can be "Gripper" or "Flange". Default is "Gripper".
+            Frame to which the TCP is referenced. Supported values are
+            ``"Gripper"`` and ``"Flange"``.
         robot_num : int, optional
-            Number of sub-robot, by default None.
+            Index of a single sub-robot. If omitted, the operation is
+            applied to all robots.
 
-        Returns
-        -------
-        None
+        Raises
+        ------
+        TypeError
+            If ``robot_num`` is not an integer.
+        ValueError
+            If ``robot_num`` is outside the valid range or ``tcp`` has an
+            unsupported shape.
         """
-        if robot_num is None:
-            for i in range(self.nr):
-                self.robots[i].SetTCP(tcp[i], frame=frame)
-        elif robot_num >= 0 and robot_num < self.nr:
-            self.robots[robot_num].SetTCP(tcp, frame=frame)
-        else:
-            raise ValueError(f"Selected 'robot_num='{robot_num}' is not in range [0, {self.nr - 1}]")
+        if robot_num is not None:
+            if not isinstance(robot_num, (int, np.integer)):
+                raise TypeError("robot_num must be an integer or None")
+            if not 0 <= robot_num < self.nr:
+                raise ValueError(f"Selected robot_num={robot_num} is not in range " f"[0, {self.nr - 1}]")
 
-        self.TCP: np.ndarray = np.stack([r.TCP for r in self.robots], axis=0)
+        if tcp is None:
+            if robot_num is None:
+                for robot in self.robots:
+                    robot.SetTCP(None, frame=frame)
+            else:
+                self.robots[robot_num].SetTCP(None, frame=frame)
+
+        else:
+            tcp_array = np.asarray(tcp, dtype=float)
+            single_tcp = tcp_array.shape in {(7,), (4, 4)}
+            multiple_tcp = tcp_array.shape in {(self.nr, 7), (self.nr, 4, 4)}
+
+            if robot_num is None:
+                if single_tcp:
+                    # Apply the same TCP to all robots.
+                    for robot in self.robots:
+                        robot.SetTCP(tcp_array, frame=frame)
+                elif multiple_tcp:
+                    # Apply the corresponding TCP to each robot.
+                    for robot, robot_tcp in zip(self.robots, tcp_array):
+                        robot.SetTCP(robot_tcp, frame=frame)
+                else:
+                    raise ValueError(f"Unsupported tcp shape {tcp_array.shape}. Expected " f"(7,), (4, 4), ({self.nr}, 7), or " f"({self.nr}, 4, 4).")
+            else:
+                if not single_tcp:
+                    raise ValueError(f"When robot_num is specified, tcp must have shape " f"(7,) or (4, 4), got {tcp_array.shape}")
+                self.robots[robot_num].SetTCP(tcp_array, frame=frame)
+
+        # Synchronize the combined-system state.
+        self.TCP = np.stack([robot.TCP for robot in self.robots], axis=0)
+
         rx, rJ = self.Kinmodel(self._command.q)
         self._command.x = rx
-        self._command.v = (rJ @ self._command.qdot).reshape((self.nr, 6))
+        velocity = rJ @ self._command.qdot
+        self._command.v = np.asarray(velocity).reshape(self.nr, 6)
 
-    def SetTCPGripper(self, tcp: Optional[np.ndarray] = None, robot_num: Optional[int] = None) -> None:
-        """
-        Set the TCP for the gripper of robots in combined system.
+    def SetTCPGripper(self, tcp: Optional[ArrayLike] = None, robot_num: Optional[int] = None) -> None:
+        """Set the gripper TCP for one or all sub-robots.
 
         Parameters
         ----------
-        tcp : np.ndarray, optional
-            The transformation matrix or pose of the gripper TCP. Default is the identity matrix.
+        tcp : ArrayLike, optional
+            Gripper TCP specification. Accepted forms are:
+
+            - ``None``: reset the selected robot or all robots to the
+            default gripper TCP
+            - ``(7,)``: one pose applied to the selected robot, or to all
+            robots when ``robot_num=None``
+            - ``(4, 4)``: one homogeneous transformation applied to the
+            selected robot, or to all robots when ``robot_num=None``
+            - ``(nr, 7)``: one gripper TCP pose for each robot
+            - ``(nr, 4, 4)``: one gripper TCP transformation for each robot
+
         robot_num : int, optional
-            Number of sub-robot, by default None.
+            Index of a single sub-robot. If omitted, the operation is
+            applied to all robots.
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        TypeError
+            If ``robot_num`` is not an integer.
+        ValueError
+            If ``robot_num`` is outside the valid range or ``tcp`` has an
+            unsupported shape.
         """
-        if robot_num is None:
-            for i in range(self.nr):
-                self.robots[i].SetTCPGripper(tcp[i])
-        elif robot_num >= 0 and robot_num < self.nr:
-            self.robots[robot_num].SetTCPGripper(tcp)
+        if robot_num is not None:
+            if not isinstance(robot_num, (int, np.integer)):
+                raise TypeError("robot_num must be an integer or None")
+            if not 0 <= robot_num < self.nr:
+                raise ValueError(f"Selected robot_num={robot_num} is not in range " f"[0, {self.nr - 1}]")
+
+        if tcp is None:
+            if robot_num is None:
+                for robot in self.robots:
+                    robot.SetTCPGripper(None)
+            else:
+                self.robots[robot_num].SetTCPGripper(None)
         else:
-            raise ValueError(f"Selected 'robot_num='{robot_num}' is not in range [0, {self.nr - 1}]")
+            tcp_array = np.asarray(tcp, dtype=float)
+            single_tcp = tcp_array.shape in {(7,), (4, 4)}
+            multiple_tcp = tcp_array.shape in {(self.nr, 7), (self.nr, 4, 4)}
 
-        self.TCPGripper: np.ndarray = np.stack([r.TCPGripper for r in self.robots], axis=0)
+            if robot_num is None:
+                if single_tcp:
+                    # Apply the same gripper TCP to all robots.
+                    for robot in self.robots:
+                        robot.SetTCPGripper(tcp_array)
+                elif multiple_tcp:
+                    # Apply one gripper TCP per robot.
+                    for robot, robot_tcp in zip(self.robots, tcp_array):
+                        robot.SetTCPGripper(robot_tcp)
+                else:
+                    raise ValueError(f"Unsupported tcp shape {tcp_array.shape}. Expected " f"(7,), (4, 4), ({self.nr}, 7), or " f"({self.nr}, 4, 4).")
+            else:
+                if not single_tcp:
+                    raise ValueError(f"When robot_num is specified, tcp must have shape " f"(7,) or (4, 4), got {tcp_array.shape}")
+                self.robots[robot_num].SetTCPGripper(tcp_array)
 
-    def SetObject(self, x: Optional[np.ndarray] = None, robot_num: Optional[int] = None) -> None:
-        """
-        Set the object pose in the robot's coordinate system for robots in combined system.
+        self.TCPGripper = np.stack([robot.TCPGripper for robot in self.robots], axis=0)
+
+    def SetObject(self, x: Optional[ArrayLike] = None, robot_num: Optional[int] = None) -> None:
+        """Set the object pose for one or all sub-robots.
 
         Parameters
         ----------
-        x : np.ndarray, optional
-            The pose of the object (7,) or (4, 4) (default is None, which sets to the actual object pose).
+        x : ArrayLike, optional
+            Object pose. Accepted forms are:
+
+            - ``None``: set the selected robot(s) object pose to the current object pose.
+            - ``(nr, 7)``: one pose for each robot.
+            - ``(nr, 4, 4)``: one homogeneous transformation for each robot.
+
+            When ``robot_num`` is specified, ``x`` must be either ``None``,
+            ``(7,)``, or ``(4, 4)``.
+
         robot_num : int, optional
-            Number of sub-robot, by default None.
+            Index of a single sub-robot. If omitted, the operation is
+            applied to all robots.
 
         Returns
         -------
         None
-        """
-        if robot_num is None:
-            for i in range(self.nr):
-                self.robots[i].SetObject(x[i])
-        elif robot_num >= 0 and robot_num < self.nr:
-            self.robots[robot_num].SetObject(x)
-        else:
-            raise ValueError(f"Selected 'robot_num='{robot_num}' is not in range [0, {self.nr - 1}]")
 
-        self.TObject: np.ndarray = np.stack([r.TObject for r in self.robots], axis=0)
+        Raises
+        ------
+        TypeError
+            If ``robot_num`` is not an integer.
+        ValueError
+            If ``robot_num`` is outside the valid range or ``x`` has an
+            unsupported shape.
+        """
+        if robot_num is not None:
+            if not isinstance(robot_num, (int, np.integer)):
+                raise TypeError("robot_num must be an integer or None")
+
+            if not 0 <= robot_num < self.nr:
+                raise ValueError(f"Selected robot_num={robot_num} is not in range " f"[0, {self.nr - 1}]")
+
+        if x is None:
+            if robot_num is None:
+                for robot in self.robots:
+                    robot.SetObject(None)
+            else:
+                self.robots[robot_num].SetObject(None)
+
+        else:
+            x = np.asarray(x, dtype=float)
+
+            if robot_num is None:
+                if x.shape == (self.nr, 7) or x.shape == (self.nr, 4, 4):
+                    for robot, robot_x in zip(self.robots, x):
+                        robot.SetObject(robot_x)
+                else:
+                    raise ValueError(f"Unsupported object pose shape {x.shape}. " f"Expected ({self.nr}, 7) or ({self.nr}, 4, 4).")
+
+            else:
+                if x.shape not in {(7,), (4, 4)}:
+                    raise ValueError(f"When robot_num is specified, x must have shape " f"(7,) or (4, 4), got {x.shape}")
+
+                self.robots[robot_num].SetObject(x)
+
+        self.TObject = np.stack([robot.TObject for robot in self.robots], axis=0)
 
     # Base and platform
-    def SetBasePose(self, x: np.ndarray, robot_num: int = None) -> None:
-        """
-        Set the robot base pose for robots in combined system.
+    def SetBasePose(self, x: ArrayLike, robot_num: Optional[int] = None) -> None:
+        """Set the base pose of one or all sub-robots.
 
         Parameters
         ----------
-        x : np.ndarray
-            The pose of the base (7,) or (4, 4).
+        x : ArrayLike
+            Base pose specification. Accepted forms are:
+
+            - ``(nr, 7)``: one pose for each robot.
+            - ``(nr, 4, 4)``: one homogeneous transformation for each robot.
+
+            When ``robot_num`` is specified, ``x`` must have shape
+            ``(7,)`` or ``(4, 4)``.
+
         robot_num : int, optional
-            Number of sub-robot, by default None.
+            Index of a single sub-robot. If omitted, the operation is
+            applied to all robots.
 
         Returns
         -------
@@ -3343,29 +3544,54 @@ class multi_robots(robot):
 
         Raises
         ------
+        TypeError
+            If ``robot_num`` is not an integer.
         ValueError
-            If the base pose shape is not recognized.
+            If ``robot_num`` is outside the valid range or ``x`` has an
+            unsupported shape.
         """
+        if robot_num is not None:
+            if not isinstance(robot_num, (int, np.integer)):
+                raise TypeError("robot_num must be an integer or None")
+
+            if not 0 <= robot_num < self.nr:
+                raise ValueError(f"Selected robot_num={robot_num} is not in range " f"[0, {self.nr - 1}]")
+
+        x = np.asarray(x, dtype=float)
+
         if robot_num is None:
-            for i in range(self.nr):
-                self.robots[i].SetBasePose(x[i])
-        elif robot_num >= 0 and robot_num < self.nr:
+            if x.shape == (self.nr, 7) or x.shape == (self.nr, 4, 4):
+                for robot, robot_x in zip(self.robots, x):
+                    robot.SetBasePose(robot_x)
+            else:
+                raise ValueError(f"Unsupported base pose shape {x.shape}. " f"Expected ({self.nr}, 7) or ({self.nr}, 4, 4).")
+
+        else:
+            if x.shape not in {(7,), (4, 4)}:
+                raise ValueError(f"When robot_num is specified, x must have shape " f"(7,) or (4, 4), got {x.shape}")
+
             self.robots[robot_num].SetBasePose(x)
-        else:
-            raise ValueError(f"Selected 'robot_num='{robot_num}' is not in range [0, {self.nr - 1}]")
 
-        self.TBase: np.ndarray = np.stack([r.TBase for r in self.robots], axis=0)
+        self.TBase = np.stack([robot.TBase for robot in self.robots], axis=0)
 
-    def SetBaseVel(self, v: np.ndarray, robot_num: int = None) -> None:
-        """
-        Set the robot base velocity for robots in combined system
+    def SetBaseVel(self, v: Optional[ArrayLike] = None, robot_num: Optional[int] = None) -> None:
+        """Set the base velocity of one or all sub-robots.
 
         Parameters
         ----------
-        v : np.ndarray
-            The velocity of the base (6,).
+        v : ArrayLike, optional
+            Base spatial velocity ordered as a six-element vector.
+
+            Accepted forms are:
+
+            - ``None``: set the selected robot or all robots to zero velocity.
+            - ``(6,)``: apply one velocity to the selected robot, or the same
+            velocity to all robots when ``robot_num=None``.
+            - ``(nr, 6)``: apply one velocity to each robot.
+
         robot_num : int, optional
-            Number of sub-robot, by default None.
+            Index of a single sub-robot. If omitted, the operation is
+            applied to all robots.
 
         Returns
         -------
@@ -3373,24 +3599,50 @@ class multi_robots(robot):
 
         Raises
         ------
+        TypeError
+            If ``robot_num`` is not an integer.
         ValueError
-            If the base pose shape is not recognized.
+            If ``robot_num`` is outside the valid range or ``v`` has an
+            unsupported shape.
         """
-        if robot_num is None:
-            if self.spatial(v, shape=(6,)):
-                self.vBase = v
-                for i in range(self.nr):
-                    self.robots[i].vBase(v[i])
+        if robot_num is not None:
+            if not isinstance(robot_num, (int, np.integer)):
+                raise TypeError("robot_num must be an integer or None")
+
+            if not 0 <= robot_num < self.nr:
+                raise ValueError(f"Selected robot_num={robot_num} is not in range " f"[0, {self.nr - 1}]")
+
+        if v is None:
+            if robot_num is None:
+                velocities = np.zeros((self.nr, 6), dtype=float)
+
+                for robot, robot_v in zip(self.robots, velocities):
+                    robot.SetBaseVel(robot_v)
             else:
-                raise ValueError(f"Base velocity shape {v.shape} not supported")
-        elif robot_num >= 0 and robot_num < self.nr:
-            if isvector(v, dim=6):
-                self.vBase = v
-                self.robots[robot_num].vBase(v[robot_num])
-            else:
-                raise ValueError(f"Base velocity shape {v.shape} not supported")
+                self.robots[robot_num].SetBaseVel(np.zeros(6, dtype=float))
+
         else:
-            raise ValueError(f"Selected 'robot_num='{robot_num}' is not in range [0, {self.nr - 1}]")
+            v_array = np.asarray(v, dtype=float)
+            single_velocity = v_array.shape == (6,)
+            multiple_velocities = v_array.shape == (self.nr, 6)
+
+            if robot_num is None:
+                if single_velocity:
+                    # Apply the same base velocity to all robots.
+                    for robot in self.robots:
+                        robot.SetBaseVel(v_array)
+                elif multiple_velocities:
+                    # Apply the corresponding velocity to each robot.
+                    for robot, robot_v in zip(self.robots, v_array):
+                        robot.SetBaseVel(robot_v)
+                else:
+                    raise ValueError(f"Unsupported base velocity shape {v_array.shape}. " f"Expected (6,) or ({self.nr}, 6).")
+            else:
+                if not single_velocity:
+                    raise ValueError(f"When robot_num is specified, v must have shape " f"(6,), got {v_array.shape}")
+                self.robots[robot_num].SetBaseVel(v_array)
+
+        self.vBase = np.stack([robot.vBase for robot in self.robots], axis=0)
 
     def UpdateRobotBase(self) -> np.ndarray:
         """
@@ -3404,7 +3656,7 @@ class multi_robots(robot):
         pass  # TODO Kam je povezana platforma
 
     # Contacts
-    def GetContacts(self, **kwargs) -> Optional[list | np.ndarray]:
+    def GetContacts(self, **kwargs: Any) -> Optional[list | np.ndarray]:
         """
         Return contact information.
 
@@ -3438,10 +3690,10 @@ class multi_robots(robot):
         """
         for r in self.robots:
             if not r.Start():
-                return MotionResultCodes.NOT_READY.value
+                return False
         self._command.mode = CommandModeCodes.START.value
         self._last_control_time = self.simtime()
-        self._abort = False
+        self._abort_motion = False
         self._motion_error = None
         self.Update()
         return True
@@ -3459,7 +3711,10 @@ class multi_robots(robot):
         self._command.mode = CommandModeCodes.STOP.value
         self._command.qdot = np.zeros(self.nj)
         self._command.v = np.zeros((self.nr, 6))
-        self._abort = False
+        self._command.ux = np.zeros((self.nr, 6))
+        self._command.uq = np.zeros(self.nj)
+        self._command.uNS = np.zeros(self.nj)      
+        self._abort_motion = False
         self._motion_error = None
         self.reset_threads()
         self.Update()
@@ -3480,7 +3735,7 @@ class multi_robots(robot):
         for r in self.robots:
             r.Abort()
         self.Message("Abort: ", abort)
-        self._abort = abort
+        self._abort_motion = abort
         self._command.mode = CommandModeCodes.ABORT.value
         self.Update()
 
@@ -3569,11 +3824,11 @@ class bimanual_robot(multi_robots):
 
     Bimanual coordination is expressed with two task definitions:
         - an **absolute task**, which describes the global motion of the pair
-        - a **relative task**, which describes how the two end-effectors are positioned 
+        - a **relative task**, which describes how the two end-effectors are positioned
           with respect to each other
 
-    Relative position of this robot structure is the pose of the robot defined as follows: 
-    the base is at the end-effector of the first robot and the end-effector is the end-effector 
+    Relative position of this robot structure is the pose of the robot defined as follows:
+    the base is at the end-effector of the first robot and the end-effector is the end-effector
     of the second robot.
 
     The absolute pose of the robot system is defined as the pose of the first robot.
@@ -3737,21 +3992,21 @@ class bimanual_robot_mean(multi_robots):
 
     Bimanual coordination is expressed with two task definitions:
         - an **absolute task**, which describes the global motion of the pair
-        - a **relative task**, which describes how the two end-effectors are positioned 
+        - a **relative task**, which describes how the two end-effectors are positioned
           with respect to each other
 
-    Relative position of this robot structure is the pose of the robot defined as follows: 
-    the base is at the end-effector of the first robot and the end-effector is the end-effector 
+    Relative position of this robot structure is the pose of the robot defined as follows:
+    the base is at the end-effector of the first robot and the end-effector is the end-effector
     of the second robot.
 
-    The absolute pose of the robot system is defined as the positionpose midway between the end-effector 
+    The absolute pose of the robot system is defined as the positionpose midway between the end-effector
     poses of both robots.
 
     Notes
     -----
-    For this bimanual robot configuration the world frame is implicitly defined by the both robot base poses, 
+    For this bimanual robot configuration the world frame is implicitly defined by the both robot base poses,
     which are defined in world frame. The robot base frame for aboslute task is the world frame.
-    
+
     WorldToBase, BaseToWorld, WorldToObject And ObjecttoWorld
     transformation are not defined.
     """

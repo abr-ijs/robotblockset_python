@@ -43,7 +43,7 @@ try:
     from rtde_io import RTDEIOInterface as RTDEIO
     from dashboard_client import DashboardClient
 except Exception as e:
-    raise e from RuntimeError("Python interface for RTDE not installed. \nYou can install ur_rtde through pip:\n   pip install ur_rtde")
+    raise ModuleNotFoundError(f"{e}\nPython interface for RTDE not installed. \nYou can install ur_rtde through pip:\n   pip install ur_rtde") from None
 
 
 class URStatusCode(IntEnum):
@@ -185,7 +185,7 @@ class robot_ur_rtde(robot):
     - Safety states and error codes can be interpreted using `Check()`.
     """
 
-    def __init__(self, robot_name: str, host: str = "192.168.56.101") -> None:
+    def __init__(self, robot_name: str, host: str = "192.168.56.101", **kwargs: Any) -> None:
         """
         Create a UR robot interface using the RTDE protocol.
 
@@ -225,14 +225,15 @@ class robot_ur_rtde(robot):
         self.Message("Robot connected", 1)
         self.Init()
 
-        self._connected = self.dash_c.isConnected()
-        self.Message("Initialized", 2)
+        self._connected = self.isConnected()
+        self.DebugMessage("Initialized")
 
     def __del__(self) -> None:
-        self.rtde_c.disconnect()
-        self.rtde_r.disconnect()
-        self.rtde_i.disconnect()
-        self.dash_c.disconnect()
+        try:
+            self.Disconnect()
+        except Exception:
+            # Construction may have failed before all interfaces were created.
+            pass
 
     # States
     def GetState(self) -> None:
@@ -308,7 +309,7 @@ class robot_ur_rtde(robot):
             self._control_strategy = "CartesianPosition"
         else:
             raise ValueError(f"Strategy {strategy} is not supported")
-        self.Message(f"Selected control strategy: {self._control_strategy}", 2)
+        self.DebugMessage(f"Selected control strategy: {self._control_strategy}")
 
     def SetTeachMode(self) -> None:
         """
@@ -320,7 +321,7 @@ class robot_ur_rtde(robot):
             This method enables hand-guiding mode through RTDE.
         """
         self.rtde_c.teachMode()
-        self.Message("Robot is entering Teach mode.", 2)
+        self.DebugMessage("Robot is entering Teach mode.")
 
     def EndTeachMode(self) -> None:
         """
@@ -333,7 +334,7 @@ class robot_ur_rtde(robot):
         """
         self.ResetCurrentTarget()
         self.rtde_c.endTeachMode()
-        self.Message("Robot is ending Teach mode.", 2)
+        self.DebugMessage("Robot is ending Teach mode.")
 
     # Status
     def isConnected(self) -> bool:
@@ -347,15 +348,17 @@ class robot_ur_rtde(robot):
         """
         _status_cont = self.rtde_c.isConnected()
         _status_recv = self.rtde_r.isConnected()
+        _status_io = self.rtde_i.isConnected()
         _status_dash = self.dash_c.isConnected()
         print(f"RTDE Control connected  : {_status_cont}")
         print(f"RTDE Receive connected  : {_status_recv}")
+        print(f"RTDE IO connected       : {_status_io}")
         print(f"RTDE Dashboard connected: {_status_dash}")
-        return all((_status_cont, _status_recv, _status_dash))
+        return all((_status_cont, _status_recv, _status_io, _status_dash))
 
     def Connect(self) -> bool:
         """
-        Attempt to reconnect to the robot dashboard interface.
+        Attempt to reconnect all robot interfaces.
 
         Returns
         -------
@@ -365,36 +368,41 @@ class robot_ur_rtde(robot):
 
         Notes
         -----
-        - Only reconnects the **dashboard client**, not RTDE interfaces.
-        - Use this when communication was interrupted.
-        - For a full reconnection of all interfaces, use a dedicated restart method.
+        Each disconnected RTDE or Dashboard interface is reconnected before the
+        aggregate connection state is refreshed.
         """
-        return self.dash_c.reconnect()
+        for name in ("rtde_c", "rtde_r", "rtde_i", "dash_c"):
+            interface = getattr(self, name, None)
+            if interface is not None and not interface.isConnected():
+                interface.reconnect()
+        self._connected = self.isConnected()
+        return self._connected
 
     def Disconnect(self) -> None:
-        """
-        Disconnect all active RTDE and dashboard connections.
+        """Disconnect all active RTDE and dashboard interfaces.
 
-        This method sequentially terminates communication with:
-        - RTDE control interface
-        - RTDE receive interface
-        - RTDE I/O interface
-        - Dashboard client
+        This method attempts to close the RTDE control, RTDE receive,
+        RTDE I/O, and dashboard connections.
 
         Returns
         -------
         None
-            This method closes all active RTDE and dashboard connections.
 
         Notes
         -----
-        - After calling this, no robot commands can be executed until a proper reconnection is made.
-        - Recommended to call before shutting down the application.
+        After calling this method, no robot commands can be executed until
+        the robot is reconnected.
         """
-        self.rtde_c.disconnect()
-        self.rtde_r.disconnect()
-        self.rtde_i.disconnect()
-        self.dash_c.disconnect()
+        for name in ("rtde_c", "rtde_r", "rtde_i", "dash_c"):
+            interface = getattr(self, name, None)
+            if interface is None:
+                continue
+            try:
+                interface.disconnect()
+            except Exception:
+                pass
+
+        self._connected = False
 
     def isReady(self) -> bool:
         """
@@ -520,6 +528,8 @@ class robot_ur_rtde(robot):
             con_errors.append("RTDE Control: not connected")
         if not self.rtde_r.isConnected():
             con_errors.append("RTDE Receive: not connected")
+        if not self.rtde_i.isConnected():
+            con_errors.append("RTDE IO: not connected")
         if not self.dash_c.isConnected():
             con_errors.append("Dashboard: not connected")
 
@@ -558,65 +568,58 @@ class robot_ur_rtde(robot):
 
         # 3) Prioritized diagnosis
         if is_sys_estop or is_robot_estop or is_estop:
-            code = max(code, URStatusCode.EMERGENCY_STOP)
+            code = URStatusCode.EMERGENCY_STOP
             lines.append("Recovery: Release all E-stops; reset on pendant/Dashboard.")
         elif is_protective:
-            code = max(code, URStatusCode.PROTECTIVE_STOP)
+            code = URStatusCode.PROTECTIVE_STOP
             lines.append("Recovery: Resolve cause; then 'Unlock protective stop'.")
         elif is_safeguard:
-            code = max(code, URStatusCode.SAFEGUARD_STOP)
+            code = URStatusCode.SAFEGUARD_STOP
             lines.append("Recovery: Restore safety device; reset safeguard stop.")
         elif is_fault:
-            code = max(code, URStatusCode.SAFETY_FAULT)
+            code = URStatusCode.SAFETY_FAULT
             lines.append("Recovery: Clear safety fault; check safety I/O; power cycle if needed.")
         elif is_violation:
-            code = max(code, URStatusCode.SAFETY_VIOLATION)
+            code = URStatusCode.SAFETY_VIOLATION
             lines.append("Recovery: Move back within safety limits; reset violation.")
         elif is_stopped_saf:
-            code = max(code, URStatusCode.SAFETY_STOPPED)
+            code = URStatusCode.SAFETY_STOPPED
             lines.append("Recovery: Clear safety stop; reset on pendant/Dashboard.")
 
-        if is_recovery:
-            code = max(code, URStatusCode.RECOVERY_MODE)
+        if is_recovery and code == URStatusCode.OK:
+            code = URStatusCode.RECOVERY_MODE
             lines.append("Hint: Robot in recovery mode; perform recovery on pendant.")
 
-        # Robot mode mapping
-        if mode == -1:
-            code = max(code, URStatusCode.NO_CONTROLLER)
-            lines.append("Recovery: Check controller power/cabling.")
-        elif mode == 0:
-            code = max(code, URStatusCode.DISCONNECTED)
-            lines.append("Recovery: Check network and controller power.")
-        elif mode == 2:
-            code = max(code, URStatusCode.BOOTING)
-            lines.append("Info: Booting; wait until idle.")
-        elif mode == 3:
-            code = max(code, URStatusCode.POWER_OFF)
-            lines.append("Recovery: Power on the robot.")
-        elif mode in (4, 5):  # POWER_ON / IDLE
-            if code == URStatusCode.OK:
+        # Robot modes are lower priority than connection and safety failures.
+        if code == URStatusCode.OK:
+            if mode == -1:
+                code = URStatusCode.NO_CONTROLLER
+                lines.append("Recovery: Check controller power/cabling.")
+            elif mode == 0:
+                code = URStatusCode.DISCONNECTED
+                lines.append("Recovery: Check network and controller power.")
+            elif mode == 2:
+                code = URStatusCode.BOOTING
+                lines.append("Info: Booting; wait until idle.")
+            elif mode == 3:
+                code = URStatusCode.POWER_OFF
+                lines.append("Recovery: Power on the robot.")
+            elif mode in (4, 5):  # POWER_ON / IDLE
                 code = URStatusCode.POWER_ON_NO_MOTION
                 lines.append("Hint: Powered but idle; enable drives to start motion.")
-        elif mode == 6:
-            code = max(code, URStatusCode.BACKDRIVE)
-            lines.append("Hint: Exit backdrive/hand-guiding to enable motion.")
-        elif mode == 8:
-            code = max(code, URStatusCode.UPDATING_FIRMWARE)
-            lines.append("Info: Firmware update in progress.")
+            elif mode == 6:
+                code = URStatusCode.BACKDRIVE
+                lines.append("Hint: Exit backdrive/hand-guiding to enable motion.")
+            elif mode == 8:
+                code = URStatusCode.UPDATING_FIRMWARE
+                lines.append("Info: Firmware update in progress.")
 
         if is_reduced and code == URStatusCode.OK:
             code = URStatusCode.REDUCED_MODE
             lines.append("Advisory: Reduced mode active.")
 
-        # Normalize to OK if actually RUNNING with no safety stops
-        if (mode == 7) and not any([is_protective, is_safeguard, is_sys_estop, is_robot_estop, is_estop, is_fault, is_violation, is_stopped_saf]):
-            if code in (URStatusCode.POWER_ON_NO_MOTION, URStatusCode.REDUCED_MODE, URStatusCode.OK):
-                code = URStatusCode.OK
-                lines.append("OK: Robot RUNNING without safety stops.")
-
-        # If earlier we flagged NOT_CONNECTED but all are connected, clear it
-        if code == URStatusCode.NOT_CONNECTED and not con_errors:
-            code = URStatusCode.OK
+        if mode == 7 and code == URStatusCode.OK:
+            lines.append("OK: Robot RUNNING without safety stops.")
 
         msg = "\n".join(lines)
         code_int = int(code)
@@ -666,7 +669,7 @@ class robot_ur_rtde(robot):
             self.rtde_c.reuploadScript()
             return True
         else:
-            self.Message(f"Error: {code_desc}", 0)
+            self.ErrorMessage(f"Error: {code_desc}")
             return False
 
     # Movements
@@ -762,7 +765,8 @@ class robot_ur_rtde(robot):
         q : JointConfigurationType
             Desired joint positions (nj,).
         t : float, optional
-            Time for the movement, by default None.
+            Time for the movement. When ``use_internal=True``, it must be greater
+            than ``self.tsamp``, by default None.
         vel : float, optional
             Desired velocity for the movement, by default None.
         acc = : float, optional
@@ -789,6 +793,12 @@ class robot_ur_rtde(robot):
         Union[Thread, int]
             The thread executing the asynchronous movement, or the status code if `asynchronous` is False.
 
+        Raises
+        ------
+        ValueError
+            If internal control is requested and ``t`` is not a scalar greater
+            than ``self.tsamp``.
+
         Notes
         -----
         - If `asynchronous` is set to True, the movement will be executed in a separate thread.
@@ -800,6 +810,8 @@ class robot_ur_rtde(robot):
             use_internal = self._default.UseInternal
 
         if use_internal:
+            if t is not None and (not isscalar(t) or t <= self.tsamp):
+                raise ValueError("Time must be a scalar greater than the sampling time")
             if asynchronous is None:
                 asynchronous = True
             _a = "ASYNC " if asynchronous else " "
@@ -815,7 +827,7 @@ class robot_ur_rtde(robot):
                     vel = self._default.JointVelocity
                 if acc is None:
                     acc = self._default.JointAcceleration
-                self.Message(f"JMove using moveJ {_a} started: {q} with velocity {np.max(vel):.1f}rd/s and acceleration {acc}rd/s2", 2)
+                self.DebugMessage(f"JMove using moveJ {_a} started: {q} with velocity {np.max(vel):.1f}rd/s and acceleration {acc}rd/s2")
                 self._command.mode = CommandModeCodes.INTERNAL_JOINT.value
                 _tmpstat = self.rtde_c.moveJ(q, vel, acc, asynchronous)
             elif self._control_strategy.startswith("Cartesian"):
@@ -826,7 +838,7 @@ class robot_ur_rtde(robot):
                     vel = self._default.TaskVelocity
                 if acc is None:
                     acc = self._default.TaskAcceleration
-                self.Message(f"JMove using moveL_FK {_a} started: {q} with velocity {np.max(vel):.1f}m/s and acceleration {acc}m/s2", 2)
+                self.DebugMessage(f"JMove using moveL_FK {_a} started: {q} with velocity {np.max(vel):.1f}m/s and acceleration {acc}m/s2")
                 self._command.mode = CommandModeCodes.INTERNAL_JOINT_CARTESIAN.value
                 _tmpstat = self.rtde_c.moveL_FK(q, vel, acc, asynchronous)
 
@@ -841,7 +853,7 @@ class robot_ur_rtde(robot):
                 if asynchronous:
                     while self.rtde_c.getAsyncOperationProgressEx().isAsyncOperationRunning():
                         if self._do_motion_check:
-                            if self._abort:
+                            if self._abort_motion:
                                 self.WarningMessage("Motion aborted by user")
                                 self.InternalStopMotion()
                                 return MotionResultCodes.MOTION_ABORTED.value
@@ -849,8 +861,8 @@ class robot_ur_rtde(robot):
                                 self._last_status = self._motion_check_callback(self)
                                 if self._last_status > 0:
                                     self.WarningMessage("Motion aborted")
-                                self.InternalStopMotion()
-                                return self._last_status
+                                    self.InternalStopMotion()
+                                    return self._last_status
                         sleep(self.tsamp)
                         self.Update()
 
@@ -858,7 +870,7 @@ class robot_ur_rtde(robot):
                 while (self.simtime() - _t_traj) < wait:
                     self._sleep(self.tsamp)
                     self.Update()
-                self.Message("JMove finished", 2)
+                self.DebugMessage("JMove finished")
                 self.Stop()
                 return MotionResultCodes.MOTION_SUCCESS.value
             else:
@@ -873,7 +885,7 @@ class robot_ur_rtde(robot):
         if asynchronous is None:
             asynchronous = False
         if asynchronous:
-            self.Message("ASYNC JMove", 2)
+            self.DebugMessage("ASYNC JMove")
             _th = Thread(target=self._JMove, args=(q,), kwargs={"t": t, "vel": vel, "vel_fac": vel_fac, "wait": wait, "traj": traj, "added_trq": added_trq, "min_joint_dist": min_joint_dist, **kwargs}, daemon=True)
             _th.start()
             return _th
@@ -924,27 +936,27 @@ class robot_ur_rtde(robot):
         if wait is None:
             wait = self.tsamp
         task_space = kwargs.get("task_space", "World")
-        if check_option(task_space, "World"):
-            x = self.WorldToBase(x)
-            v = self.WorldToBase(v, typ="Twist")
-            FT = self.WorldToBase(FT, typ="Wrench")
-        elif check_option(task_space, "Robot"):
-            pass
-        elif check_option(task_space, "Object"):
-            x = self.ObjectToWorld(x)
-            v = self.ObjectToWorld(v, typ="Twist")
-            FT = self.ObjectToWorld(FT, typ="Wrench")
-            x = self.WorldToBase(x)
-            v = self.WorldToBase(v, typ="Twist")
-            FT = self.WorldToBase(FT, typ="Wrench")
-        else:
-            raise ValueError(f"Task space '{task_space}' not supported")
 
         if self._control_strategy == "JointPositionForced":
             self._command.rx = x
             self._command.rv = v
             self._last_status = self.GoTo_TC(x, v=v, FT=FT, **kwargs)
         else:
+            if check_option(task_space, "World"):
+                x = self.WorldToBase(x)
+                v = self.WorldToBase(v, typ="Twist")
+                FT = self.WorldToBase(FT, typ="Wrench")
+            elif check_option(task_space, "Robot"):
+                pass
+            elif check_option(task_space, "Object"):
+                x = self.ObjectToWorld(x)
+                v = self.ObjectToWorld(v, typ="Twist")
+                FT = self.ObjectToWorld(FT, typ="Wrench")
+                x = self.WorldToBase(x)
+                v = self.WorldToBase(v, typ="Twist")
+                FT = self.WorldToBase(FT, typ="Wrench")
+            else:
+                raise ValueError(f"Task space '{task_space}' not supported")
             self._last_status = self.GoTo_X(x, v, FT, wait=wait, **kwargs)
 
         return self._last_status
@@ -987,7 +999,7 @@ class robot_ur_rtde(robot):
         _res = self.rtde_c.servoL(_x, self.velocity, self.acceleration, self.tsamp, self.lookahead_time, self.gain)
         self._command.x = x
         self._command.v = v
-        self._command.q = self.IKin(x, self._actual.q)[0]
+        self._command.q = self.IKin(x, self._actual.q, task_space="Robot")[0]
         self._command.qdot = np.zeros(self.nj)
 
         self.Update()
@@ -1028,7 +1040,8 @@ class robot_ur_rtde(robot):
             The target Cartesian position (7,) or (4,4) or (3,3), where 7 represents position and orientation,
             and (4,4) is a homogeneous transformation matrix.
         t : float, optional
-            The duration for the movement, by default None.
+            Duration of the movement. When ``use_internal=True``, it must be
+            greater than ``self.tsamp``, by default None.
         vel : float, optional
             The velocity at which the end-effector moves, by default None.
         acc = : float, optional
@@ -1066,15 +1079,22 @@ class robot_ur_rtde(robot):
         Raises
         ------
         ValueError
-            If an unsupported task space or parameter shape is provided.
+            If an unsupported task space or parameter shape is provided, or if
+            internal control is requested and ``t`` is not a scalar greater than
+            ``self.tsamp``.
         """
         if wait is None:
             wait = self._default.Wait
 
         if use_internal is None:
             use_internal = self._default.UseInternal
+        if task_space is None:
+            task_space = self._default.TaskSpace
+        kwargs.setdefault("kinematics", self._default.Kinematics)
 
         if use_internal:
+            if t is not None and (not isscalar(t) or t <= self.tsamp):
+                raise ValueError("Time must be a scalar greater than the sampling time")
             _x = x2x(x)
             if check_option(task_space, "Tool"):
                 task_space = "Robot"
@@ -1100,7 +1120,7 @@ class robot_ur_rtde(robot):
                 return MotionResultCodes.NOT_READY.value
 
             self.rtde_c.servoStop()
-            q = self.IKin(_x, q0=self._actual.q)[0]
+            q = self.IKin(_x, q0=self._actual.q, task_space="Robot")[0]
             if self._control_strategy.startswith("Joint"):
                 if vel is None and t is not None:
                     vel = np.max(np.abs(q - self._actual.q)) / t
@@ -1108,7 +1128,7 @@ class robot_ur_rtde(robot):
                     vel = self._default.JointVelocity
                 if acc is None:
                     acc = self._default.JointAcceleration
-                self.Message(f"CMove using moveJ_IK {_a} started: {_x} with velocity {np.max(vel):.1f}rd/s and acceleration {acc}rd/s2", 2)
+                self.DebugMessage(f"CMove using moveJ_IK {_a} started: {_x} with velocity {np.max(vel):.1f}rd/s and acceleration {acc}rd/s2")
                 self._command.mode = CommandModeCodes.INTERNAL_CARTESIAN_JOINT.value
                 _tmpstat = self.rtde_c.moveJ_IK(_x, vel, acc, asynchronous)
             elif self._control_strategy.startswith("Cartesian"):
@@ -1118,7 +1138,7 @@ class robot_ur_rtde(robot):
                     vel = self._default.TaskVelocity
                 if acc is None:
                     acc = self._default.TaskAcceleration
-                self.Message(f"CMove using moveL {_a} started: {_x} with velocity {np.max(vel):.1f}m/s and acceleration {acc}m/s2", 2)
+                self.DebugMessage(f"CMove using moveL {_a} started: {_x} with velocity {np.max(vel):.1f}m/s and acceleration {acc}m/s2")
                 self._command.mode = CommandModeCodes.INTERNAL_CARTESIAN.value
                 _tmpstat = self.rtde_c.moveL(_x, vel, acc, asynchronous)
 
@@ -1132,7 +1152,7 @@ class robot_ur_rtde(robot):
                 if asynchronous:
                     while self.rtde_c.getAsyncOperationProgressEx().isAsyncOperationRunning():
                         if self._do_motion_check:
-                            if self._abort:
+                            if self._abort_motion:
                                 self.WarningMessage("Motion aborted by user")
                                 self.InternalStopMotion()
                                 return MotionResultCodes.MOTION_ABORTED.value
@@ -1140,8 +1160,8 @@ class robot_ur_rtde(robot):
                                 self._last_status = self._motion_check_callback(self)
                                 if self._last_status > 0:
                                     self.WarningMessage("Motion aborted")
-                                self.InternalStopMotion()
-                                return self._last_status
+                                    self.InternalStopMotion()
+                                    return self._last_status
                         sleep(self.tsamp)
                         self.Update()
 
@@ -1150,7 +1170,7 @@ class robot_ur_rtde(robot):
                     self._sleep(self.tsamp)
                     self.Update()
 
-                self.Message("CMove finished", 2)
+                self.DebugMessage("CMove finished")
                 self.Stop()
                 return MotionResultCodes.MOTION_SUCCESS.value
             else:
@@ -1162,7 +1182,7 @@ class robot_ur_rtde(robot):
             asynchronous = False
 
         if asynchronous:
-            self.Message("ASYNC CMove", 2)
+            self.DebugMessage("ASYNC CMove")
             _th = Thread(
                 target=self._CMove,
                 args=(x,),
@@ -1246,10 +1266,10 @@ class robot_ur_rtde(robot):
             task_space = self._default.TaskSpace
         _x = x2x(task_frame)
         if check_option(task_space, "World"):
-            _x = self.BaseToWorld(_x)
+            _x = self.WorldToBase(_x)
         elif check_option(task_space, "Object"):
-            _x = self.BaseToWorld(_x)
-            _x = self.WorldToObject(_x)
+            _x = self.ObjectToWorld(_x)
+            _x = self.WorldToBase(_x)
         elif check_option(task_space, "Tool"):
             _x = t2x(self.T * x2t(_x))
         elif check_option(task_space, "Robot"):
@@ -1264,7 +1284,7 @@ class robot_ur_rtde(robot):
         if not isvector(limits, dim=6):
             raise ValueError("Limits must be 6d vector")
 
-        self.Message(f"Force mode activated in direction {selection}", 2)
+        self.DebugMessage(f"Force mode activated in direction {selection}")
         self.rtde_c.forceMode(_frame, selection, FT, type, limits)
 
     def ForceModeDamping(self, damping: float = 0.005) -> None:
@@ -1300,7 +1320,7 @@ class robot_ur_rtde(robot):
             If scaling is outside allowed range [0, 2].
         """
         if scaling < 0 or scaling > 2:
-            raise ValueError("Damping must be between 0 and 2")
+            raise ValueError("Force gain scaling must be between 0 and 2")
         self.rtde_c.forceModeSetGainScaling(scaling)
 
     def ForceModeStop(self) -> None:
@@ -1315,7 +1335,7 @@ class robot_ur_rtde(robot):
         - Recommended to call after force interaction is complete.
         - Robot may return to non-compliant mode, ensure stability post-contact.
         """
-        self.Message("Force mode deactivated", 2)
+        self.DebugMessage("Force mode deactivated")
         self.rtde_c.forceModeStop()
         sleep(0.1)
         self.dash_c.closePopup()
@@ -1401,10 +1421,9 @@ class robot_ur_rtde(robot):
         - For asynchronous monitoring, use `startContactDetection()` instead.
         - Contact detection sensitivity depends on robot configuration and safety settings.
         """
-        if vector(speed, dim=6):
-            return self.rtde_c.moveUntilContact(speed, direction, acceleration)
-        else:
-            raise ValueError("Speed must be 6D vector")
+        speed = vector(speed, dim=6)
+        direction = vector(direction, dim=6)
+        return self.rtde_c.moveUntilContact(speed, direction, acceleration)
 
     def FreeDrive(self, free_axes: Iterable[int] = (1, 1, 1, 1, 1, 1), feature: Iterable[float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)) -> bool:
         """
@@ -1465,44 +1484,54 @@ class robot_ur_rtde(robot):
         """
         return self.rtde_c.endFreedriveMode()
 
-    def SetTCP(self, *tcp: TCPType, **kwargs: Any) -> None:
+    def SetTCP(self, tcp: Optional[TCPType] = None, frame: str = "Gripper") -> None:
         """
         Set the TCP for the robot, i.e. the transformation from the output
         flange coordinate system to the TCP as a pose.
 
         Parameters
         ----------
-        tcp : TCPType
-            The transformation matrix or pose of the gripper TCP. Default is the identity matrix.
+        tcp : TCPType, optional
+            The transformation matrix or pose of the TCP. If omitted, the active
+            TCP is reset to the gripper TCP.
+        frame : str, optional
+            Frame in which ``tcp`` is expressed: ``"Gripper"`` or ``"Flange"``.
 
         Returns
         -------
         None
         """
-        if len(tcp) == 0:
-            tcp = np.eye(4)
-        robot.SetTCP(self, tcp, frame="Gripper")
+        robot.SetTCP(self, tcp, frame=frame)
         _tcp = map_pose(x2x(self.TCP), out="pa")
         self.rtde_c.setTcp(_tcp)
 
-    def GetTCP(self, source: str = "Gripper", out: str = "T") -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, RotationMatrixType]:
+    def GetTCP(self, out: str = "T", source: Optional[str] = None) -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]:
         """
         Get the Tool Center Point (TCP) of the robot.
+
+        The TCP can be read either from the local RobotBlockSet model or directly
+        from the robot controller. Reading from the controller does not modify the
+        locally stored TCP.
 
         Parameters
         ----------
         out : str, optional
-            The output format of the gripper TCP. Default is "T" (transformation matrix).
+            Output representation of the TCP, by default ``"T"``.
+        source : str, optional
+            TCP source. If set to ``"Robot"``, the controller TCP offset returned
+            by ``self.rtde_c.getTCPOffset()`` is used. For ``None`` or any other
+            value, the locally stored ``self.TCP`` is used. By default None.
 
         Returns
         -------
-        Union[Pose3DType, HomogeneousMatrixType, Vector3DType, RotationMatrixType]
-            The gripper TCP in the specified output format.
+        Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]
+            Selected TCP in the requested output representation.
         """
-        if check_option(source, "Flange"):
-            _tcp = map_pose(pa=self.rtde_c.getTCPOffset(), out="T")
-            robot.SetTCP(self, _tcp, frame="Flange")
-        return map_pose(T=self.TCP, out=out)
+        if source is not None and check_option(source, "Robot"):
+            tcp = map_pose(pa=self.rtde_c.getTCPOffset(), out="T")
+        else:
+            tcp = self.TCP
+        return map_pose(T=tcp, out=out)
 
     def ZeroFTSensor(self) -> None:
         """
@@ -1533,7 +1562,15 @@ class robot_ur_rtde(robot):
                 self.Load.COM = COM
         self.rtde_c.setPayload(self.Load.mass, self.Load.COM)
 
-    def IKin(self, x: Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType, QuaternionType, ArrayLike], q0: JointConfigurationType, task_space: Optional[str] = None, **kwargs: Any) -> Tuple[JointConfigurationType, int]:
+    def IKin(
+        self,
+        x: Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType, QuaternionType, ArrayLike],
+        q0: Optional[JointConfigurationType] = None,
+        task_space: Optional[str] = None,
+        max_position_error: Optional[float] = None,
+        max_orientation_error: Optional[float] = None,
+        **kwargs: Any,
+    ) -> Tuple[JointConfigurationType, int]:
         """
         Compute inverse kinematics to obtain joint positions for a desired pose.
 
@@ -1547,16 +1584,18 @@ class robot_ur_rtde(robot):
         x : Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType, QuaternionType, ArrayLike]
             Desired TCP pose. Can be a 4×4 transformation matrix, position/orientation
             vector (size 6 or 7), or other format supported by `x2x`.
-        q0 : JointConfigurationType
-            Joint position reference (starting estimate). The solution closest to this
-            is preferred.
+        q0 : JointConfigurationType, optional
+            Joint position reference. The current joint position is used when omitted.
         task_space : str, optional
             Coordinate system interpretation for `x`. Supported:
             ``"World"``, ``"Robot"``, ``"Object"``.
             If ``None``, uses the robot's default task space.
+        max_position_error : float, optional
+            Maximum permitted Cartesian position error passed to RTDE.
+        max_orientation_error : float, optional
+            Maximum permitted orientation error passed to RTDE.
         **kwargs : dict, optional
-            Additional IK solver arguments (such as `max_position_error`,
-            `max_orientation_error`), if supported by the RTDE implementation.
+            Additional keyword arguments forwarded to the RTDE IK implementation.
 
         Returns
         -------
@@ -1583,6 +1622,8 @@ class robot_ur_rtde(robot):
             task_space = self._default.TaskSpace
 
         rx = x2x(x)
+        if q0 is None:
+            q0 = self._actual.q
         q0 = self.jointvar(q0)
 
         if check_option(task_space, "World"):
@@ -1595,7 +1636,15 @@ class robot_ur_rtde(robot):
         else:
             raise ValueError(f"Task space '{task_space}' not supported")
 
-        _q = rbs_type(self.rtde_c.getInverseKinematics(x2pa(rx), q0))
+        ik_args = [x2pa(rx), q0]
+        if max_position_error is not None or max_orientation_error is not None:
+            ik_args.extend(
+                (
+                    1e-10 if max_position_error is None else max_position_error,
+                    1e-10 if max_orientation_error is None else max_orientation_error,
+                )
+            )
+        _q = rbs_type(self.rtde_c.getInverseKinematics(*ik_args, **kwargs))
         if _q.shape[0] == 6:
             return _q, 0
         else:

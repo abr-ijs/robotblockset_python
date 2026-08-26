@@ -89,19 +89,19 @@ class Camera(abc.ABC, rbs_object):
         """
         self.Robot = None
 
-    def GetAttachedRobot(self) -> Tuple[Optional["robot"], str]:
+    def GetAttachedRobot(self) -> Optional["robot"]:
         """
         Get the robot to which the sensor is attached.
 
         Returns
         -------
-        Tuple[Optional[robot], str]
-            The robot object and its name, or (None, "None") if the sensor is not attached to a robot.
+        Optional[robot]
+            The attached robot instance, or ``None``.
         """
         if self.Robot is None:
-            return None, "None"
+            return None
         else:
-            return self.Robot, self.Robot.Name
+            return self.Robot
 
     @abc.abstractmethod
     def intrinsics_matrix(self) -> CameraIntrinsicsMatrixType:

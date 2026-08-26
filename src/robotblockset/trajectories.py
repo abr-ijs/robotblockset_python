@@ -1,20 +1,20 @@
 """Trajectory generation and interpolation utilities.
 
-This module provides a collection of functions to generate, interpolate, and process different types of trajectories for robotic or
-path planning systems. The main functionalities include creating Cartesian and joint space trajectories, performing interpolation on
-spatial poses (SE3), computing velocities and accelerations, and generating auxiliary points on paths. It supports various interpolation
+This module provides functions for generating, interpolating, and processing different types of trajectories for robotics and
+path-planning systems. Its main capabilities include creating Cartesian and joint-space trajectories, interpolating
+spatial poses (SE(3)), computing velocities and accelerations, and generating auxiliary points along paths. It supports
 methods such as linear, cubic splines, and radial basis functions (RBF), along with rotation interpolation (SLERP) for quaternion-based
 orientations.
 
-Trajectory Types:
+Trajectory types:
 -----------------
-- **Cartesian trajectory**: Includes both position and orientation (quaternion), used for path planning in Cartesian space.
-- **Joint space trajectory**: Describes movements in a robot's joint space, typically used for articulated robot arm movements.
-- **Spline trajectory**: Smoothing or interpolation between points using cubic splines or other methods to ensure smooth transitions.
-- **RBF-based trajectory**: Trajectories that are generated using Radial Basis Function interpolation, useful for more complex path generation.
+- **Cartesian trajectory**: Includes both position and orientation (quaternion) for path planning in Cartesian space.
+- **Joint-space trajectory**: Describes motion in a robot's joint space, typically for articulated robot arms.
+- **Spline trajectory**: Smooths or interpolates between points using cubic splines or related methods.
+- **RBF-based trajectory**: Uses radial basis function interpolation to generate more complex paths.
 
-The module is designed to be flexible and easily adaptable for various robotic applications, path planners, and trajectory optimization tasks.
-It can handle 2D and 3D space and supports various interpolation techniques to meet different planning requirements.
+The module is designed for a range of robotics applications, path planners, and trajectory-optimization tasks.
+It supports 2D and 3D spaces and provides several interpolation techniques for different planning requirements.
 
 Copyright (c) 2024- Jozef Stefan Institute
 
@@ -22,20 +22,22 @@ Authors: Leon Zlajpah.
 """
 
 import math
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple, Union, Any
 
 import numpy as np
 import scipy.interpolate as spi
 
 from copy import copy
-from ruckig import InputParameter, OutputParameter, Result, Trajectory, Ruckig
+try:
+    from ruckig import InputParameter, OutputParameter, Result, Trajectory, Ruckig
+except Exception as e:
+    raise ModuleNotFoundError(f"{e}\nRuckig module matplotlib not installed. \nYou can install it through pip:\n   pip install ruckig") from None
 
 try:
     import matplotlib.pyplot as plt
     from robotblockset.graphics import plotcpath
-except Exception:
-    plt = None
-    print("Warning: matplotlib.pyplot could not be imported. Graphics related functions will not work!")
+except Exception as e:
+    raise ModuleNotFoundError(f"{e}\nPython module matplotlib not installed. \nYou can install it through pip:\n   pip install matplotlib") from None
 
 from robotblockset.tools import check_option, gradientCartesianPath, gradientPath, ismatrix, ismatrixarray, isscalar, isvector, normalize, vector
 from robotblockset.transformations import ang4v, prpy2x, qerr, qexp, qinv, qlog, qmtimes, q2r, r2q, rbs_type, t2x, uniqueCartesianPath, x2t, xerr, xnormalize, rot_v, qnormalize
@@ -66,9 +68,9 @@ _eps = 100 * np.finfo(np.float64).eps
 
 def arc(p0: Vector3DType, p1: Vector3DType, pC: Vector3DType, s: float, short: bool = True) -> Vector3DArrayType:
     """
-    Generates points on an arc defined by two points and a center point.
+    Generate points on an arc defined by two endpoints and a center point.
 
-    The arc is centered at `pC`, starting at point `p0` and ending at point `p1`.
+    The arc is centered at `pC`, starts at `p0`, and ends at `p1`.
     If the distances from `pC` to `p0` and `p1` are not equal, `pC` is projected to a point
     on the midline between `p0` and `p1`.
 
@@ -84,19 +86,19 @@ def arc(p0: Vector3DType, p1: Vector3DType, pC: Vector3DType, s: float, short: b
     pC : Vector3DType
         Center point of the arc (3,)
     s : float
-        Normalized arc distance in the range [0..1]
+        Normalized arc distance in the range [0, 1].
     short : bool, optional
-        If `True`, the shortest rotation is used (default is `True`)
+        If `True`, use the shortest rotation. The default is `True`.
 
     Returns
     -------
     Vector3DType
-        Points on the arc (3,) or (n, 3)
+        Point or points on the arc, with shape (3,) or (n, 3).
 
     Raises
     ------
     ValueError
-        If the points are not distinct or collinear.
+        If the points are not distinct or are collinear.
     """
     p0 = vector(p0, dim=3)
     p1 = vector(p1, dim=3)
@@ -136,9 +138,9 @@ def arc(p0: Vector3DType, p1: Vector3DType, pC: Vector3DType, s: float, short: b
 
 def carctraj(x0: Pose3DType, x1: Pose3DType, pC: Vector3DType, t: TimesType, traj: str = "Poly", short: bool = True) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
     """
-    Generates a Cartesian trajectory on an arc from `x0` to `x1`, with the arc defined by the initial and final poses and an arc center.
+    Generate a Cartesian trajectory along an arc from `x0` to `x1`.
 
-    The arc is parameterized by time `t`, and the trajectory type (`poly`, `trap`, or `line`) determines the interpolation method.
+    The arc is parameterized by time `t`, and the trajectory type (`Poly`, `Trap`, or `Line`) determines the interpolation method.
     The trajectory considers the shortest rotation if `short` is `True`.
 
     Parameters
@@ -176,7 +178,7 @@ def carctraj(x0: Pose3DType, x1: Pose3DType, pC: Vector3DType, t: TimesType, tra
     x1 = vector(x1, dim=7)
     pC = vector(pC, dim=3)
 
-    # If the last time value is negative, adjust the trajectory time
+    # A negative final time selects the long arc
     if t[-1] < 0:
         t = np.abs(t)
         short = False  # Use the long path if the time is negative
@@ -194,7 +196,7 @@ def carctraj(x0: Pose3DType, x1: Pose3DType, pC: Vector3DType, t: TimesType, tra
     return xt, xdt, xddt
 
 
-def jline(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, **kwargs) -> Tuple[JointPathType, JointPathType, JointPathType]:
+def jline(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, **kwargs: Any) -> Tuple[JointPathType, JointPathType, JointPathType]:
     """
     Generates a trajectory from joint position `q0` to `q1` with constant velocity.
 
@@ -228,7 +230,7 @@ def jline(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
     TypeError
         If the input vectors `q0` and `q1` do not have the same size.
     """
-    # Convert input arguments to appropriate format
+    # Convert input arguments to the appropriate formats
     q0 = vector(q0)
     m = q0.shape[0]
     q1 = vector(q1, dim=m)
@@ -262,7 +264,7 @@ def jline(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
         raise TypeError("Input vectors must be of the same size")
 
 
-def jtrap(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, ta: float = 0.1, **kwargs) -> Tuple[JointPathType, JointPathType, JointPathType]:
+def jtrap(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, ta: float = 0.1, **kwargs: Any) -> Tuple[JointPathType, JointPathType, JointPathType]:
     """
     Generates a trajectory from `q0` to `q1` using trapezoidal velocity profile.
 
@@ -300,7 +302,7 @@ def jtrap(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
     TypeError
         If the input vectors `q0` and `q1` do not have the same size.
     """
-    # Convert inputs to proper vector format
+    # Convert inputs to the appropriate vector formats
     q0 = vector(q0)
     m = q0.shape[0]
     q1 = vector(q1, dim=m)
@@ -334,8 +336,8 @@ def jtrap(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
         # Calculate the joint positions, velocities, and accelerations
         if q0.size == 1:  # Scalar case (single joint)
             qt = q0 + (q1 - q0) * st
-            qdt = q0 + (q1 - q0) * vt
-            qddt = q0 + (q1 - q0) * at
+            qdt = (q1 - q0) * vt
+            qddt = (q1 - q0) * at
         else:  # Vectorized case (multiple joints)
             qt = q0 + np.einsum("i,j->ji", q1 - q0, st)
             qdt = np.einsum("i,j->ji", q1 - q0, vt)
@@ -351,8 +353,8 @@ def jpoly(
     q0: JointConfigurationType,
     q1: JointConfigurationType,
     t: TimesType,
-    qd0: Optional[JointConfigurationType] = None,
-    qd1: Optional[JointConfigurationType] = None,
+    v0: Optional[JointConfigurationType] = None,
+    v1: Optional[JointConfigurationType] = None,
     **kwargs,
 ) -> Tuple[JointPathType, JointPathType, JointPathType]:
     """
@@ -361,7 +363,7 @@ def jpoly(
     This function computes a smooth trajectory from an initial joint position `q0` to a final joint
     position `q1` using a 5th order polynomial. The polynomial is determined such that the joint
     positions, velocities, and accelerations are continuous and smooth. Optional initial and final
-    joint velocities (`qd0` and `qd1`) can be provided to control the velocity at the start and end.
+    joint velocities (`v0` and `v1`) can be provided to control the velocity at the start and end.
 
     Parameters
     ----------
@@ -371,9 +373,9 @@ def jpoly(
         Final joint positions (n,). The number of elements corresponds to the number of joints.
     t : TimesType
         Time array (nsamp,) for the trajectory evaluation.
-    qd0 : JointConfigurationType, optional
+    v0 : JointConfigurationType, optional
         Initial joint velocities (n,). Defaults to zero if not provided.
-    qd1 : JointConfigurationType, optional
+    v1 : JointConfigurationType, optional
         Final joint velocities (n,). Defaults to zero if not provided.
 
     Returns
@@ -389,7 +391,7 @@ def jpoly(
     Raises
     ------
     TypeError
-        If the input vectors `q0`, `q1`, `qd0`, and `qd1` do not have the same size.
+        If the input vectors `q0`, `q1`, `v0`, and `v1` do not have the same size.
     ValueError
         If the trajectory time values are non-positive or incorrect.
     """
@@ -397,24 +399,25 @@ def jpoly(
     m = q0.shape[0]
     q1 = vector(q1, dim=m)
     t = vector(t)
-    if qd0 is None:
-        qd0 = np.zeros(q0.shape)
+    if v0 is None:
+        v0 = np.zeros(q0.shape)
     else:
-        qd0 = vector(qd0, dim=m)
-    if qd1 is None:
-        qd1 = np.zeros(q0.shape)
+        v0 = vector(v0, dim=m)
+    if v1 is None:
+        v1 = np.zeros(q0.shape)
     else:
-        qd1 = vector(qd1, dim=m)
-    if q0.size == q1.size and qd0.size == q0.size and qd1.size == q1.size:
+        v1 = vector(v1, dim=m)
+    if q0.size == q1.size and v0.size == q0.size and v1.size == q1.size:
+        t = t - t[0]
         tmax = max(t)
         if tmax <= 0:
             raise ValueError("Incorrect trajectory time values")
         t = np.copy(vector(t).T) / tmax
 
-        A = 6 * (q1 - q0) - 3 * (qd1 + qd0) * tmax
-        B = -15 * (q1 - q0) + (8 * qd0 + 7 * qd1) * tmax
-        C = 10 * (q1 - q0) - (6 * qd0 + 4 * qd1) * tmax
-        E = qd0 * tmax
+        A = 6 * (q1 - q0) - 3 * (v1 + v0) * tmax
+        B = -15 * (q1 - q0) + (8 * v0 + 7 * v1) * tmax
+        C = 10 * (q1 - q0) - (6 * v0 + 4 * v1) * tmax
+        E = v0 * tmax
         F = q0
 
         tt = np.array([t**5, t**4, t**3, t**2, t, np.ones(t.shape)])
@@ -438,6 +441,8 @@ def jjerk(
     t: TimesType,
     qd0: Optional[JointConfigurationType] = None,
     qd1: Optional[JointConfigurationType] = None,
+    qdd0: Optional[JointConfigurationType] = None,
+    qdd1: Optional[JointConfigurationType] = None,
     qd_max: Optional[JointConfigurationType] = None,
     qd_min: Optional[JointConfigurationType] = None,
     qdd_max: Optional[JointConfigurationType] = None,
@@ -447,12 +452,12 @@ def jjerk(
     **kwargs,
 ) -> Tuple[JointPathType, JointPathType, JointPathType]:
     """
-    Generates a trajectory from `q0` to `q1` using a limited jerk profile (Ruckig: Jerk-Limited Trajectory Generation).
+    Generate a trajectory from `q0` to `q1` using a jerk-limited profile.
 
     This function computes a smooth trajectory from an initial joint position `q0` to a final joint
-    position `q1` using a limited jerk profile. The profile is determined such that the joint
+    position `q1` using a jerk-limited profile generated by Ruckig. The profile ensures that the joint
     positions, velocities, and accelerations are continuous and smooth. Optional initial and final
-    joint velocities (`qd0` and `qd1`) can be provided to control the velocity at the start and end.
+    joint velocities (`v0` and `v1`) can be provided to control the velocity at the start and end.
 
     Parameters
     ----------
@@ -462,10 +467,14 @@ def jjerk(
         Final joint positions (n,). The number of elements corresponds to the number of joints.
     t : TimesType
         Time array (nsamp,) for the trajectory evaluation.
-    qd0 : JointConfigurationType, optional
+    v0 : JointConfigurationType, optional
         Initial joint velocities (n,). Defaults to zero if not provided.
-    qd1 : JointConfigurationType, optional
+    v1 : JointConfigurationType, optional
         Final joint velocities (n,). Defaults to zero if not provided.
+    a0 : JointConfigurationType, optional
+        Initial joint accelerations (n,). Defaults to zero if not provided.
+    a1 : JointConfigurationType, optional
+        Final joint accelerations (n,). Defaults to zero if not provided.
     qd_max : JointConfigurationType, optional
         Maximum joint velocities (n,). Defaults to 1 if not provided.
     qd_min : JointConfigurationType, optional
@@ -475,7 +484,7 @@ def jjerk(
     jerk_max : JointConfigurationType, optional
         Maximum joint jerks (n,). Defaults to 10 if not provided.
     resample : bool, optional
-        Whether to resample the trajectory due to longer duration. Defaults to True.
+        Whether to resample when the generated trajectory exceeds the requested duration. The default is `True`.
 
     Returns
     -------
@@ -490,8 +499,8 @@ def jjerk(
     Raises
     ------
     TypeError
-        If the input vectors `q0`, `q1`, `qd0`, and `qd1` do not have the same size.
-    ValueError
+        If the input vectors `q0`, `q1`, `v0`, and `v1` do not have the same size.
+    VadlueError
         If the trajectory time values are non-positive or incorrect.
     """
     q0 = vector(q0)
@@ -506,6 +515,15 @@ def jjerk(
         qd1 = np.zeros(m)
     else:
         qd1 = vector(qd1, dim=m)
+    if qdd0 is None:
+        qdd0 = np.zeros(m)
+    else:
+        qdd0 = vector(qdd0, dim=m)
+    if qdd1 is None:
+        qdd1 = np.zeros(m)
+    else:
+        qdd1 = vector(qdd1, dim=m)
+
     if qd_max is None:
         qd_max = np.ones(m) * 2
     elif isinstance(qd_max, (int, float)):
@@ -525,6 +543,7 @@ def jjerk(
     else:
         jerk_max = vector(jerk_max, dim=m)
     if q0.size == q1.size and qd0.size == q0.size and qd1.size == q1.size:
+        t = t - t[0]
         tmax = max(t)
         dt = t[1] - t[0]
         if tmax <= 0:
@@ -537,12 +556,12 @@ def jjerk(
         # Set input parameters
         inp.current_position = q0.tolist()
         inp.current_velocity = qd0.tolist()
-        inp.current_acceleration = np.zeros(m)
+        inp.current_acceleration = qdd0.tolist()
         inp.minimum_duration = tmax
 
         inp.target_position = q1.tolist()
         inp.target_velocity = qd1.tolist()
-        inp.target_acceleration = np.zeros(m)
+        inp.target_acceleration = qdd1.tolist()
 
         inp.max_velocity = qd_max
         inp.max_acceleration = qdd_max
@@ -586,7 +605,7 @@ def jjerk(
         raise TypeError("Input vecotrs must be same size")
 
 
-def jtraj(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, traj: str = "Poly", qd0: Optional[JointConfigurationType] = None, qd1: Optional[JointConfigurationType] = None, **kwargs) -> Tuple[JointPathType, JointPathType, JointPathType]:
+def jtraj(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, traj: str = "Poly", v0: Optional[JointConfigurationType] = None, v1: Optional[JointConfigurationType] = None, **kwargs: Any) -> Tuple[JointPathType, JointPathType, JointPathType]:
     """
     Generate a trajectory from initial joint positions `q0` to final joint positions `q1` over time `t`.
 
@@ -599,16 +618,16 @@ def jtraj(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
     t : TimesType
         Time array (nsamp,) for the trajectory evaluation.
     traj : str, optional
-        Trajectory type. Possible values are:
-        - 'poly': Polynomial trajectory.
-        - 'jerk': Jerk-limited trajectory using Ruckig.
-        - 'trap': Trapezoidal trajectory.
-        - 'line': Linear trajectory.
-        By default, 'poly'.
-    qd0 : JointConfigurationType, optional
-        Initial joint velocities (n,). Required for 'trap' and 'poly' types with velocity constraints.
-    qd1 : JointConfigurationType, optional
-        Final joint velocities (n,). Required for 'trap' and 'poly' types with velocity constraints.
+        Trajectory type. Supported values are:
+        - `"Poly"`: Polynomial trajectory.
+        - `"Jerk"`: Jerk-limited trajectory generated by Ruckig.
+        - `"Trap"`: Trapezoidal trajectory.
+        - `"Line"`: Linear trajectory.
+        The default is `"Poly"`.
+    v0 : JointConfigurationType, optional
+        Initial joint velocities (n,). Used by trajectory types that support boundary velocities.
+    v1 : JointConfigurationType, optional
+        Final joint velocities (n,). Used by trajectory types that support boundary velocities.
     **kwargs : dict, optional
 
     Returns
@@ -639,10 +658,10 @@ def jtraj(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
         _traj = jjerk
     else:
         raise ValueError(f"Trajectory type {traj} not supported")
-    return _traj(q0, q1, t, **kwargs)
+    return _traj(q0, q1, t, v0=v0, v1=v1, **kwargs)
 
 
-def cline(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kwargs) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
+def cline(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kwargs: Any) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
     """
     Generate a Cartesian trajectory from `x0` to `x1` with constant velocity.
 
@@ -690,7 +709,7 @@ def cline(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kw
     return xt, xdt, xddt
 
 
-def ctrap(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kwargs) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
+def ctrap(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kwargs: Any) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
     """
     Generate a Cartesian trajectory from `x0` to `x1` with trapezoidal velocity profile.
 
@@ -738,7 +757,7 @@ def ctrap(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kw
     return xt, xdt, xddt
 
 
-def cpoly(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kwargs) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
+def cpoly(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kwargs: Any) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
     """
     Generate a Cartesian trajectory from `x0` to `x1` using a 5th order polynomial.
 
@@ -790,6 +809,10 @@ def cjerk(
     x0: Pose3DType,
     x1: Pose3DType,
     t: TimesType,
+    v0: Velocity3DType = None,
+    v1: Velocity3DType = None,
+    a0: Velocity3DType = None,
+    a1: Velocity3DType = None,
     short: bool = True,
     v_max: Optional[Velocity3DType] = None,
     v_min: Optional[Velocity3DType] = None,
@@ -800,18 +823,17 @@ def cjerk(
     **kwargs,
 ) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
     """
-    Generate a Cartesian trajectory from `x0` to `x1` using a limited jerk profile
-    (Ruckig: Jerk-Limited Trajectory Generation).
+    Generate a Cartesian trajectory from `x0` to `x1` using a jerk-limited profile.
 
     This function generates a trajectory between the initial Cartesian pose `x0`
-    and the final Cartesian pose `x1`, using a limited jerk profile. Ruckig treats
+    and the final Cartesian pose `x1` using a jerk-limited profile. Ruckig treats
     every DOF as an independent scalar trajectory. That is problematic because
-    quaternions must satisfy unit norm constraint. Therefore, we generate a scalar
+    quaternions must satisfy the unit-norm constraint. Therefore, the function generates a scalar
     trajectory:
 
             s(t) ∈ [0,1]
 
-    and apply Ruckig trajectory generation to it.
+    and applies Ruckig trajectory generation to it.
 
     The poses are defined by both position and quaternion. Optionally, the shortest
     rotation can be chosen between the two poses.
@@ -827,21 +849,32 @@ def cjerk(
         representing the final pose.
     t : TimesType
         Time array (nsamp,) for the trajectory evaluation.
+    v0 : Velocity3DType, Optional
+        Initial Cartesian velocity (6,).
+    v1 : Velocity3DType
+        Final Cartesian velocity (6,).
+    a0 : Velocity3DType
+        Initial Cartesian acceleration (6,).
+    a1 : Velocity3DType
+        Final Cartesian acceleration (6,).
     short : bool, optional
         If True (default), the shortest rotation is taken between the initial and
         final orientations. If False, the long path is taken.
     v_max : Velocity3DType, optional
-        Maximum Cartesian velocities (6,). If not provided, defaults are used.
+        Maximum Cartesian velocities. A scalar or six-element vector can be provided;
+        if not provided, defaults are used.
     v_min : Velocity3DType, optional
-        Minimum Cartesian velocities (6,). If not provided, defaults are used.
+        Minimum Cartesian velocities (6,). If not provided, no minimum velocity limit is used.
     a_max : Acceleration3DType, optional
-        Maximum Cartesian accelerations (6,). If not provided, defaults are used.
+        Maximum Cartesian accelerations. A scalar or six-element vector can be provided;
+        if not provided, defaults are used.
     a_min : Acceleration3DType, optional
-        Minimum Cartesian accelerations (6,). If not provided, defaults are used.
+        Minimum Cartesian accelerations (6,). If not provided, no minimum acceleration limit is used.
     jerk_max : Acceleration3DType, optional
-        Maximum Cartesian jerk (6,). If not provided, defaults are used.
+        Maximum Cartesian jerk. A scalar or six-element vector can be provided;
+        if not provided, defaults are used.
     resample : bool, optional
-        Whether to resample the trajectory due to longer duration. Defaults to True.
+        Whether to resample when the generated trajectory exceeds the requested duration. The default is `True`.
 
     Returns
     -------
@@ -860,66 +893,47 @@ def cjerk(
     """
     x0 = vector(x0, dim=7)
     x1 = vector(x1, dim=7)
-    tmax = max(t)
-    dt = t[1] - t[0]
-    if tmax <= 0:
+    t = vector(t)
+    t = t - t[0]
+    if t.size < 2 or t[-1] <= 0:
         raise ValueError("Incorrect trajectory time values")
 
-    dx = xerr(x0, x1)
-    dist = np.linalg.norm(dx[:3])
-    ang = np.linalg.norm(dx[3:])
+    v0 = np.zeros(6) if v0 is None else vector(v0, dim=6)
+    v1 = np.zeros(6) if v1 is None else vector(v1, dim=6)
+    a0 = np.zeros(6) if a0 is None else vector(a0, dim=6)
+    a1 = np.zeros(6) if a1 is None else vector(a1, dim=6)
+
+    # Use a 6D local SE(3) coordinate: position plus rotation vector.
+    x_start = np.hstack((x0[:3], np.zeros(3)))
+    x_delta = xerr(x1, x0)
     if not short:
-        ang = 2 * np.pi - ang
-        dx[3:] = 2 * np.pi - dx[3:]
-    dx = np.clip(np.abs(dx), _eps, np.inf)
+        angle = np.linalg.norm(x_delta[3:])
+        if angle > _eps:
+            axis = x_delta[3:] / angle
+            x_delta[3:] = axis * (2 * np.pi - angle)
 
-    if v_max is None:
-        v_max = np.ones(6) * 2
-    elif isinstance(v_max, (int, float)):
-        v_max = np.ones(6) * v_max
-    else:
-        v_max = vector(v_max, dim=6)
-    # max_velocity = [np.min(np.concatenate((v_max[:3] / dist, v_max[3:] / ang)))]
-    max_velocity = [np.min(v_max / np.abs(dx))]
+    position, velocity, acceleration = jjerk(
+        x_start,
+        x_start + x_delta,
+        t,
+        qd0=v0,
+        qd1=v1,
+        qdd0=a0,
+        qdd1=a1,
+        qd_max=v_max,
+        qd_min=v_min,
+        qdd_max=a_max,
+        qdd_min=a_min,
+        jerk_max=jerk_max,
+        resample=resample,
+    )
 
-    if a_max is None:
-        a_max = np.ones(6) * 10
-    elif isinstance(a_max, (int, float)):
-        a_max = np.ones(6) * a_max
-    else:
-        a_max = vector(a_max, dim=6)
-    # max_acceleration = [np.min(np.concatenate((a_max[:3] / dist, a_max[3:] / ang)))]
-    max_acceleration = [np.min(a_max / np.abs(dx))]
-
-    if jerk_max is None:
-        jerk_max = np.ones(6) * 100
-    elif isinstance(jerk_max, (int, float)):
-        jerk_max = np.ones(6) * jerk_max
-    else:
-        jerk_max = vector(jerk_max, dim=6)
-    # max_jerk = [np.min(np.concatenate((jerk_max[:3] / dist, jerk_max[3:] / ang)))]
-    max_jerk = [np.min(jerk_max / np.abs(dx))]
-
-    min_velocity = None
-    min_acceleration = None
-    if v_min is not None:
-        v_min = vector(v_min, dim=6)
-        # min_velocity = [np.min(np.concatenate((v_min[:3] / dist, v_min[3:] / ang)))]
-        min_velocity = [np.min(v_min / np.abs(dx))]
-    if a_min is not None:
-        a_min = vector(a_min, dim=6)
-        # min_acceleration = [np.min(np.concatenate((a_min[:3] / dist, a_min[3:] / ang)))]
-        min_acceleration = [np.min(a_min / np.abs(dx))]
-
-    s, sd, sdd = jjerk(0, 1, t, qd_max=max_velocity, qd_min=min_velocity, qdd_max=max_acceleration, qdd_min=min_acceleration, jerk_max=max_jerk, resample=resample)
-    t = np.arange(s.shape[0]) * dt
-    xt = xinterp(x0, x1, s, short=short)
-    xdt = gradientCartesianPath(xt, t)
-    xddt = gradientPath(xdt, t)
-    return xt, xdt, xddt
+    rotation = np.asarray([rot_v(value[3:], out="R") @ q2r(x0[3:]) for value in position])
+    xt = np.hstack((position[:, :3], r2q(rotation)))
+    return xt, velocity, acceleration
 
 
-def ctraj(x0: Pose3DType, x1: Pose3DType, t: TimesType, traj: str = "Poly", short: bool = True, **kwargs) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
+def ctraj(x0: Pose3DType, x1: Pose3DType, t: TimesType, traj: str = "Poly", short: bool = True, **kwargs: Any) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
     """
     Generate a Cartesian trajectory from `x0` to `x1` based on the specified trajectory type.
 
@@ -965,6 +979,7 @@ def ctraj(x0: Pose3DType, x1: Pose3DType, t: TimesType, traj: str = "Poly", shor
     """
     x0 = vector(x0, dim=7)
     x1 = vector(x1, dim=7)
+    t = np.array(t)
     if check_option(traj, "Poly"):
         _traj = cpoly
     elif check_option(traj, "Trap"):
@@ -975,31 +990,37 @@ def ctraj(x0: Pose3DType, x1: Pose3DType, t: TimesType, traj: str = "Poly", shor
         _traj = cjerk
     else:
         raise ValueError(f"Trajectory type {traj} not supported")
-    return _traj(x0, x1, t, short=short, **kwargs)
+    xt, xdt, xddt = _traj(x0, x1, t, short=short, **kwargs)
+    # n = xt.shape[0]
+    # if n != t.shape[0]:
+        # print(f"Trajectory duration is longer ({n * (t[1] - t[0])}s) than specified ({t[-1]})")
+        # _t = np.arange(xt.shape[0]) * (t[1] - t[0])
+        # xt = interpCartesianPath(_t, xt, t)
+        # xdt = interpPath(_t, xdt, t)
+        # xddt = interpPath(_t, xddt, t)
+    return xt, xdt, xddt
 
 
 def interp(y1: ArrayLike, y2: ArrayLike, s: ArrayLike) -> np.ndarray:
     """
-    Perform multidimensional linear interpolation between two sets of data points.
+    Perform multidimensional linear interpolation between two values or vectors.
 
-    This function linearly interpolates between two sets of data points `y1` and `y2`
-    for a set of query points `s`. The interpolation is performed element-wise.
+    This function linearly interpolates from `y1` to `y2` at the normalized
+    interpolation parameters `s`. Interpolation is performed element-wise.
 
     Parameters
     ----------
     y1 : ArrayLike
-        Initial data points (n,). A 1-dimensional array of floats representing the initial data points.
+        Initial value or vector (n,).
     y2 : ArrayLike
-        Final data points (n,). A 1-dimensional array of floats representing the final data points.
+        Final value or vector (n,).
     s : ArrayLike
-        Query data points (ns,). A 1-dimensional array of floats representing the query points at which
-        the interpolation is to be evaluated.
+        Normalized interpolation parameters (ns,).
 
     Returns
     -------
     np.ndarray
-        Interpolated data points (ns, n). A 2-dimensional array of floats containing the interpolated
-        data points for each query in `s`.
+        Interpolated values with shape (ns, n), or (ns,) for scalar endpoints.
 
     Raises
     ------
@@ -1320,8 +1341,8 @@ def xinterp(x1: Pose3DType, x2: Pose3DType, s: ArrayLike, short: bool = True) ->
     Linear interpolation of spatial poses (SE3).
 
     This function interpolates between two spatial poses `x1` and `x2` using linear interpolation (LERP) for the positions
-    and spherical linear interpolation (SLERP) for the rotations. Spatial poses are represented as arrays of 3 positions and
-    4 quaternion elements (position + orientation).
+    and spherical linear interpolation (SLERP) for the rotations. Spatial poses contain three position coordinates
+    and four quaternion components.
 
     Parameters
     ----------
@@ -1405,21 +1426,21 @@ def tinterp(T1: HomogeneousMatrixType, T2: HomogeneousMatrixType, s: ArrayLike, 
 
 def xarcinterp(x1: Pose3DType, x2: Pose3DType, pC: Vector3DType, s: ArrayLike, short: bool = True) -> Poses3DType:
     """
-    Linear interpolation of spatial poses (SE3) along an arc.
+    Interpolate spatial poses (SE(3)) along an arc.
 
-    This function interpolates between two spatial poses `x1` and `x2` along an arc with a given center point `pC`.
-    The positions are interpolated along the arc using LERP (Linear Interpolation), and the rotations are interpolated using SLERP (Spherical Linear Interpolation) for quaternions.
+    This function interpolates between spatial poses `x1` and `x2` along an arc centered at `pC`.
+    Positions follow the circular arc, while orientations use spherical linear interpolation (SLERP).
 
     Parameters
     ----------
     x1 : Pose3DType
-        Initial Cartesian pose represented as an array of 7 elements (3 positions and 4 quaternion elements).
+        Initial Cartesian pose represented by three position coordinates and four quaternion components.
     x2 : Pose3DType
-        Final Cartesian pose represented as an array of 7 elements (3 positions and 4 quaternion elements).
+        Final Cartesian pose represented by three position coordinates and four quaternion components.
     pC : Vector3DType
         Arc center position, an array of 3 elements representing the center of the arc.
     s : ArrayLike
-        Query data points (s,). These values range from 0 to 1 and define the interpolation progression between `x1` and `x2`.
+        Interpolation parameters (n,). Values from 0 to 1 define the progression from `x1` to `x2`.
     short : bool, optional
         If True (default), the shortest rotation path will be chosen for SLERP. If False, the longer path is used.
 
@@ -1430,7 +1451,7 @@ def xarcinterp(x1: Pose3DType, x2: Pose3DType, pC: Vector3DType, s: ArrayLike, s
 
     Notes
     -----
-    - The translation part of the transformation is interpolated along the arc using LERP.
+    - The translation follows the circular arc.
     - The rotation part of the transformation is interpolated using SLERP for quaternions.
     - The resulting interpolated poses combine the interpolated translations and rotations for each query point `s`.
 
@@ -1457,17 +1478,17 @@ def interp1(s: ArrayLike, y: ArrayLike, si: ArrayLike) -> np.ndarray:
     """
     Wrapper for SciPy's `interp1d` function to perform 1D interpolation.
 
-    This function interpolates data points `y` at query points `s` and returns
-    the interpolated values at new query points `si`.
+    This function interpolates values `y`, sampled at coordinates `s`, at the
+    query coordinates `si`.
 
     Parameters
     ----------
     s : ArrayLike
-        for which the values in `y` are provided.
+        Sample coordinates corresponding to the values in `y`.
     y : ArrayLike
-        to the query points `s`.
+        Values sampled at `s`.
     si : ArrayLike
-        the new x-coordinates where you want to interpolate the corresponding values.
+        Query coordinates at which to evaluate the interpolation.
 
     Returns
     -------
@@ -1611,17 +1632,16 @@ def interpCartesianPath(s: ArrayLike, path: Poses3DType, squery: ArrayLike, shor
 
 def pathauxpoints(pnt: ArrayLike, auxpoints: str = "absolute", auxdistance: ArrayLike = [0.1, 0.1], viapoints: bool = False) -> np.ndarray:
     """
-    Generates auxiliary points for path points.
+    Generate auxiliary points for a path.
 
-    This function generates additional points along a path for refinement. The auxiliary points can be created
-    using either absolute or relative distances from the original path points. If specified, the function can
-    also generate viapoints for more detailed path representation.
+    This function generates additional points along a path for refinement. It can place auxiliary points
+    at absolute or relative distances from the original waypoints and optionally retain the intermediate
+    via points.
 
     Parameters
     ----------
     pnt : ArrayLike
-        Waypoints for the path, which can be of shape (n, 3), (n, 7), or (n, 6). Each row represents a point in 3D,
-        Cartesian coordinates (position and orientation as quaternion), or other representations of poses.
+        Path waypoints with shape (n, 3), (n, 6), or (n, 7). Each row represents a 3D point or a Cartesian pose.
 
     auxpoints : str, optional
         Auxiliary points generation method. Options are:
@@ -1630,11 +1650,11 @@ def pathauxpoints(pnt: ArrayLike, auxpoints: str = "absolute", auxdistance: Arra
             - "none" (default): No auxiliary points are added.
 
     auxdistance : ArrayLike, optional
-        The distance of auxiliary points, default is [0.1, 0.1], where the first value is for position and
-        the second value is for orientation (if applicable).
+        Distances used to place auxiliary points. The default is [0.1, 0.1], where the first value applies
+        to position and the second to orientation, when applicable.
 
     viapoints : bool, optional
-        Whether to include viapoints when generating auxiliary points, by default False.
+        Whether to retain via points when generating auxiliary points. The default is `False`.
 
     Returns
     -------
@@ -1651,7 +1671,7 @@ def pathauxpoints(pnt: ArrayLike, auxpoints: str = "absolute", auxdistance: Arra
     -----
     - The function supports both 3D paths and Cartesian paths with orientations (7D).
     - Auxiliary points can be generated based on the specified distance and method.
-    - The function can include viapoints to ensure finer control of the path.
+    - The function can retain via points to provide finer control of the path.
     """
     if auxpoints not in ["absolute", "relative", "none"]:
         raise ValueError("Invalid selection of auxilary points")
@@ -1737,9 +1757,9 @@ def pathauxpoints(pnt: ArrayLike, auxpoints: str = "absolute", auxdistance: Arra
     return auxpnt
 
 
-def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: float = 0.02, n_points: int = 0, auxpoints: str = "none", auxdistance: list = [0.1, 0.1], viapoints: bool = False, natural: bool = False, normscale: list = [1, 1], plot: bool = False, ori_sel: list = [1, 2]) -> np.ndarray:
+def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: float = 0.02, n_points: int = 0, auxpoints: str = "none", auxdistance: list = [0.1, 0.1], viapoints: bool = False, natural: bool = False, normscale: list = [1, 1], plot: bool = False, ori_sel: list = [1, 2], bc_type: Union[str, tuple] = "clamped") -> np.ndarray:
     """
-    Generates a path over points using spline interpolation.
+    Generate a path through a set of waypoints.
 
     This function takes a set of waypoints and generates a smooth path that interpolates
     between them using different methods such as cubic splines, radial basis functions (RBF),
@@ -1749,9 +1769,9 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
     Parameters
     ----------
     pnt : np.ndarray
-        Waypoints for the path, which can be of shape (n, 3), (n, 7), or (n, 6) where each row represents
-        a point in 3D, Cartesian coordinates (with position and orientation as quaternion), or
-        some other representation of poses.
+        Waypoints for the path, which can be of shape (n, 7), (n, 4, 4), (n, 3), or (n, 6) where each row represents
+        a point in 3D, Cartesian coordinates (with position and orientation as quaternion), homogenous matrices, positions only, 
+        or positions and RPY representation of poses.
 
     interp : str, optional
         Interpolation method. Options include:
@@ -1767,41 +1787,44 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
         The maximum difference in the path parameter, by default 0.02.
 
     n_points : int, optional
-        The minimal number of path points. If 0, `step` is used for subdivision, by default 0.
+        Minimum number of path points. If 0, `step` controls the subdivision. The default is 0.
 
     auxpoints : str, optional
-        Auxiliary points generation method, used only for the "inner" interpolation method. Options are:
+        Auxiliary points generation method, used primary for the "inner" interpolation method. Options are:
             - "absolute": Use absolute distance between points
             - "relative": Use relative distance of path segments
             - "none" (default): No auxiliary points are added.
+        For "spline" and "RBF" methods, auxiliary points are considered only if `viapoints = True`.
 
     auxdistance : list, optional
-        The distance of auxiliary points, default is [0.1, 0.1], where the first value is for position and
-        the second value is for orientation (if applicable).
+        Distances used to place auxiliary points. The default is [0.1, 0.1], where the first value applies
+        to position and the second to orientation, when applicable.
 
     viapoints : bool, optional
-        Whether to include viapoints when auxiliary points are used, by default False.
+        Whether to retain via points when auxiliary points are used. The default is `False`.
 
     natural : bool, optional
-        If True, makes the path parameter natural (i.e., uses path length for parameterization), by default False.
+        If `True`, use arc length as the path parameter. The default is `False`.
 
     normscale : list, optional
-        Scaling factor for rotation norm, by default [1, 1], where the first value is for position and the second for rotation.
+        Scaling factors for the position and rotation norms. The default is [1, 1].
 
     plot : bool, optional
-        If True, plots the generated path, by default False.
+        If `True`, plot the generated path. The default is `False`.
 
     ori_sel : list, optional
-        Selection of quaternion angles for 2D plotting, by default [1, 2], which represents the first and second quaternion components.
+        Indices of the quaternion components used for 2D plotting. The default is [1, 2].
+
+    bc_type : Union[str, tuple], optional
+        Boundary condition type for cubic spline interpolation. The default is "clamped".
 
     Returns
     -------
-    np.ndarray
-        Interpolated path (m, 7) or (m, 3), depending on the input dimensions. The returned path contains
-        positions and optionally orientations (in quaternion form) for each interpolated point.
-
-    np.ndarray
-        Path parameter (m, ). The parameterization of the generated path.
+    tuple
+        - path : np.ndarray
+          Interpolated path with shape (m, 3) or (m, 7), depending on the input dimensions.
+        - parameter : np.ndarray
+          Path parameter with shape (m,).
 
     Raises
     ------
@@ -1904,7 +1927,7 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
     # Cubic spline interpolation
     elif interp == "spline":
         _npts = xaux.shape[0]
-        sp = spi.CubicSpline(np.arange(_npts), xaux)
+        sp = spi.CubicSpline(np.arange(_npts), xaux, bc_type=bc_type)
         if n_points == 0:
             s2 = np.arange(0, _npts - 1, step / kpoints)
         else:
@@ -1930,7 +1953,7 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
         xi = xnormalize(xi)
         xi = uniqueCartesianPath(xi)
 
-    # remove duplicates
+    # Remove duplicate endpoints
     n = xi.shape[0]
     idx = []
     for i in range(1, n):
@@ -1945,7 +1968,7 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
             break
     xi = np.delete(xi, idx, axis=0)
 
-    # Velocity
+    # Compute the path parameterization
     if not natural:
         si = np.linspace(0, 1, xi.shape[0])
     elif interp == "RBF":
@@ -1963,7 +1986,7 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
             xi = interpPath(si, xi, sie)
         si = pathlen(xi, scale=normscale)
 
-    # Plots
+    # Plot the generated path
     if plot:
         plotcpath(si, xi, points=points, auxpoints=xaux, ori_sel=ori_sel, fig_num="Generated path over points")
 
@@ -1972,9 +1995,9 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
 
 def pathlen(path: ArrayLike, scale: Union[float, ArrayLike] = [1.0, 1.0], Cartesian: bool = True) -> np.ndarray:
     """
-    Calculates the path length (natural path parameter) for a given path in m-dimensional space.
+    Calculate the cumulative path length in an m-dimensional space.
 
-    This function computes the natural parameterization of a path based on its geometry. The
+    This function computes the arc-length parameterization of a path based on its geometry. The
     path can either be in Cartesian space (with 3D positions and quaternion orientations)
     or general m-dimensional space. If Cartesian space is used, scaling factors are applied
     to the position and orientation components to compute the distance.
@@ -1994,15 +2017,15 @@ def pathlen(path: ArrayLike, scale: Union[float, ArrayLike] = [1.0, 1.0], Cartes
         value scales the orientation (default is 1.0).
 
     Cartesian : bool, optional
-        A flag to indicate if the path is in Cartesian space. If True, the function computes the path length
+        If `True`, treat the path as Cartesian and compute its length
         considering both position and orientation using L2 norms for position and orientation differences.
-        If False, the path is assumed to be in general m-dimensional space, and the function computes the path length
+        If `False`, treat the path as a general m-dimensional path and compute its length
         by considering only the position differences.
 
     Returns
     -------
     np.ndarray
-        The natural path parameter (n,), where each entry corresponds to the cumulative path length
+        Arc-length parameter (n,), where each entry contains the cumulative path length
         up to the respective point in the path.
 
     Raises
@@ -2012,10 +2035,14 @@ def pathlen(path: ArrayLike, scale: Union[float, ArrayLike] = [1.0, 1.0], Cartes
 
     Notes
     -----
-    - If the path is a Cartesian path (7D), the function computes the distance using both position and orientation.
+    - If the path is a Cartesian path, the function computes the distance using both position and orientation.
     - The path length is calculated by accumulating the distances between consecutive points, considering the specified scaling.
+    - A one-point path returns 0.
     """
     path = rbs_type(path)
+    if isvector(path):
+        return 0 
+
     if isscalar(scale):
         scale = [1, scale]
 
@@ -2037,7 +2064,7 @@ def pathlen(path: ArrayLike, scale: Union[float, ArrayLike] = [1.0, 1.0], Cartes
     return si
 
 
-def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, *args) -> Tuple[np.ndarray, float, float]:
+def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, scale: float = 1.0) -> Tuple[np.ndarray, float, float]:
     """
     Find the closest point on a given path and compute the distance to it.
 
@@ -2048,24 +2075,24 @@ def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, *args) -> Tuple[n
     Parameters
     ----------
     x : ArrayLike
-        (3,) for 3D points or (1, 7) for Cartesian points (position and quaternion).
+        Query point with shape (3,) for a 3D point or (7,) for a Cartesian pose.
 
     path : ArrayLike
         The path, represented as an array of points. The shape can be either (n, 3) for 3D points
         or (n, 7) for Cartesian points (position and quaternion).
 
     s : ArrayLike
-        The path parameter associated with each point in the path (n, 1). These parameters typically
+        Path parameter associated with each point in the path (n,). These values typically
         represent the progression along the path.
 
     scale : float, optional
-        A scaling factor for rotation norm, used only for Cartesian paths (when `path` has shape (n, 7)).
-        Default is 1.0, meaning no scaling is applied to the orientation component.
+        Scaling factor for the orientation-error norm, used only for Cartesian paths with shape (n, 7).
+        The default is 1.0.
 
     Returns
     -------
     np.ndarray
-        The closest point on the path, either in 3D or Cartesian coordinates (3,) or (1, 7).
+        Closest point on the path, with shape (3,) or (7,).
 
     float
         The distance to the closest point on the path.
@@ -2092,10 +2119,6 @@ def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, *args) -> Tuple[n
         tmp2 = np.linalg.norm(tmp1, axis=1)
         i = np.argmin(tmp2)
     elif isvector(x, dim=7) and (s2[1] == 7):
-        if len(args) < 4:
-            scale = 1.0
-        else:
-            scale = args[0]
         x = np.expand_dims(x, 0)
         x = np.repeat(x, s2[0], axis=0)
         tmp1 = xerr(path, x)
@@ -2115,7 +2138,7 @@ if __name__ == "__main__":
 
     t = np.linspace(0, 2, num=201)
 
-    # # Joint trajectories
+    # Joint trajectories
     q0 = np.array((0, 1, 6, -3))
     q1 = np.array((1, 2, 3, 4))
     q2 = np.array((2, 3, -5, 7))
@@ -2235,7 +2258,7 @@ if __name__ == "__main__":
     ax[2, 1].grid()
     ax[2, 1].set_title("$\\dot\\omega$")
 
-    # Trajectory - Multi point interpolation
+    # Trajectory with multipoint interpolation
     t = np.linspace(0, 4, num=401)
     ti, _, _ = jtraj(0, 2, t)
     s = [0, 1, 1.75, 2]
@@ -2377,3 +2400,57 @@ if __name__ == "__main__":
     )
 
     plt.show()  # Display the generated plot
+
+####
+    # # dx = xerr(x0, x1)
+    # # dist = np.linalg.norm(dx[:3])
+    # # ang = np.linalg.norm(dx[3:])
+    # # if not short:
+    # #     ang = 2 * np.pi - ang
+    # #     dx[3:] = normalize(dx[3:]) * ang
+
+    # # dx = np.clip(np.abs(dx), _eps, np.inf)
+
+    # # if v_max is None:
+    # #     v_max = np.ones(6) * 2
+    # # elif isinstance(v_max, (int, float)):
+    # #     v_max = np.ones(6) * v_max
+    # # else:
+    # #     v_max = vector(v_max, dim=6)
+    # # # max_velocity = [np.min(np.concatenate((v_max[:3] / dist, v_max[3:] / ang)))]
+    # # max_velocity = [np.min(v_max / np.abs(dx))]
+
+    # # if a_max is None:
+    # #     a_max = np.ones(6) * 10
+    # # elif isinstance(a_max, (int, float)):
+    # #     a_max = np.ones(6) * a_max
+    # # else:
+    # #     a_max = vector(a_max, dim=6)
+    # # # max_acceleration = [np.min(np.concatenate((a_max[:3] / dist, a_max[3:] / ang)))]
+    # # max_acceleration = [np.min(a_max / np.abs(dx))]
+
+    # # if jerk_max is None:
+    # #     jerk_max = np.ones(6) * 100
+    # # elif isinstance(jerk_max, (int, float)):
+    # #     jerk_max = np.ones(6) * jerk_max
+    # # else:
+    # #     jerk_max = vector(jerk_max, dim=6)
+    # # # max_jerk = [np.min(np.concatenate((jerk_max[:3] / dist, jerk_max[3:] / ang)))]
+    # # max_jerk = [np.min(jerk_max / np.abs(dx))]
+
+    # # min_velocity = None
+    # # min_acceleration = None
+    # # if v_min is not None:
+    # #     v_min = vector(v_min, dim=6)
+    # #     # min_velocity = [np.min(np.concatenate((v_min[:3] / dist, v_min[3:] / ang)))]
+    # #     min_velocity = [np.min(v_min / np.abs(dx))]
+    # # if a_min is not None:
+    # #     a_min = vector(a_min, dim=6)
+    # #     # min_acceleration = [np.min(np.concatenate((a_min[:3] / dist, a_min[3:] / ang)))]
+    # #     min_acceleration = [np.min(a_min / np.abs(dx))]
+
+    # # s, sd, sdd = jjerk(0, 1, t, qd_max=max_velocity, qd_min=min_velocity, qdd_max=max_acceleration, qdd_min=min_acceleration, jerk_max=max_jerk, resample=resample)
+    # # t = np.arange(s.shape[0]) * dt
+    # # xt = xinterp(x0, x1, s, short=short)
+    # # xdt = gradientCartesianPath(xt, t)
+    # # xddt = gradientPath(xdt, t)

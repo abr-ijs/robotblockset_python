@@ -18,9 +18,9 @@ import matplotlib.pyplot as plt
 from typing import Callable, Optional, Sequence, Tuple, Union
 
 from robotblockset.rbs_typing import ArrayLike
-from robotblockset.trajectories import pathlen, interpPath
+from robotblockset.trajectories import pathlen, interpPath, interpCartesianPath
 from robotblockset.transformations import qmtimes, qtranspose, xerrnorm
-from robotblockset.tools import isscalar, vector
+from robotblockset.tools import vector, gradientPath, gradientCartesianPath
 
 
 class path_constraints:
@@ -138,144 +138,195 @@ class path_kinematics:
         -------
         None
             This constructor initializes the path kinematics object in place.
-        """
-        m = path.shape[1]
-        if path_s is None:
-            if m == 7 and Cartesian:
-                _s = pathlen(path, Cartesian=True, scale=scale)
-            else:
-                _s = pathlen(path, Cartesian=False)
-        else:
-            if path_s.shape[0] != path.shape[0]:
-                raise ValueError(f"Path is not consistent (path_s: {path_s.shape} - path: {path.shape})")
-            _s = np.asarray(path_s, dtype="float")
+        """ """Kinematic quantities along a parameterized path."""
 
-        if path_q is not None and path.shape[0] != path_q.shape[0]:
-            raise ValueError(f"Joint pathis  not consistent (path_s: {path_s.shape} - path_q: {path_q.shape})")
-        self.path_s = _s
+        path = np.asarray(path, dtype=float)
+
+        if path.ndim != 2:
+            raise ValueError(f"path must have shape (n, m), got {path.shape}")
+
+        if path.shape[0] < 2:
+            raise ValueError("path must contain at least two samples")
+
+        if ds <= 0:
+            raise ValueError("ds must be positive")
+
+        if Cartesian and path.shape[1] != 7:
+            raise ValueError("A Cartesian path must have shape (n, 7)")
+
+        if path_s is None:
+            path_s_array = pathlen(path, Cartesian=Cartesian, scale=scale if Cartesian else None)
+        else:
+            path_s_array = np.asarray(path_s, dtype=float)
+            if path_s_array.ndim != 1:
+                raise ValueError(f"path_s must have shape (n,), got {path_s_array.shape}")
+            if path_s_array.shape[0] != path.shape[0]:
+                raise ValueError(f"path_s and path are inconsistent: " f"path_s={path_s_array.shape}, path={path.shape}")
+            if path_s_array[0] != 0:
+                raise ValueError(f"path_s must have start from 0, got {path_s_array[0]}")
+
+        if not np.all(np.isfinite(path_s_array)):
+            raise ValueError("path_s must contain only finite values")
+
+        if np.any(np.diff(path_s_array) <= 0):
+            raise ValueError("path_s must be strictly increasing")
+
+        if path_q is not None:
+            path_q = np.asarray(path_q, dtype=float)
+            if path_q.ndim != 2:
+                raise ValueError(f"path_q must have shape (n, nj), got {path_q.shape}")
+            if path_q.shape[0] != path.shape[0]:
+                raise ValueError(f"path and path_q are inconsistent: " f"path={path.shape}, path_q={path_q.shape}")
+
+        if np.isscalar(scale):
+            scale_array = np.array([1.0, float(scale)])
+        else:
+            scale_array = np.asarray(scale, dtype=float)
+
+            if scale_array.shape != (2,):
+                raise ValueError(f"scale must be scalar or have shape (2,), " f"got {scale_array.shape}")
+
+        self.path_s = path_s_array
         self.path = path
         self.path_q = path_q
         self.Cartesian = Cartesian
         self.dkin = dkin
-        self.ds = ds
-        if isscalar(scale):
-            self.scale = [1.0, scale]
+        self.ds = float(ds)
+        self.scale = scale_array
+
+        self.x: Optional[np.ndarray] = None
+        self.sJ: Optional[np.ndarray] = None
+        self.sJd: Optional[np.ndarray] = None
+        self.J: Optional[np.ndarray] = None
+        self.dJ_ds: Optional[np.ndarray] = None
+
+    def _jacobian_at_s(self, s: float) -> np.ndarray:
+        """Evaluate the robot Jacobian at path parameter s."""
+        if self.dkin is None:
+            raise ValueError("dkin must be provided")
+
+        if self.Cartesian:
+            if self.path_q is None:
+                raise ValueError("path_q is required for a Cartesian path")
+            q = splinedif(s, self.path_s, self.path_q, ds=self.ds, Cartesian=False)[0]
         else:
-            self.scale = scale
-        self.x = None
-        self.sJ = None
-        self.sJd = None
-        self.J = None
-        self.Jd = None
+            q = splinedif(s, self.path_s, self.path, ds=self.ds, Cartesian=False)[0]
+
+        _, J = self.dkin(q)
+        return np.asarray(J, dtype=float)
 
     def calc(self, s: float) -> None:
-        """
-        Calculates task position, velocity, and acceleration at a given path parameter `s`.
+        """Calculate path quantities at path parameter ``s``."""
+        s = float(s)
 
-        Parameters
-        ----------
-        s : float
-            Path parameter at which to compute the task position, velocity, and acceleration.
-        """
+        if not self.path_s[0] <= s <= self.path_s[-1]:
+            raise ValueError(f"s={s} is outside path range " f"[{self.path_s[0]}, {self.path_s[-1]}]")
+
         self.x, self.sJ, self.sJd = splinedif(s, self.path_s, self.path, Cartesian=self.Cartesian, ds=self.ds)
+
+        self.J = None
+        self.dJ_ds = None
+
         if self.dkin is None:
-            pass
-        elif self.Cartesian:  # path is in Cartesian space and path_q is in joint space
-            if self.path_q is not None:
-                qq = splinedif(s, self.path_s, self.path_q, ds=self.ds, Cartesian=False)[0]
-                _, self.J = self.dkin(qq)
-                qq1 = splinedif(s + 0.001, self.path_s, self.path_q, ds=self.ds, Cartesian=False)[0]
-                _, J1 = self.dkin(qq1)
-                self.Jd = (J1 - self.J) / 0.001
-        else:  # path is in joint space
-            _, self.J = self.dkin(self.x)
-            qq1 = splinedif(s + 0.001, self.path_s, self.path, ds=self.ds, Cartesian=False)[0]
-            _, J1 = self.dkin(qq1)
-            self.Jd = (J1 - self.J) / 0.001
+            return
+
+        s_min = self.path_s[0]
+        s_max = self.path_s[-1]
+
+        self.J = self._jacobian_at_s(s)
+
+        if s - self.ds >= s_min and s + self.ds <= s_max:
+            J_minus = self._jacobian_at_s(s - self.ds)
+            J_plus = self._jacobian_at_s(s + self.ds)
+            self.dJ_ds = (J_plus - J_minus) / (2.0 * self.ds)
+        elif s + self.ds <= s_max:
+            J_plus = self._jacobian_at_s(s + self.ds)
+            self.dJ_ds = (J_plus - self.J) / self.ds
+        elif s - self.ds >= s_min:
+            J_minus = self._jacobian_at_s(s - self.ds)
+            self.dJ_ds = (self.J - J_minus) / self.ds
+        else:
+            self.dJ_ds = np.zeros_like(self.J)
+
+    @staticmethod
+    def _prepare_trajectory_inputs(sp: ArrayLike, sv: Optional[ArrayLike], sa: Optional[ArrayLike]) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        """Validate path-position, velocity, and acceleration samples."""
+        sp = np.atleast_1d(np.asarray(sp, dtype=float))
+
+        if sp.ndim != 1:
+            raise ValueError("sp must have shape (n,)")
+
+        if sv is not None:
+            sv = np.atleast_1d(np.asarray(sv, dtype=float))
+            if sv.shape != sp.shape:
+                raise ValueError(f"sv must have shape {sp.shape}, got {sv.shape}")
+
+        if sa is not None:
+            if sv is None:
+                raise ValueError("sa cannot be provided without sv")
+            sa = np.atleast_1d(np.asarray(sa, dtype=float))
+            if sa.shape != sp.shape:
+                raise ValueError(f"sa must have shape {sp.shape}, got {sa.shape}")
+
+        return sp, sv, sa
 
     def s2x(self, sp: ArrayLike, sv: Optional[ArrayLike] = None, sa: Optional[ArrayLike] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Transforms path trajectory to task trajectory.
+        """Transform a path trajectory into a task trajectory."""
+        sp, sv, sa = self._prepare_trajectory_inputs(sp, sv, sa)
 
-        Parameters
-        ----------
-        sp : ArrayLike
-            Path positions (nsamp, ).
-        sv : ArrayLike, optional
-            Path velocities (nsamp, ), by default None.
-        sa : ArrayLike, optional
-            Path accelerations (nsamp, ), by default None.
-
-        Returns
-        -------
-        tuple
-            - x (nsamp, m): Task positions.
-            - xd (nsamp, m): Task velocities.
-            - xdd (nsamp, m): Task accelerations.
-        """
-        nsamp = len(sp)
+        nsamp = sp.size
         m = self.path.shape[1]
+        derivative_dim = 6 if self.Cartesian and m == 7 else m
 
         x = np.zeros((nsamp, m))
-        if m == 7 and self.Cartesian:
-            xd = np.zeros((nsamp, 6))
-            xdd = np.zeros((nsamp, 6))
-        else:
-            xd = np.zeros((nsamp, m))
-            xdd = np.zeros((nsamp, m))
+        xd = np.zeros((nsamp, derivative_dim))
+        xdd = np.zeros((nsamp, derivative_dim))
 
-        for i in range(nsamp):
-            self.calc(sp[i])
-            x[i, :] = self.x
+        for i, s in enumerate(sp):
+            self.calc(s)
+            x[i] = self.x
             if sv is not None:
-                xd[i, :] = self.sJ * sv[i]
+                xd[i] = self.sJ * sv[i]
                 if sa is not None:
-                    xdd[i, :] = self.sJ * sa[i] + self.sJd * sv[i] ** 2
+                    xdd[i] = self.sJ * sa[i] + self.sJd * sv[i] ** 2
 
         return x, xd, xdd
 
     def s2q_x(self, sp: ArrayLike, sv: Optional[ArrayLike] = None, sa: Optional[ArrayLike] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Transforms path trajectory via Cartesian task space into joint space.
+        """Transform a Cartesian path trajectory into joint space."""
+        sp, sv, sa = self._prepare_trajectory_inputs(sp, sv, sa)
 
-        Parameters
-        ----------
-        sp : ArrayLike
-            Path positions (nsamp, ).
-        sv : ArrayLike, optional
-            Path velocities (nsamp, ), by default None.
-        sa : ArrayLike, optional
-            Path accelerations (nsamp, ), by default None.
+        if not self.Cartesian or self.path.shape[1] != 7:
+            raise ValueError("path must be a Cartesian pose path")
 
-        Returns
-        -------
-        tuple
-            - q (nsamp, nj): Joint positions.
-            - qd (nsamp, nj): Joint velocities.
-            - qdd (nsamp, nj): Joint accelerations.
-        """
-        nsamp = len(sp)
-        m = self.path.shape[1]
-        if m != 7 or not self.Cartesian or self.path_q is None:
-            raise ValueError("Path is not correctly defined")
+        if self.path_q is None:
+            raise ValueError("path_q must be provided")
 
+        if self.dkin is None:
+            raise ValueError("dkin must be provided")
+
+        nsamp = sp.size
         nj = self.path_q.shape[1]
+
         q = np.zeros((nsamp, nj))
         qd = np.zeros((nsamp, nj))
         qdd = np.zeros((nsamp, nj))
 
-        for i in range(nsamp):
-            q[i, :] = splinedif(sp[i], self.path_s, self.path_q, ds=self.ds, Cartesian=False)[0]
-            if sv is not None:
-                self.calc(sp[i])
-                Ji = np.linalg.pinv(self.J)
-                _xd = self.sJ * sv[i]
-                _qd = Ji @ _xd
-                qd[i, :] = _qd
-                if sa is not None:
-                    Jd = self.Jd * sv[i]
-                    _xdd = self.sJ * sa[i] + self.sJd * sv[i] ** 2
-                    qdd[i, :] = Ji @ (_xdd - Jd @ _qd)
+        for i, s in enumerate(sp):
+            q[i] = splinedif(s, self.path_s, self.path_q, ds=self.ds, Cartesian=False)[0]
+            if sv is None:
+                continue
+            self.calc(s)
+            if self.J is None or self.dJ_ds is None:
+                raise RuntimeError("Jacobian calculation failed")
+            J_pinv = np.linalg.pinv(self.J)
+            xd = self.sJ * sv[i]
+            qd_i = J_pinv @ xd
+            qd[i] = qd_i
+            if sa is not None:
+                xdd = self.sJ * sa[i] + self.sJd * sv[i] ** 2
+                Jdot = self.dJ_ds * sv[i]
+                qdd[i] = J_pinv @ (xdd - Jdot @ qd_i)
 
         return q, qd, qdd
 
@@ -304,12 +355,12 @@ def accbounds(sd: float, path_kin: path_kinematics, path_con: path_constraints, 
         [sddmax, sddmin]: Maximum and minimum path acceleration bounds.
     """
     if path_kin.sJ is None or path_kin.sJd is None:
-        return np.inf, -np.inf
+        return np.array([np.inf, -np.inf])
     else:
         sJ = path_kin.sJ
         sJd = path_kin.sJd
         J = path_kin.J
-        Jd = path_kin.Jd
+        Jd = path_kin.dJ_ds
     if J is None:
         calc_option &= ~0b11
 
@@ -333,7 +384,7 @@ def accbounds(sd: float, path_kin: path_kinematics, path_con: path_constraints, 
     # Task acc
     sdd_xddmax = np.inf
     sdd_xddmin = -np.inf
-    if path_con.xddmax is not None and calc_option & (1 << 1):
+    if path_con.xddmax is not None and (path_kin.Cartesian or calc_option & (1 << 1)):
         xddmax = path_con.xddmax
         xddmin = -xddmax
         if path_kin.Cartesian:
@@ -422,12 +473,12 @@ def velbounds(path_kin: path_kinematics, path_con: path_constraints) -> np.ndarr
     """
 
     if path_kin.sJ is None:
-        return [np.inf, np.inf, np.inf, np.inf, np.inf]
+        return np.array([np.inf, np.inf, np.inf, np.inf, np.inf])
     else:
         sJ = path_kin.sJ
         sJd = path_kin.sJd
         J = path_kin.J
-        Jd = path_kin.Jd
+        Jd = path_kin.dJ_ds
         if path_kin.Cartesian:
             Ji = np.linalg.pinv(J)
             JisJ = Ji @ sJ
@@ -466,7 +517,7 @@ def velbounds(path_kin: path_kinematics, path_con: path_constraints) -> np.ndarr
                 if np.any(np.abs(sJ) < 0.0001):
                     tmp = np.full(len(sJ), np.inf)
                     for i in range(len(sJ)):
-                        if abs(sJ[i]) < 0.0001 and abs(sJd[i] > 0.0001):
+                        if abs(sJ[i]) < 0.0001 and abs(sJd[i]) > 0.0001:
                             tmp[i] = np.sqrt(abs(path_con.xddmax[i] / sJd[i]))
                     tmp_min = np.min(tmp)
                     sd_xdd = min(sd_xdd, tmp_min)
@@ -475,7 +526,7 @@ def velbounds(path_kin: path_kinematics, path_con: path_constraints) -> np.ndarr
                     tmp = np.full(len(JsJ), np.inf)
                     bx = J @ sJd + Jd @ sJ
                     for i in range(len(JsJ)):
-                        if abs(JsJ[i]) < 0.0001 and abs(bx[i] > 0.0001):
+                        if abs(JsJ[i]) < 0.0001 and abs(bx[i]) > 0.0001:
                             tmp[i] = np.sqrt(abs(path_con.xddmax[i] / bx[i]))
                     tmp_min = np.min(tmp)
                     sd_xdd = min(sd_xdd, tmp_min)
@@ -506,7 +557,7 @@ def velbounds(path_kin: path_kinematics, path_con: path_constraints) -> np.ndarr
                     tmp = np.full(len(JisJ), np.inf)
                     bx = Ji @ (sJd - Jd @ Ji @ sJ)
                     for i in range(len(JisJ)):
-                        if abs(JisJ[i]) < 0.0001 and abs(bx[i] > 0.0001):
+                        if abs(JisJ[i]) < 0.0001 and abs(bx[i]) > 0.0001:
                             tmp[i] = np.sqrt(abs(path_con.qddmax[i] / bx[i]))
                     tmp_min = np.min(tmp)
                     sd_qdd = min(sd_qdd, tmp_min)
@@ -514,7 +565,7 @@ def velbounds(path_kin: path_kinematics, path_con: path_constraints) -> np.ndarr
                 if np.any(np.abs(sJ) < 0.0001):
                     tmp = np.full(len(sJ), np.inf)
                     for i in range(len(sJ)):
-                        if abs(sJ[i]) < 0.0001 and abs(sJd[i] > 0.0001):
+                        if abs(sJ[i]) < 0.0001 and abs(sJd[i]) > 0.0001:
                             tmp[i] = np.sqrt(abs(path_con.qddmax[i] / sJd[i]))
                     tmp_min = np.min(tmp)
                     sd_qdd = min(sd_qdd, tmp_min)
@@ -593,6 +644,11 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
         - sp (path parameter): Path parameter array.
         - sv (path velocity): Path velocity array.
         - sa (path acceleration): Path acceleration array.
+
+    Raises
+    ------
+    RuntimeError
+        If no feasible time-optimal trajectory can be found.
     """
 
     path_s = vector(path_kin.path_s)
@@ -657,9 +713,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
             s = s0 + sd * tsamp
             sdd = (sd - sd0) / tsamp
         if sd < 0:  # if stopped then no solution exists
-            print("Ttajectory time optimization: No solution found")
-            t = np.nan
-            return None, None, None, None
+            raise RuntimeError("Trajectory time optimization: no solution found")
 
         # Check if state is feasible
         if (sdd <= sdd_b[0]) and (sdd >= sdd_b[1]):
@@ -708,9 +762,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
                     idx = np.argmin(sd_b)
                     sd = sd_b[idx]
                     if sd1 < sd / 100:
-                        print("Trajectory time optimization: No solution found - Path_velociy almost 0")
-                        t = np.nan
-                        return None, None, None, None
+                        raise RuntimeError("Trajectory time optimization: no solution found because path velocity is almost zero")
 
                     if plot:
                         mr_f[0].remove()
@@ -722,7 +774,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
                     sp_s = np.append(sp_s, s)
                     sv_s = np.append(sv_s, sd)
                     if idx in [2, 4]:
-                        s_f = s + sd1 * tsamp_search
+                        s_f = min(s + sd1 * tsamp_search, path_kin.path_s[-1])
                         path_kin.calc(s_f)
                         sd_b_f = velbounds(path_kin, path_con)
                         idx = np.argmin(sd_b_f)
@@ -762,6 +814,8 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
                     ts = ts[:-2]
 
                 # (s1,sd1) is breakpoint
+                if s > path_kin.path_s[-1]:
+                    s = path_kin.path_s[-1].copy()
                 s1 = s
                 sd1 = sd
                 spb = np.array([])
@@ -789,9 +843,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
                     sd = sd - sdd * tsamp_back
                     s = s - sd * tsamp_back
                     if sd < 0:  # if stopped then no solution exists
-                        print("Trajectory time optimization: No solution found")
-                        t = np.nan
-                        return None, None, None, None
+                        raise RuntimeError("Trajectory time optimization: no solution found")
 
                     # check if above forward  or search path
                     k_s = np.where(np.array(sp_s) < s)[0]
@@ -935,9 +987,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
         sd = sd1 - sdd * tsamp
         s = s1 - sd * tsamp
         if sd < 0:  # if stopped then no solution exists
-            print("Trajectory time optimization: No solution found")
-            t = np.nan
-            return None, None, None, None
+            raise RuntimeError("Trajectory time optimization: no solution found")
 
         # check if beyond forward
         s_i = np.where(np.array(sp) >= s)[0]
@@ -948,7 +998,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
             if s3 <= sp[min(s_i + 1, sp.shape[0] - 1)] and s3 >= s and s3 <= spb[0]:
                 s_j = np.where(np.array(sp) < s3)[0][-1]
                 cross_forward = True
-            elif s3 <= sp[min(s_i + 1, sp.shape[0] - 1)] and s3 >= s and s3 <= spb[0]:
+            elif s3 > sp[min(s_i + 1, sp.shape[0] - 1)] and s3 >= s and s3 <= spb[0]:
                 s_j = s_i
                 cross_forward = True
             elif s_i < sp.shape[0] - 2:
@@ -992,7 +1042,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
 
     # time equidistant points
     tt = np.array([0] + list(np.cumsum(ts[:-1])))
-    t = np.arange(0, tt[-1] + tsamp, tsamp)
+    t = np.arange(0, tt[-1], tsamp)
     sp = interpPath(tt, sp, t)
     sv = interpPath(tt, sv, t)
     sa = interpPath(tt, sa, t)
@@ -1137,8 +1187,158 @@ def timeopt_joint_traj(
         - q (joint positions): Joint position array.
         - qd (joint velocities): Joint velocity array.
         - qdd (joint accelerations): Joint acceleration array.
+
+    Raises
+    ------
+    RuntimeError
+        If no feasible time-optimal trajectory can be found.
     """
     path_kin = path_kinematics(path_q, dkin=dkin, Cartesian=False, scale=scale)
-    T, sp, sv, sa = timeopttraj(path_kin, path_con, s0=s0, send=send, sd0=sd0, sdend=sdend, tsamp=tsamp, plot=plot, sd_bounds=sd_bounds)
+    try:
+        T, sp, sv, sa = timeopttraj(path_kin, path_con, s0=s0, send=send, sd0=sd0, sdend=sdend, tsamp=tsamp, plot=plot, sd_bounds=sd_bounds)
+    except RuntimeError as exc:
+        raise RuntimeError("Failed to generate a time-optimal joint trajectory") from exc
     path_rq, path_rqd, path_rqdd = path_kin.s2x(sp, sv, sa)
     return T, path_rq, path_rqd, path_rqdd
+
+
+def smooth_traj_start_end(xi: ArrayLike, tend: float, path_con: path_constraints, tsamp: Optional[float] = None, Cartesian: bool = True, scale: Union[float, Sequence[float]] = (1.0, 1.0)) -> Tuple[np.ndarray, np.ndarray]:
+    """Add acceleration-limited transitions to the start and end of a trajectory.
+
+    The input path is initially parameterized to run for ``tend`` seconds at its
+    nominal path velocity. Forward and backward integrations of the acceleration
+    bounds are then used to replace the beginning and end with smooth transitions
+    from and to zero path velocity. The middle portion retains the nominal timing.
+
+    Parameters
+    ----------
+    xi : ArrayLike
+        Sampled input path with shape ``(n, 7)`` for a Cartesian pose path or
+        ``(n, m)`` for a non-Cartesian path.
+    tend : float
+        Nominal duration of the input path in seconds.
+    path_con : path_constraints
+        Velocity and acceleration constraints used to calculate the admissible
+        path-acceleration bounds.
+    tsamp : float, optional
+        Integration step for the start and end transitions. If omitted, the
+        spacing of the nominal trajectory time samples is used.
+    Cartesian : bool, optional
+        Interpret ``xi`` as Cartesian poses when ``True``, by default ``True``.
+    scale : float or sequence of float, optional
+        Position and orientation scale factors used for Cartesian path length,
+        by default ``(1.0, 1.0)``. A scalar specifies the orientation scale while
+        retaining a position scale of one.
+
+    Returns
+    -------
+    tti : np.ndarray
+        Time samples of the smoothed trajectory in seconds.
+    xti : np.ndarray
+        Smoothed trajectory samples evaluated at ``tti``.
+
+    Raises
+    ------
+    ValueError
+        If the input path, scale, or a path coordinate generated during
+        integration is invalid.
+    RuntimeError
+        If the requested nominal trajectory velocity cannot be reached within
+        the configured acceleration limits, or if the acceleration and
+        deceleration transitions overlap so that no feasible middle segment
+        remains.
+    """
+    path_kin = path_kinematics(xi, Cartesian=Cartesian, scale=scale)
+    ti = path_kin.path_s / path_kin.path_s[-1] * tend
+    if Cartesian:
+        vi = gradientCartesianPath(xi, ti)
+    else:
+        vi = gradientPath(xi, ti)
+
+    sdi = []
+    for s, v in zip(path_kin.path_s, vi):
+        path_kin.calc(s)
+        sd = v @ np.linalg.pinv(np.atleast_2d(path_kin.sJ))
+        sdi.append(sd)
+    sdi = np.array(sdi)
+
+    if tsamp is None:
+        tsamp = ti[1] - ti[0]
+
+    sp1 = np.array([])
+    sv1 = np.array([])
+    xs1 = np.empty((0, xi.shape[1]))
+    ts1 = np.array([])
+
+    s0 = 0
+    sd0 = 0
+    sd_ref = np.inf
+    sd = sd0
+    t = 0
+    while sd < sd_ref:
+        # Forward integration
+        path_kin.calc(s0)
+        sdd_b = accbounds(sd0, path_kin, path_con)
+        sdd = sdd_b[0]
+        s = s0 + sd0 * tsamp
+        sd = sd0 + sdd * tsamp
+        sp1 = np.append(sp1, s0)
+        sv1 = np.append(sv1, sd0)
+        xs1 = np.vstack((xs1, path_kin.x))
+        ts1 = np.append(ts1, t)
+        s0 = s
+        sd0 = sd
+        t = t + tsamp
+        idx1 = np.argmin(np.abs(path_kin.path_s - s))
+        sdi = vi @ np.linalg.pinv(np.atleast_2d(path_kin.sJ))
+        sd_ref = sdi[idx1]
+
+    if idx1 > ti.shape[0] // 2:
+        raise RuntimeError("Trajectory time optimization: no solution found because desired trajectory velocity is out of limits")
+    sp1 = np.array(sp1)
+    ts1 = np.array(ts1)
+    xs1 = np.array(xs1)
+    dt1 = (path_kin.path_s[idx1] - sp1[-1]) / sv1[-1]
+
+    sp2 = np.array([])
+    sv2 = np.array([])
+    xs2 = np.empty((0, 7))
+    ts2 = np.array([])
+
+    s0 = path_kin.path_s[-1]
+    sd0 = 0
+    sd_ref = np.inf
+    sd = sd0
+    t = 0
+    while sd < sd_ref:
+        # Backward integration
+        path_kin.calc(s0)
+        sdd_b = accbounds(sd0, path_kin, path_con)
+        sdd = sdd_b[1]
+        s = s0 - sd0 * tsamp
+        sd = sd0 - sdd * tsamp
+        sp2 = np.append(sp2, s0)
+        sv2 = np.append(sv2, sd0)
+        xs2 = np.vstack((xs2, path_kin.x))
+        ts2 = np.append(ts2, t)
+        s0 = s
+        sd0 = sd
+        t = t + tsamp
+        idx2 = np.argmin(np.abs(path_kin.path_s - s))
+        sdi = vi @ np.linalg.pinv(np.atleast_2d(path_kin.sJ))
+        sd_ref = sdi[idx2]
+    if idx2 <= idx1:
+        raise RuntimeError("Trajectory time optimization: no solution found because desired trajectory velocity is out of limits")
+    sp2 = np.array(sp2)
+    ts2 = np.array(ts2)
+    xs2 = np.array(xs2)
+    dt2 = (sp2[-1] - path_kin.path_s[idx2]) / sv2[-1]
+
+    tt = np.concatenate((ts1, ti[idx1 : idx2 + 1] + ts1[-1] + dt1 - ti[idx1]))
+    tt = np.concatenate((tt[:], ts2 + tt[-1] + dt2))
+    xt = np.vstack((xs1, xi[idx1 : idx2 + 1], xs2[::-1]))
+
+    tti = np.arange(0, tt[-1], 0.01)
+    xti = interpCartesianPath(tt, xt, tti)
+
+    return tti, xti

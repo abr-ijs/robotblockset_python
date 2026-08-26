@@ -35,17 +35,17 @@ try:
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.qos import qos_profile_sensor_data
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy")
+    raise ModuleNotFoundError(f"{e}\nROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy") from None
 
 try:
     from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 except Exception as e:
-    raise e from RuntimeError("Problems with importing ROS2 sensor_msgs messages. Check if all are installed.")
+    raise ModuleNotFoundError(f"{e}\nProblems with importing ROS2 sensor_msgs messages. Check if all are installed.") from None
 
 try:
     from cv_bridge import CvBridge
 except Exception as e:
-    raise e from RuntimeError("ROS2 cv_bridge not installed. Install it via your ROS2 distribution.")
+    raise ModuleNotFoundError(f"{e}\nROS2 cv_bridge not installed. Install it via your ROS2 distribution.") from None
 
 try:
     from sensor_msgs_py import point_cloud2 as pc2
@@ -87,6 +87,10 @@ class camera_ros2(Node, RGBCamera):
         Start spinning thread automatically.
     rgb_encoding : str | None
         Override encoding for RGB conversion.
+
+    Notes
+    -----
+    ``rclpy.init()`` must be called before constructing this camera.
     """
 
     Name = "camera_ros2"
@@ -102,6 +106,8 @@ class camera_ros2(Node, RGBCamera):
         auto_spin: bool = True,
         rgb_encoding: Optional[str] = None,
     ) -> None:
+        if not rclpy.ok():
+            raise RuntimeError("ROS 2 is not initialized. Call rclpy.init() before constructing a ROS 2 camera.")
         Node.__init__(self, name)
 
         if namespace is None or namespace == "":
@@ -171,12 +177,15 @@ class camera_ros2(Node, RGBCamera):
     def _run(self) -> None:
         try:
             while rclpy.ok() and getattr(self, "_spinning", False):
-                self._executor.spin_once(timeout_sec=0.1)
-        except Exception as e:
-            try:
-                self.get_logger().error(f"Spin loop stopped: {e}")
-            except Exception:
-                pass
+                try:
+                    self._executor.spin_once(timeout_sec=0.1)
+                except Exception as e:
+                    try:
+                        self.get_logger().error(f"ROS callback failed: {e}")
+                    except Exception:
+                        pass
+        finally:
+            self._spinning = False
 
     def _start_spinning(self, wait_for_frame: bool = True, timeout_sec: float = 10.0) -> None:
         if self._spinning:
@@ -216,11 +225,16 @@ class camera_ros2(Node, RGBCamera):
     # ROS callbacks
     # ------------------------------------------------------------------
     def _camera_info_callback(self, msg: CameraInfo) -> None:
+        intrinsics = None
         if msg.k is not None and len(msg.k) == 9:
             k = np.array(msg.k, dtype=float).reshape((3, 3))
-            self._intrinsics_matrix = k
-        if msg.width > 0 and msg.height > 0:
-            self._resolution = (int(msg.width), int(msg.height))
+            # CameraInfo uses K[0] == 0 to indicate an uncalibrated camera.
+            if k[0, 0] != 0.0:
+                intrinsics = k
+        with self._lock:
+            self._intrinsics_matrix = intrinsics
+            if msg.width > 0 and msg.height > 0:
+                self._resolution = (int(msg.width), int(msg.height))
 
     def _rgb_callback(self, msg: Image) -> None:
         image = self._bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
@@ -246,18 +260,19 @@ class camera_ros2(Node, RGBCamera):
     # ------------------------------------------------------------------
     def _convert_to_rgb(self, image: np.ndarray, encoding: Optional[str]) -> NumpyIntImageType:
         enc = (encoding or "").lower()
+        if image.dtype == np.uint16:
+            image = cv2.convertScaleAbs(image, alpha=255.0 / 65535.0)
+
         if image.ndim == 2:
-            if enc in ("mono16", "16uc1"):
-                image = cv2.convertScaleAbs(image, alpha=255.0 / 65535.0)
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
             return image
 
         if image.shape[2] == 4:
-            if enc in ("rgba8",):
+            if enc in ("rgba8", "rgba16"):
                 return cv2.cvtColor(image, cv2.COLOR_RGBA2RGB)
             return cv2.cvtColor(image, cv2.COLOR_BGRA2RGB)
 
-        if enc in ("bgr8",):
+        if enc in ("bgr8", "bgr16"):
             return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
         return image
@@ -266,9 +281,10 @@ class camera_ros2(Node, RGBCamera):
     # Camera interface
     # ------------------------------------------------------------------
     def intrinsics_matrix(self) -> CameraIntrinsicsMatrixType:
-        if self._intrinsics_matrix is None:
-            raise RuntimeError("No camera intrinsics received. Is the camera_info topic available?")
-        return self._intrinsics_matrix
+        with self._lock:
+            if self._intrinsics_matrix is None:
+                raise RuntimeError("No calibrated camera intrinsics received. Is a calibrated camera_info topic available?")
+            return self._intrinsics_matrix.copy()
 
     @property
     def fps(self) -> float:
@@ -309,13 +325,13 @@ class Realsense(camera_ros2, DepthCamera):
     depth_topic : str
         Depth image topic.
     pointcloud_topic : str | None
-        Point cloud topic. If None, point clouds are computed from RGBD using Open3D.
+        Point cloud topic. If None or unavailable, point clouds are computed from RGBD using Open3D.
     depth_scale : float | None
         Scale from depth units to meters for 16UC1 depth images. Defaults to 0.001.
     enable_depth : bool
         Enable depth subscription and depth retrieval.
     enable_pointcloud : bool
-        Enable point cloud subscription if a topic is provided and sensor_msgs_py is available.
+        Enable point-cloud retrieval. A topic is subscribed when available; otherwise the cloud is computed from RGBD data.
     """
 
     Name = "realsense_ros2"
@@ -354,7 +370,8 @@ class Realsense(camera_ros2, DepthCamera):
         if enable_pointcloud and not self._depth_enabled:
             raise ValueError("enable_pointcloud can only be True if enable_depth is also True")
 
-        self._pointcloud_enabled = enable_pointcloud and pointcloud_topic is not None and pc2 is not None
+        self._pointcloud_enabled = enable_pointcloud
+        self._pointcloud_subscription_enabled = enable_pointcloud and pointcloud_topic is not None and pc2 is not None
         self._point_cloud: Optional[PointCloud] = None
         self._frame_point_cloud: Optional[PointCloud] = None
 
@@ -367,7 +384,7 @@ class Realsense(camera_ros2, DepthCamera):
                 qos_profile=qos_profile_sensor_data,
             )
 
-        if self._pointcloud_enabled and pointcloud_topic is not None:
+        if self._pointcloud_subscription_enabled and pointcloud_topic is not None:
             pc_topic_full = f"{self._namespace}/{pointcloud_topic.strip('/')}"
             self._pc_sub = self.create_subscription(
                 msg_type=PointCloud2,
@@ -376,7 +393,7 @@ class Realsense(camera_ros2, DepthCamera):
                 qos_profile=qos_profile_sensor_data,
             )
         elif enable_pointcloud and pointcloud_topic is not None and pc2 is None:
-            self.get_logger().warning("sensor_msgs_py not available; point cloud topic will be ignored.")
+            self.get_logger().warning("sensor_msgs_py not available; point clouds will be computed from RGBD data.")
 
         if auto_spin:
             self._start_spinning(wait_for_frame=wait_for_first_frame, timeout_sec=timeout_sec)
@@ -395,17 +412,30 @@ class Realsense(camera_ros2, DepthCamera):
         if pc2 is None:
             return
         try:
-            points = np.array(
-                list(pc2.read_points(msg, field_names=("x", "y", "z", "rgb"), skip_nans=True)),
-                dtype=np.float32,
-            )
-            if points.size == 0:
+            points = pc2.read_points(msg, field_names=("x", "y", "z", "rgb"), skip_nans=True)
+            if isinstance(points, np.ndarray) and points.dtype.names is not None:
+                if points.size == 0:
+                    return
+                points = points.reshape(-1)
+                xyz = np.column_stack((points["x"], points["y"], points["z"])).astype(np.float32, copy=False)
+                packed_rgb = points["rgb"]
+                if np.issubdtype(packed_rgb.dtype, np.floating):
+                    packed_rgb = packed_rgb.astype(np.float32, copy=False).view(np.uint32)
+                else:
+                    packed_rgb = packed_rgb.astype(np.uint32, copy=False)
+            else:
+                points_array = np.asarray(list(points), dtype=np.float32)
+                if points_array.size == 0:
+                    return
+                points_array = points_array.reshape((-1, 4))
+                xyz = points_array[:, :3]
+                packed_rgb = points_array[:, 3].view(np.uint32)
+
+            if xyz.size == 0:
                 return
-            xyz = points[:, :3]
-            rgb = points[:, 3].view(np.uint32)
-            r = (rgb >> 16) & 0xFF
-            g = (rgb >> 8) & 0xFF
-            b = rgb & 0xFF
+            r = (packed_rgb >> 16) & 0xFF
+            g = (packed_rgb >> 8) & 0xFF
+            b = packed_rgb & 0xFF
             colors = np.stack([r, g, b], axis=1).astype(np.uint8)
             with self._lock:
                 self._point_cloud = PointCloud(xyz, colors)
@@ -443,7 +473,7 @@ class Realsense(camera_ros2, DepthCamera):
                 self._frame_depth = self._depth_map
             else:
                 self._frame_depth = None
-            if self._pointcloud_enabled:
+            if self._pointcloud_subscription_enabled:
                 self._frame_point_cloud = self._point_cloud
 
     def _retrieve_depth_map(self) -> NumpyDepthMapType:
@@ -470,7 +500,7 @@ class Realsense(camera_ros2, DepthCamera):
     def _retrieve_colored_point_cloud(self) -> PointCloud:
         if not self._pointcloud_enabled:
             raise RuntimeError("Cannot retrieve point cloud if point cloud is disabled")
-        if self._pointcloud_enabled and self._frame_point_cloud is not None:
+        if self._pointcloud_subscription_enabled and self._frame_point_cloud is not None:
             return self._frame_point_cloud
 
         # Fallback to Open3D-based computation (slow)

@@ -10,15 +10,19 @@ Authors: Leon Zlajpah.
 """
 
 import numpy as np
-from time import perf_counter, sleep, time
-from typing import List, Optional, Union
+import threading
+from typing import Optional, Sequence, Union
 
 try:
     import mujoco
     import mujoco.viewer
+except Exception as e:
+    raise ModuleNotFoundError(f"{e}\nMuJoCo is not installed.\nInstall it with:\n   pip install mujoco") from None
+
+try:
     import glfw
 except Exception as e:
-    raise e from RuntimeError("MuJoCo not installed. \nYou can install MuJoCo through pip:\n   pip install mujoco")
+    raise ModuleNotFoundError(f"{e}\nGLFW is not installed.\nInstall it with:\n   pip install glfw") from None
 
 from robotblockset.tools import rbs_object
 
@@ -45,7 +49,7 @@ class mujoco_scene(rbs_object):
         Metadata for additional GLFW camera windows.
     """
 
-    def __init__(self, model_xml_file: Optional[str] = None, model: Optional[mujoco.MjModel] = None, show_viewer: bool = True, show_camera: Optional[List[Union[str, int]]] = None, verbose: int = 0) -> None:
+    def __init__(self, model_xml_file: Optional[str] = None, model: Optional[mujoco.MjModel] = None, show_viewer: bool = True, show_camera: Optional[Sequence[Union[str, int]]] = None, verbose: int = 0) -> None:
         """Create a synchronous MuJoCo scene manager.
 
         Parameters
@@ -56,7 +60,7 @@ class mujoco_scene(rbs_object):
             Existing MuJoCo model to use instead of loading from XML.
         show_viewer : bool, optional
             If `True`, open the main passive MuJoCo viewer.
-        show_camera : Optional[List[Union[str, int]]], optional
+        show_camera : sequence of str or int, optional
             Camera names or IDs to render in auxiliary windows.
         verbose : int, optional
             Verbosity level used for status messages.
@@ -66,9 +70,9 @@ class mujoco_scene(rbs_object):
         None
             This constructor initializes the synchronous MuJoCo scene object in place.
         """
-        super().__init__()
+        rbs_object.__init__(self)
         self._verbose = verbose
-        self.Name = "MuJoCo Scene"
+        self.Name = "pyMuJoCo_sim"
         if model is not None:
             self.spec = None
             self.model = model
@@ -80,35 +84,19 @@ class mujoco_scene(rbs_object):
         self.data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, self.data)
         self.pause = False
-        self._initial_time = time()
-        self._samples = 0
-        self.Message("Model loaded successfully.", 2)
+        self.DebugMessage("Model loaded successfully.")
 
-        self._connected = 1
-        self._last_step_time = perf_counter() - self.model.opt.timestep
-
+        self._connected = False
         self.viewer = None
         self._viewer_active = show_viewer
         self.cam_windows = []
-        self.show_camera = show_camera if show_camera is not None else []
+        self.show_camera = list(show_camera) if show_camera is not None else []
+        self.scene = None
+        self.opt = None
+        self._camera_thread_id: Optional[int] = None
+        self._glfw_initialized_by_scene = False
 
         self.start_simulation()
-
-        self.Message("Viewer started.", 2)
-
-    def _synchro_simulation(self) -> None:
-        """Synchronize simulation stepping to the configured model timestep.
-
-        Returns
-        -------
-        None
-            This method delays the caller so the next step matches the target timestep.
-        """
-        next_time = self._last_step_time + self.model.opt.timestep
-        self._remaining = next_time - time()
-        if self._remaining > 0:
-            sleep(self._remaining)
-        self._last_step_time = time()
 
     def start_simulation(self) -> None:
         """
@@ -118,50 +106,78 @@ class mujoco_scene(rbs_object):
         -------
         None
             This method creates the passive viewer and any requested camera windows.
+
+        Raises
+        ------
+        RuntimeError
+            If viewer or camera-window initialization fails, or auxiliary
+            windows are requested from a non-main thread.
+        ValueError
+            If a camera identifier is invalid.
         """
-        if self._viewer_active:
-            self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
-            default_w, default_h = 400, 300  # sensible 4:3 default
+        viewer_ready = not self._viewer_active or (self.viewer is not None and self.viewer.is_running())
+        cameras_ready = not self.show_camera or bool(self.cam_windows)
+        if self._connected and viewer_ready and cameras_ready:
+            return
+        if self.viewer is not None or self.cam_windows:
+            self.stop_simulation()
+
+        try:
+            if self._viewer_active:
+                self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
+
             if self.show_camera:
-                # Initialize additional windows for each camera
-                for cam in self.show_camera:
-                    cam_id = cam if isinstance(cam, int) else self.model.camera(cam).id
-                    if 0 <= cam_id < self.model.ncam:
-                        # Create a GLFW window for the camera
-                        win = glfw.create_window(default_w, default_h, f"Camera {cam_id}", None, None)
-                        if not win:
-                            continue
-                        glfw.make_context_current(win)
+                self._require_camera_main_thread()
+                self._camera_thread_id = threading.get_ident()
+                if not self._viewer_active:
+                    if not glfw.init():
+                        raise RuntimeError("Failed to initialize GLFW for auxiliary camera windows")
+                    self._glfw_initialized_by_scene = True
 
-                        # A separate MjrContext per window (tied to that GL context)
-                        ctx = mujoco.MjrContext(self.model, mujoco.mjtFontScale.mjFONTSCALE_100)
+                default_w, default_h = 400, 300
+                for camera_id in self.show_camera:
+                    cam_id = self._resolve_camera_id(camera_id)
+                    win = glfw.create_window(default_w, default_h, f"Camera {cam_id}", None, None)
+                    if not win:
+                        raise RuntimeError(f"Failed to create window for camera {cam_id}")
+                    glfw.make_context_current(win)
+                    ctx = mujoco.MjrContext(self.model, mujoco.mjtFontScale.mjFONTSCALE_100)
+                    cam = mujoco.MjvCamera()
+                    cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+                    cam.fixedcamid = cam_id
+                    self.cam_windows.append({"id": cam_id, "win": win, "ctx": ctx, "cam": cam})
 
-                        # A fixed camera pointing to this defined camera
-                        cam = mujoco.MjvCamera()
-                        cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
-                        cam.fixedcamid = cam_id
-                        self.cam_windows.append({"id": cam_id, "win": win, "ctx": ctx, "cam": cam})
+                self.scene = mujoco.MjvScene(self.model, maxgeom=20_000)
+                self.opt = mujoco.MjvOption()
+                self.opt.frame = mujoco.mjtFrame.mjFRAME_NONE
+                self.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT.value] = 0
+                self.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTFORCE.value] = 1
+        except BaseException:
+            self._close_camera_windows()
+            if self.viewer is not None:
+                self.viewer.close()
+                self.viewer = None
+            self._connected = False
+            raise
 
-        if self.cam_windows:
-            self.scene = mujoco.MjvScene(self.model, maxgeom=20_000)
-            self.opt = mujoco.MjvOption()
-            self.opt.frame = mujoco.mjtFrame.mjFRAME_NONE
-            # Example: hide labels/contacts if you like
-            self.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT.value] = 0
-            self.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTFORCE.value] = 1
+        self._connected = True
+        self.DebugMessage("Viewer started.")
 
     def stop_simulation(self) -> None:
         """
-        Stop rendering by closing the passive viewer.
+        Stop rendering and close all viewer resources.
 
         Returns
         -------
         None
-            This method closes the main viewer window.
+            This method closes the main viewer and all auxiliary windows.
         """
+        self._close_camera_windows()
         if self.viewer is not None:
             self.viewer.close()
             self.viewer = None
+        self._connected = False
+        self.DebugMessage("Viewer stopped.")
 
     def restart_simulation(self) -> None:
         """
@@ -175,7 +191,53 @@ class mujoco_scene(rbs_object):
         self.stop_simulation()
         if self.spec is not None:
             self.model, self.data = self.spec.recompile(self.model, self.data)
+            mujoco.mj_forward(self.model, self.data)
         self.start_simulation()
+
+    def _require_camera_main_thread(self) -> None:
+        """Require auxiliary GLFW operations to run on their owning main thread."""
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("Auxiliary GLFW camera windows must be managed from the main thread")
+        if self._camera_thread_id is not None and threading.get_ident() != self._camera_thread_id:
+            raise RuntimeError("Auxiliary camera windows must be managed by the thread that created them")
+
+    def _resolve_camera_id(self, camera: Union[str, int]) -> int:
+        """Resolve and validate a MuJoCo camera name or ID."""
+        if isinstance(camera, str):
+            try:
+                camera_id = int(self.model.camera(camera).id)
+            except Exception as exc:
+                raise ValueError(f"Unknown MuJoCo camera '{camera}'") from exc
+        elif isinstance(camera, (int, np.integer)) and not isinstance(camera, (bool, np.bool_)):
+            camera_id = int(camera)
+        else:
+            raise TypeError("Camera identifiers must be names or integer IDs")
+        if camera_id < 0 or camera_id >= self.model.ncam:
+            raise ValueError(f"Camera ID must be in the range [0, {self.model.ncam})")
+        return camera_id
+
+    def _close_camera_window(self, camera_window: dict[str, object]) -> None:
+        """Release one auxiliary camera context and destroy its GLFW window."""
+        win = camera_window["win"]
+        glfw.make_context_current(win)
+        context = camera_window["ctx"]
+        if hasattr(context, "free"):
+            context.free()
+        glfw.destroy_window(win)
+
+    def _close_camera_windows(self) -> None:
+        """Close all auxiliary camera windows and release their contexts."""
+        if self.cam_windows:
+            self._require_camera_main_thread()
+            for camera_window in self.cam_windows:
+                self._close_camera_window(camera_window)
+        self.cam_windows = []
+        self.scene = None
+        self.opt = None
+        self._camera_thread_id = None
+        if self._glfw_initialized_by_scene:
+            glfw.terminate()
+            self._glfw_initialized_by_scene = False
 
     def update_cam_windows(self) -> None:
         """Render all active auxiliary camera windows.
@@ -188,15 +250,15 @@ class mujoco_scene(rbs_object):
         if not self.cam_windows:
             return
 
+        self._require_camera_main_thread()
         alive = []
         for cw in self.cam_windows:
             win = cw["win"]
             if glfw.window_should_close(win):
-                glfw.destroy_window(win)
-                self.cam_windows.remove(cw)
+                self._close_camera_window(cw)
+                self.DebugMessage(f"Camera {cw['id']} view closed.")
                 continue
-            else:
-                alive.append(cw)
+            alive.append(cw)
 
             # Get framebuffer viewport
             glfw.make_context_current(win)
@@ -209,9 +271,8 @@ class mujoco_scene(rbs_object):
 
             # Swap OpenGL buffers (blocking vsync)
             glfw.swap_buffers(win)
-            # Process window events (keyboard, mouse, etc.)
-            glfw.poll_events()
         self.cam_windows = alive
+        glfw.poll_events()
 
     def mj_step(self) -> None:
         """
@@ -224,9 +285,9 @@ class mujoco_scene(rbs_object):
         """
         if not self.pause:
             mujoco.mj_step(self.model, self.data)
-            if self._viewer_active and self.viewer.is_running():
-                self.viewer.sync()
-            self.update_cam_windows()
+        if self._viewer_active and self.viewer is not None and self.viewer.is_running():
+            self.viewer.sync()
+        self.update_cam_windows()
 
     def mj_forward(self) -> None:
         """
@@ -237,11 +298,10 @@ class mujoco_scene(rbs_object):
         None
             This method recomputes forward dynamics and refreshes viewers.
         """
-        if not self.pause:
-            mujoco.mj_forward(self.model, self.data)
-            if self._viewer_active and self.viewer.is_running():
-                self.viewer.sync()
-            self.update_cam_windows()
+        mujoco.mj_forward(self.model, self.data)
+        if self._viewer_active and self.viewer is not None and self.viewer.is_running():
+            self.viewer.sync()
+        self.update_cam_windows()
 
     def mj_pause(self) -> None:
         """Pause simulation stepping.
@@ -291,9 +351,29 @@ class mujoco_scene(rbs_object):
         None
             This method blocks until the requested amount of simulated time has elapsed.
         """
-        _t0 = self.data.time
-        while self.data.time < _t0 + wait:
+        if isinstance(wait, (bool, np.bool_)) or not np.isscalar(wait):
+            raise TypeError("wait must be a real scalar")
+        try:
+            wait = float(wait)
+        except (TypeError, ValueError) as exc:
+            raise TypeError("wait must be a real scalar") from exc
+        if not np.isfinite(wait) or wait < 0:
+            raise ValueError("wait must be finite and nonnegative")
+        if wait == 0:
+            return
+        if self.pause:
+            raise RuntimeError("Cannot advance simulation time while the scene is paused")
+
+        start_time = float(self.data.time)
+        target_time = start_time + wait
+        while self.data.time < target_time:
+            previous_time = float(self.data.time)
             self.mj_step()
+            current_time = float(self.data.time)
+            if not np.isfinite(current_time):
+                raise RuntimeError("MuJoCo returned invalid simulation time")
+            if current_time <= previous_time:
+                raise RuntimeError("MuJoCo simulation time did not advance")
 
     def mj_reset(self, keyframe: Optional[int] = None) -> None:
         """

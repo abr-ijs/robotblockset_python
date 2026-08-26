@@ -15,7 +15,8 @@ Authors: Leon Zlajpah.
 """
 
 from abc import ABCMeta
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, TextIO, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, TextIO, Tuple, TypeVar, Union
+import json
 import numpy as np
 import scipy.signal as signal
 import matplotlib.pyplot as plt
@@ -37,8 +38,23 @@ import logging
 from robotblockset.rbs_typing import ArrayLike
 
 _eps = np.finfo(np.float64).eps
-_scalartypes = (int, float, np.int64, np.int32, np.float64)
+_scalartypes = (int, float, np.integer, np.floating)
+_JSON_TYPE = "__rbs_json_type__"
+_KEEP_CURRENT = object()
+_ObjectT = TypeVar("_ObjectT")
 
+# ANSI colors
+C_TAG = "\033[95m"  # magenta
+C_ATTR = "\033[94m"  # blue
+C_VALUE = "\033[92m"  # green
+C_TEXT = "\033[0m"  # reset
+C_COMMENT = "\033[90m"  # grey
+C_RESET = "\033[0m"
+
+C_DEBUG = "\033[93m"  # bright yellow
+C_INFO = "\033[97m"  # bright white
+C_WARN = "\033[95m"  # bright magenta
+C_ERROR = "\033[91m"  # bright red
 
 def get_logger(name: str) -> logging.Logger:
     """Create and configure a package logger.
@@ -68,7 +84,6 @@ def get_logger(name: str) -> logging.Logger:
 
     return logger
 
-
 def get_rbs_path() -> str:
     """
     Return the absolute filesystem path to the installed `robotblockset` package.
@@ -92,6 +107,125 @@ def get_rbs_path() -> str:
     return os.path.dirname(os.path.abspath(module.__file__))
 
 
+def _to_json_value(value: Any) -> Any:
+    """Convert a supported Python or NumPy value to a tagged JSON value."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, np.ndarray):
+        return {_JSON_TYPE: "ndarray", "dtype": str(value.dtype), "data": value.tolist()}
+    if isinstance(value, np.generic):
+        return {_JSON_TYPE: "numpy_scalar", "dtype": str(value.dtype), "data": value.item()}
+    if isinstance(value, tuple):
+        return {_JSON_TYPE: "tuple", "data": [_to_json_value(item) for item in value]}
+    if isinstance(value, set):
+        return {_JSON_TYPE: "set", "data": [_to_json_value(item) for item in value]}
+    if isinstance(value, list):
+        return [_to_json_value(item) for item in value]
+    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
+        return {key: _to_json_value(item) for key, item in value.items()}
+
+    # MuJoCo objects, locks, callbacks, and similar process-local values cannot
+    # be reconstructed from JSON. Record them, then keep the live value on load.
+    return {
+        _JSON_TYPE: "runtime_reference",
+        "class": f"{type(value).__module__}.{type(value).__qualname__}",
+        "repr": repr(value),
+    }
+
+
+def _from_json_value(value: Any) -> Any:
+    """Restore a value produced by :func:`_to_json_value`."""
+    if isinstance(value, list):
+        return [_from_json_value(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+
+    value_type = value.get(_JSON_TYPE)
+    if value_type == "ndarray":
+        return np.asarray(value["data"], dtype=value["dtype"])
+    if value_type == "numpy_scalar":
+        return np.dtype(value["dtype"]).type(value["data"])
+    if value_type == "tuple":
+        return tuple(_from_json_value(item) for item in value["data"])
+    if value_type == "set":
+        return set(_from_json_value(item) for item in value["data"])
+    if value_type == "runtime_reference":
+        return _KEEP_CURRENT
+    return {key: _from_json_value(item) for key, item in value.items()}
+
+
+def dump_object_vars_to_json(obj: object, path: Union[str, os.PathLike[str]]) -> None:
+    """Save an object's instance attributes to a JSON file.
+
+    Values returned by ``vars(obj)`` are written using tagged JSON records so
+    that NumPy arrays, NumPy scalars, tuples, and sets retain their types.
+    Process-local values that JSON cannot reconstruct, such as MuJoCo objects,
+    locks, and callbacks, are recorded as runtime references. The loader leaves
+    the corresponding attributes of the target object unchanged.
+
+    Parameters
+    ----------
+    obj : object
+        Object whose instance attributes are saved. The object must provide a
+        ``__dict__`` attribute.
+    path : str or os.PathLike
+        Destination JSON file. An existing file is overwritten.
+
+    Returns
+    -------
+    None
+        The function writes the attributes to ``path``.
+
+    Examples
+    --------
+    Save all attributes of a robot object::
+
+        from robotblockset.tools import dump_object_vars_to_json
+
+        dump_object_vars_to_json(r, "robot_vars.json")
+    """
+    destination = Path(path)
+    data = {name: _to_json_value(value) for name, value in vars(obj).items()}
+    destination.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def load_object_vars_from_json(obj: _ObjectT, path: Union[str, os.PathLike[str]]) -> _ObjectT:
+    """Load instance attributes from JSON into an existing object.
+
+    Restorable values replace attributes on ``obj``. Runtime references in the
+    file are skipped so that live simulator connections, locks, and callbacks
+    already attached to ``obj`` remain valid. Attributes present in the JSON
+    file but missing from ``obj`` are created unless they are runtime references.
+
+    Parameters
+    ----------
+    obj : object
+        Existing object that receives the saved attributes.
+    path : str or os.PathLike
+        JSON file created by :func:`dump_object_vars_to_json`.
+
+    Returns
+    -------
+    object
+        The same object supplied through ``obj``, after its attributes have
+        been restored.
+
+    Examples
+    --------
+    Restore saved attributes into an existing robot object::
+
+        from robotblockset.tools import load_object_vars_from_json
+
+        r = load_object_vars_from_json(r, "robot_vars.json")
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    for name, encoded_value in data.items():
+        value = _from_json_value(encoded_value)
+        if value is not _KEEP_CURRENT:
+            setattr(obj, name, value)
+    return obj
+
+
 class rbs_object(metaclass=ABCMeta):
     """
     A base class for objects with debugging and messaging capabilities.
@@ -111,8 +245,14 @@ class rbs_object(metaclass=ABCMeta):
         """
         self._verbose = 1
         self.Name = ""
-        # self.logger = logging.getLogger(__name__)
-        # logging.basicConfig(format='%(levelname)s:%(message)s', level=logging.DEBUG)
+        self.logging_rbs = False
+        self.logger = logging.getLogger(__name__)
+        logging.basicConfig(format='%(message)s', level=logging.INFO)
+        # logging.basicConfig(
+        #     level=logging.INFO,
+        #     format='[%(levelname)s] [%(asctime)s] [%(name)s]: %(message)s',
+        #     datefmt='%Y-%m-%d %H:%M:%S'
+        # )            
 
     def Message(self, msg: str, verb: int = 0, output: Optional[TextIO] = None) -> None:
         """
@@ -134,28 +274,48 @@ class rbs_object(metaclass=ABCMeta):
             This method writes the formatted message to the selected output.
         """
         LOGGER_LEVEL = {
-            0: "INFO",
+            0: "ERROR",
             1: "INFO",
             2: "DEBUG",
             3: "DEBUG",
         }
         if self._verbose >= verb:
             now = datetime.now()
-            message = f"[RBS_{LOGGER_LEVEL.get(verb)}] [{now:%H:%M:%S}.{now.microsecond //1000:03d}] [{self.Name}]: {msg}"
-            # message = f"[RBS_{LOGGER_LEVEL.get(verb)}] [{datetime.now().strftime('%H:%M:%S')}] [{self.Name}]: {msg}"
+            # message = f"[RBS_{LOGGER_LEVEL.get(verb)}] [{now:%H:%M:%S}.{now.microsecond //1000:03d}] [{self.Name}]: {msg}"
+            message = f"[RBS_{LOGGER_LEVEL.get(verb)}] [{datetime.now().strftime('%H:%M:%S')}] [{self.Name}]: {msg}"
             if output:
                 output.write(message + "\n")
             else:
-                print(message)
-        # if output:
-        #     output.write(message + "\n")
-        # else:
-        #     if verb == 1:
-        #         self.logger.info(message)
-        #     elif verb == 2:
-        #         self.logger.debug(message)
-        #     elif verb == 0:
-        #         self.logger.error(message)
+                if self.logging_rbs:
+                    print(f"{C_INFO}{message}{C_RESET}")
+                else:
+                    if verb == 1:
+                        self.logger.info(message)
+                    elif verb == 2:
+                        self.logger.debug(message)
+                    elif verb == 0:
+                        self.logger.error(message)
+
+    def DebugMessage(self, msg: str) -> None:
+        """
+        Displays a debug message with the name of the object and the provided message.
+
+        Parameters
+        ----------
+        msg : str
+            The debug message to display.
+
+        Returns
+        -------
+        None
+            This method prints the formatted debug message.
+        """
+        message = f"[RBS_DEBUG] [{datetime.now().strftime('%H:%M:%S')}] [{self.Name}]: {msg}"
+        if self.logging_rbs:
+            if self._verbose >= 2:
+                print(f"{C_DEBUG}{message}{C_RESET}")
+        else:
+            self.logger.debug(message)
 
     def WarningMessage(self, msg: str) -> None:
         """
@@ -171,39 +331,97 @@ class rbs_object(metaclass=ABCMeta):
         None
             This method prints the formatted warning message.
         """
+        message = f"[RBS_WARN] [{datetime.now().strftime('%H:%M:%S')}] [{self.Name}]: {msg}"
+        if self.logging_rbs:
+            if self._verbose >= 0:
+                print(f"{C_WARN}{message}{C_RESET}")
+        else:
+            self.logger.warning(message)
 
-        message = f"[RBS_WARN] [{time.time():.9f}] [{self.Name}]: {msg}"
-        print(message)
-        # self.logger.warning(message)
+    def ErrorMessage(self, msg: str) -> None:
+        """
+        Displays a error message with the name of the object and the provided message.
 
-    def SetLogLevel(self, level: int) -> None:
+        Parameters
+        ----------
+        msg : str
+            The error message to display.
+
+        Returns
+        -------
+        None
+            This method prints the formatted error message.
+        """
+        message = f"[RBS_ERROR] [{datetime.now().strftime('%H:%M:%S')}] [{self.Name}]: {msg}"
+        if self.logging_rbs:
+            print(f"{C_ERROR}{message}{C_RESET}")
+        else:
+            self.logger.error(message)
+
+    def SetLogLevel(self, level: Union[int, str] = 1, logger: str = "RBS") -> None:
         """
         Sets the log verbosity level for the application.
 
         Parameters
         ----------
-        level : int
-            Verbosity level to set. Higher values enable more detailed debug output.
+        level : int or str, optional
+            RBS verbosity level or standard logger level name.
+            If an integer is provided, it is mapped as:
+            - 0: ERROR
+            - 1: INFO
+            - 2: DEBUG
+            - 3: WARN
+            If a string is provided, it may be one of the standard logger
+            level names such as "ERROR", "WARNING", "INFO", or "DEBUG".
 
         Returns
         -------
         None
-            This method updates the stored verbosity level.
+            This method updates the stored verbosity and logger level.
         """
-        self._verbose = level
-        # self.logger.setLevel(level.upper())
+        level_map = {
+            0: logging.ERROR,
+            1: logging.INFO,
+            2: logging.DEBUG,
+            3: logging.WARNING,
+        }
+        string_to_verbose = {
+            "ERROR": 0,
+            "INFO": 1,
+            "DEBUG": 2,
+            "WARN": 1,
+            "WARNING": 1,
+        }
 
-    def GetLogLevel(self) -> int:
+        self.logging_rbs = logger.upper() == "RBS"
+
+        if isinstance(level, int):
+            self._verbose = level
+            logger_level = level_map.get(level, logging.INFO)
+        else:
+            level_name = str(level).upper()
+            self._verbose = string_to_verbose.get(level_name, 1)
+            logger_level = getattr(logging, level_name, logging.INFO)
+
+        if not self.logging_rbs:
+            self.logger.setLevel(logger_level)
+
+    def GetLogLevel(self) -> Union[int, str]:
         """
         Retrieve the current log level.
 
         Returns
         -------
-        int
-            Current verbosity level.
+        int or str
+            When `logging_rbs` is enabled, returns the current RBS verbosity level.
+            When `logging_rbs` is disabled, returns the configured logger level name.
         """
-        return self._verbose
-        # return self.logger.level
+        if self.logging_rbs:
+            print(f"Logger: internal RBS - level: {self._verbose}")
+            return self._verbose
+
+        print(f"Logger: Python logger - level: {logging.getLevelName(self.logger.level)}")
+        return logging.getLevelName(self.logger.level)
 
 
 class _struct:
@@ -294,7 +512,7 @@ class load_params(_struct):
         Center of mass expressed in the tool coordinate system, shape ``(3,)``.
         Default is a zero vector.
     inertia : numpy.ndarray, optional
-        3×3 inertia matrix about the tool's coordinate frame origin.
+        Inertia matrix (3, 3) about the tool's coordinate frame origin.
         Default is a zero matrix.
 
     Attributes
@@ -480,15 +698,17 @@ def ismatrix(x: np.ndarray, shape: Optional[Union[int, Tuple[int, int]]] = None)
     bool
         True if x has required dimensions
     """
-    if isinstance(x, np.ndarray):
-        if shape is None:
-            return len(x.shape) == 2
-        elif isscalar(shape) or len(shape) == 1:
-            return x.shape[-1] == shape
-        else:
-            return x.shape == shape
-    else:
+    if not isinstance(x, np.ndarray) or x.ndim != 2:
         return False
+
+    if shape is None:
+        return True
+    elif isscalar(shape):
+        return x.shape[-1] == shape
+    elif len(shape) == 1:
+        return x.shape[-1] == shape[0]
+    else:
+        return x.shape == shape
 
 
 def ismatrixarray(x: np.ndarray, shape: Optional[Union[int, Tuple[int, int]]] = None) -> bool:
@@ -613,7 +833,12 @@ def isskewsymmetric(S: np.ndarray, tol: float = 100) -> bool:
     bool
         True if S is skew-symmetric
     """
-    return isinstance(S, np.ndarray) and np.linalg.norm(S + S.T) < tol * _eps
+    return (
+        isinstance(S, np.ndarray)
+        and S.ndim == 2
+        and S.shape[0] == S.shape[1]
+        and np.linalg.norm(S + S.T) < tol * _eps
+    )
 
 
 def isquaternion(Q: Any) -> bool:
@@ -722,28 +947,37 @@ def grad(fun: Callable[[np.ndarray], float], x0: ArrayLike, dx: ArrayLike = 0.00
     ValueError
         Wrong arguments size
     """
-    x0 = np.asarray(x0, dtype="float")
-    dx = np.asarray(dx, dtype="float")
-    n = x0.size
-    if n == 1:
-        if not x0.size == dx.size:
-            raise ValueError("Parameters have to be same size")
-        return (fun(x0 + dx) - fun(x0 - dx)) / (2 * dx)
-    else:
-        if isscalar(dx):
-            dx = np.ones(x0.shape) * dx
-        elif not x0.shape == dx.shape:
-            raise ValueError("Parameters have to be same size")
-        g = np.empty(n)
-        u = np.copy(x0)
-        for i in range(n):
-            u[i] = x0[i] + dx[i]
-            f1 = fun(u)
-            u[i] = x0[i] - dx[i]
-            f2 = fun(u)
-            g[i] = (f1 - f2) / (2 * dx[i])
-        return g
+    x0 = np.asarray(x0, dtype=float)
+    dx = np.asarray(dx, dtype=float)
 
+    if x0.ndim == 0:
+        x0 = x0.reshape(1)
+
+    if dx.ndim == 0:
+        dx = np.full_like(x0, float(dx))
+    elif dx.shape != x0.shape:
+        raise ValueError("x0 and dx must have the same shape")
+
+    if np.any(dx == 0):
+        raise ValueError("dx must be nonzero")
+
+    g = np.empty_like(x0)
+
+    for i in range(x0.size):
+        u = x0.copy()
+        u[i] += dx[i]
+        f1 = fun(u)
+
+        u = x0.copy()
+        u[i] -= dx[i]
+        f2 = fun(u)
+
+        g[i] = (f1 - f2) / (2 * dx[i])
+
+    if g.size == 1:
+        return float(g[0])
+
+    return g
 
 def hessmat(fun: Callable[[np.ndarray], float], x0: np.ndarray, delta: Optional[ArrayLike] = None) -> np.ndarray:
     """
@@ -887,69 +1121,191 @@ def smoothstep3(x: float, x_min: float, x_max: float) -> float:
     return x * x * (3 - 2 * x)
 
 
-def fit3dcirc(X: np.ndarray, pl: bool = False) -> Union[
-    Tuple[np.ndarray, np.ndarray, float, np.ndarray],
-    Tuple[np.ndarray, np.ndarray, float, np.ndarray, list],
-]:
-    """
-    Fit a circle to a set of 3D points.
+def fit3dcirc(X: np.ndarray, pl: bool = False) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    """Fit a circle to a set of 3D points.
+
+    The points are first projected onto their best-fit plane. A circle
+    is then fitted to the projected 2D coordinates using linear least
+    squares.
 
     Parameters
     ----------
     X : np.ndarray
-        Set of points (n x 3)
+        Input points with shape ``(n, 3)``.
     pl : bool, optional
-        Flag for plot (optional, default False).
+        If ``True``, plot the input points and fitted circle.
 
     Returns
     -------
-    pc : array of floats
-        Circle center point (3 x 1)
-    n : array of floats
-        Normal to circle plane (3 x 1)
+    pc : np.ndarray
+        Circle center with shape ``(3,)``.
+    n : np.ndarray
+        Unit normal to the circle plane with shape ``(3,)``.
     r : float
         Circle radius.
-    R : array of floats
-        Circle frame rotation (3 x 3).
+    R : np.ndarray
+        Right-handed circle-frame rotation matrix with shape ``(3, 3)``.
+        The first two columns span the circle plane and the third column
+        is the plane normal.
+
+    Raises
+    ------
+    ValueError
+        If the input is invalid or the points do not define a unique
+        circle.
     """
+    X = np.asarray(X, dtype=float)
+
+    if X.ndim != 2 or X.shape[1] != 3:
+        raise ValueError(f"X must have shape (n, 3), got {X.shape}")
+
+    if X.shape[0] < 3:
+        raise ValueError("At least three points are required")
+
+    if not np.all(np.isfinite(X)):
+        raise ValueError("X must contain only finite values")
+
+    # Point-cloud centroid.
     Xm = np.mean(X, axis=0)
     dX = X - Xm
-    U, S, V = np.linalg.svd(dX, full_matrices=False)
-    Q = V[:, :2]  # basis of the plane
-    dX = dX @ Q
-    xc = dX[:, 0]
-    yc = dX[:, 1]
-    A = np.column_stack((xc**2 + yc**2, -2 * xc, -2 * yc))
 
-    if np.linalg.matrix_rank(A) < 3:
-        pc = Xm
-        n = np.array([0, 0, 0])
-        r = 0
-        R = np.eye(3)
-        h = []
-        return pc, n, r, R, h
+    # Principal directions of the point cloud.
+    _, singular_values, Vh = np.linalg.svd(dX, full_matrices=False)
 
-    P = np.linalg.lstsq(A, np.ones(xc.shape), rcond=None)[0]
-    a = P[0]
-    P /= a
-    r = np.sqrt(P[1] ** 2 + P[2] ** 2 + 1 / a)
-    pc = Xm + Q @ P[1:3]
+    tolerance = np.finfo(float).eps * max(X.shape) * singular_values[0]
+
+    # At least two independent directions are needed.
+    if singular_values[1] <= tolerance:
+        raise ValueError("Points are coincident or collinear and do not define a circle")
+
+    # First two right-singular vectors span the best-fit plane.
+    Q = Vh.T[:, :2]
+
+    # Ensure a right-handed orthonormal frame.
     n = np.cross(Q[:, 0], Q[:, 1])
+    n /= np.linalg.norm(n)
+
+    Q[:, 1] = np.cross(n, Q[:, 0])
+    Q[:, 1] /= np.linalg.norm(Q[:, 1])
+
     R = np.column_stack((Q, n))
 
-    h = []
+    # Coordinates relative to the centroid in the fitted plane.
+    xy = dX @ Q
+    xc = xy[:, 0]
+    yc = xy[:, 1]
+
+    # Circle equation:
+    #
+    # a * (x^2 + y^2) - 2*b*x - 2*c*y = 1
+    #
+    # Circle center in plane coordinates: [b/a, c/a]
+    # Radius: sqrt((b/a)^2 + (c/a)^2 + 1/a)
+    A = np.column_stack((xc**2 + yc**2, -2.0 * xc, -2.0 * yc))
+
+    if np.linalg.matrix_rank(A) < 3:
+        raise ValueError("Points do not define a unique circle")
+
+    coefficients, *_ = np.linalg.lstsq(A, np.ones(X.shape[0]), rcond=None)
+
+    a, b, c = coefficients
+
+    if np.isclose(a, 0.0):
+        raise ValueError("Circle fit is degenerate")
+
+    center_2d = np.array([b / a, c / a])
+    radius_squared = center_2d @ center_2d + 1.0 / a
+
+    if radius_squared <= 0.0:
+        raise ValueError("Circle fit produced a non-positive squared radius")
+
+    r = float(np.sqrt(radius_squared))
+    pc = Xm + Q @ center_2d
+
     if pl:
-        theta = np.linspace(0, 2 * np.pi, num=100)
-        pc = np.expand_dims(pc, 1)
-        pc = np.repeat(pc, 100, axis=1)
-        c = pc + r * Q @ np.array([np.cos(theta), np.sin(theta)])
-        plt.axes(projection="3d")
-        plt.plot(X[:, 0], X[:, 1], X[:, 2], ".", label="Points")
-        plt.plot(c[0, :], c[1, :], c[2, :], color=[0.6, 0.6, 0.6])
-        plt.plot(pc[0], pc[1], pc[2], "k.", markersize=5)
-        plt.title("Fit circle to points")
+        theta = np.linspace(0.0, 2.0 * np.pi, num=200)
+
+        circle_2d = r * np.vstack((np.cos(theta), np.sin(theta)))
+
+        circle_3d = pc[:, None] + Q @ circle_2d
+
+        ax = plt.figure().add_subplot(projection="3d")
+
+        ax.plot(X[:, 0], X[:, 1], X[:, 2], ".", label="Points")
+
+        ax.plot(circle_3d[0], circle_3d[1], circle_3d[2], label="Fitted circle")
+
+        ax.plot(pc[0], pc[1], pc[2], "k.", markersize=6, label="Center")
+
+        ax.set_title("Fit circle to 3D points")
+        ax.legend()
 
     return pc, n, r, R
+
+
+def fitplane(points: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit a plane to a set of 3D points.
+
+    Parameters
+    ----------
+    points : np.ndarray
+        Points with shape ``(n, 3)``.
+
+    Returns
+    -------
+    n : np.ndarray
+        Unit normal vector with shape ``(3,)``.
+    R : np.ndarray
+        Right-handed orthonormal basis with shape ``(3, 3)``.
+        The first two columns span the plane and the third column is
+        the plane normal.
+    p : np.ndarray
+        Centroid of the points and a point on the fitted plane,
+        with shape ``(3,)``.
+
+    Raises
+    ------
+    ValueError
+        If the input does not have shape ``(n, 3)``, contains fewer
+        than three points, or does not define a unique plane.
+    """
+    points = np.asarray(points, dtype=float)
+
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"points must have shape (n, 3), got {points.shape}")
+
+    if points.shape[0] < 3:
+        raise ValueError("At least three points are required")
+
+    if not np.all(np.isfinite(points)):
+        raise ValueError("points must contain only finite values")
+
+    p = np.mean(points, axis=0)
+    X = points - p
+
+    # Symmetric scatter matrix.
+    scatter = X.T @ X
+
+    # eigh returns eigenvalues in ascending order.
+    eigvals, eigvecs = np.linalg.eigh(scatter)
+
+    # If the second eigenvalue is approximately zero, the points are
+    # coincident or collinear and do not define a unique plane.
+    tolerance = np.finfo(float).eps * max(points.shape[0], 3) * max(eigvals[-1], 1.0)
+
+    if eigvals[1] <= tolerance:
+        raise ValueError("Points do not define a unique plane")
+
+    n = eigvecs[:, 0]
+    tangent1 = eigvecs[:, 2]
+
+    # Construct the second tangent so the basis is right-handed.
+    tangent2 = np.cross(n, tangent1)
+    tangent2 /= np.linalg.norm(tangent2)
+
+    R = np.column_stack((tangent1, tangent2, n))
+
+    return n, R, p
 
 
 def fitplane(points: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1037,6 +1393,9 @@ def motion_for_load_est(r: Any, q_init: Optional[np.ndarray] = None, n: int = 50
     ----------
     r : Any
         Robot object with an attached force/torque sensor.
+    q_init : np.ndarray, optional
+        Initial joint configuration. The robot's home configuration is used
+        when this parameter is omitted.
     n : int, optional
         Number of samples to collect. Default is 50.
 
@@ -1044,7 +1403,7 @@ def motion_for_load_est(r: Any, q_init: Optional[np.ndarray] = None, n: int = 50
     -------
     Ft : np.ndarray, shape (n, 6)
         Measured forces/torques for each sample.
-    Rt : np.ndarray, shape (3, 3, n)
+    Rt : np.ndarray, shape (n, 3, 3)
         Measured sensor orientations as rotation matrices for each sample.
 
     Raises
@@ -1054,6 +1413,14 @@ def motion_for_load_est(r: Any, q_init: Optional[np.ndarray] = None, n: int = 50
     """
     if q_init is None:
         q_init = r.q_home
+
+    nj = int(r.nj)
+    if nj < 1:
+        raise ValueError("The robot must have at least one joint")
+    q_init = vector(q_init, dim=nj)
+
+    perturbation_mask = np.zeros(nj)
+    perturbation_mask[-min(3, nj) :] = 1.0
 
     Ft = np.full((n, 6), np.nan)
     Rt = np.full((n, 3, 3), np.nan)
@@ -1070,8 +1437,7 @@ def motion_for_load_est(r: Any, q_init: Optional[np.ndarray] = None, n: int = 50
         print(f"{i + 1} of {n}")
 
         # Random perturbation of last three joints
-        mask = np.array([0, 0, 0, 0, 1, 1, 1], dtype=float)
-        delta = mask * (np.random.rand(r.nj) - 0.5) * 2
+        delta = perturbation_mask * (np.random.rand(nj) - 0.5) * 2
         qx = q_init + delta
 
         r.JMove(qx)  # move in 1 second
@@ -1097,33 +1463,33 @@ def load_est(Ft: ArrayLike, Rt: ArrayLike) -> Tuple[float, np.ndarray, np.ndarra
     Parameters
     ----------
         Ft : ArrayLike
-            Force/torque measurements (n x 6) or (6 x n) numpy array.
+            Force/torque measurements (n, 6) numpy array.
         Rt : ArrayLike
-            Sensor orientation matrix (3 x 3 x n) or quaternions (n x 4) numpy array.
+            Sensor orientation matrix (n, 3, 3) or quaternions (n, 4) numpy array.
 
     Returns
     -------
         mass: Estimated mass load.
-        COM: Estimated center of mass (3 x 1 numpy array).
-        Off: Sensor offset (6 x 1 numpy array).
+        COM: Estimated center of mass (3, ) numpy array.
+        Off: Sensor offset (6, ) numpy array.
     """
     Ft = np.asarray(Ft, dtype="float")
     Rt = np.asarray(Rt, dtype="float")
-    if Ft.shape[0] == 6:
-        F = Ft[0:3, :].T
-        M = Ft[3:6, :].T
-        n = Ft.shape[1]
-    else:
+    if Ft.shape[1] == 6:
         F = Ft[:, 0:3]
         M = Ft[:, 3:6]
         n = Ft.shape[0]
+    else:
+        raise TypeError(f"F/T input shape {Ft.shape} is not correct. It must be (n, 6)")
 
     if len(Rt.shape) == 3:
         R = Rt
+        if Rt.shape[1] != 3 and Rt.shape[2] != 3:
+            raise TypeError(f"R input shape {Rt.shape} is not correct. It must be (n, 3, 3)")
     else:
         R = np.zeros((n, 3, 3))
-        if Rt.shape[0] != 4:
-            raise TypeError("Wrong input size")
+        if Rt.shape[1] != 4:
+            raise TypeError(f"R input shape {Rt.shape} is not correct. It must be (n, 4)")
         R = Quaternion.array(Rt).to_rotation_matrix
 
     A = R[:, 2, :]
@@ -1291,48 +1657,77 @@ def dist2lines(p1: ArrayLike, dir1: ArrayLike, p2: ArrayLike, dir2: ArrayLike, *
 
 
 def normalize(x: ArrayLike, eps: float = _eps) -> np.ndarray:
-    """
-    Normalize homogeneous matrix, rotation matrix, or vector.
+    """Normalize vectors or project matrices onto valid spatial transforms.
+
+    Vectors are normalized along the last axis. A 3x3 matrix is
+    projected onto the nearest proper rotation matrix in SO(3). For a
+    4x4 homogeneous transformation, the rotation block is projected
+    onto SO(3), the translation is preserved, and the last row is set
+    to ``[0, 0, 0, 1]``.
 
     Parameters
     ----------
     x : ArrayLike
-        Homogeneous transformation matrix (4 x 4), rotation matrix (3 x 3),
-        or vector
+        Vector, array of vectors, rotation matrix ``(3, 3)``, or
+        homogeneous transformation matrix ``(4, 4)``.
     eps : float, optional
-        Small threshold to prevent division by zero.
+        Minimum allowed vector norm.
 
     Returns
     -------
-    array of floats
-        Normalized transformation matrix (4 x 4), rotation matrix (3 x 3), or vector
+    np.ndarray
+        Normalized vector or corrected matrix.
 
     Raises
     ------
     TypeError
-        Wrong argument shape or type
+        If the input is scalar or has an unsupported square-matrix
+        shape.
     ValueError
-        If any input has zero norm.
+        If a vector has a near-zero norm or the input contains
+        non-finite values.
     """
-    x = np.array(x)
-    if x.shape == (3, 3):
-        n = np.linalg.norm(x)
-        if n < _eps:
-            raise ValueError("Rotation matrix has zero norm")
-        return x / n
-    elif x.shape == (4, 4):
-        T = x.copy()
-        n = np.linalg.norm(T[0:3, 0:3])
-        if n < _eps:
-            raise ValueError("Rotation part has zero norm")
-        T[0:3, 0:3] = T[0:3, 0:3] / n
-        return T
-    else:
-        n = np.linalg.norm(x, axis=-1, keepdims=True)
-        if np.any(n < eps):  # Check if any norm is too small
-            raise ValueError("Vector has zero norm or is too close to zero.")
+    x = np.asarray(x, dtype=float)
 
-        return x / n  # Normalize each vector
+    if x.ndim == 0:
+        raise TypeError("Input must be a vector or matrix")
+
+    if not np.all(np.isfinite(x)):
+        raise ValueError("Input must contain only finite values")
+
+    def project_to_rotation(A: np.ndarray) -> np.ndarray:
+        """Project a 3x3 matrix onto the nearest proper rotation."""
+        U, _, Vt = np.linalg.svd(A)
+
+        # U @ Vt is the nearest orthogonal matrix. The diagonal
+        # correction ensures determinant +1 rather than -1.
+        correction = np.eye(3)
+        correction[-1, -1] = np.sign(np.linalg.det(U @ Vt))
+
+        return U @ correction @ Vt
+
+    # Rotation matrix
+    if x.shape == (3, 3):
+        return project_to_rotation(x)
+
+    # Homogeneous transformation
+    if x.shape == (4, 4):
+        T = x.copy()
+        T[:3, :3] = project_to_rotation(T[:3, :3])
+        T[3, :] = [0.0, 0.0, 0.0, 1.0]
+        return T
+
+    # Avoid interpreting unsupported square matrices as arrays of vectors.
+    if x.ndim == 2 and x.shape[0] == x.shape[1]:
+        raise TypeError(f"Unsupported square matrix shape {x.shape}; " "expected (3, 3) or (4, 4)")
+
+    # Vector or array of vectors
+    norms = np.linalg.norm(x, axis=-1, keepdims=True)
+
+    if np.any(norms < eps):
+        raise ValueError("At least one vector has zero norm or is too close to zero")
+
+    return x / norms
 
 
 def vecnormalize(x: ArrayLike) -> np.ndarray:
@@ -1384,7 +1779,7 @@ def gradientPath_np(path: ArrayLike, path_par: Optional[ArrayLike] = None) -> np
     if path_par is None:
         return np.gradient(path, axis=0)
     else:
-        if isscalar(path):
+        if isscalar(path_par):
             return np.gradient(path, path_par, axis=0)
         else:
             s = vector(path_par)
@@ -1596,20 +1991,21 @@ def filtfilt(signal_data: np.ndarray, cutoff: Union[float, ArrayLike] = 0.1, fs:
 
     Returns
     -------
-    np.ndarray, shape (N, M)
-        The filtered signals with zero-phase distortion.
+    np.ndarray
+        Filtered signal with the same shape as `signal_data`.
     """
-    signal_data = np.atleast_2d(signal_data)  # Ensure 2D (N, M) shape
+    signal_data = np.asarray(signal_data)
+    if signal_data.ndim not in (1, 2):
+        raise ValueError("signal_data must be a one- or two-dimensional array")
+
     nyquist = 0.5 * fs
     norm_cutoff = np.array(cutoff) / nyquist
 
     # Design Butterworth filter
     b, a = signal.butter(order, norm_cutoff, btype=filter_type, analog=False)
 
-    # Apply filtfilt on each column independently
-    filtered_signals = np.apply_along_axis(lambda x: signal.filtfilt(b, a, x), axis=0, arr=signal_data)
-
-    return filtered_signals
+    # Filter a vector directly or each column of a matrix along the sample axis.
+    return signal.filtfilt(b, a, signal_data, axis=0)
 
 
 def find_closest_row(array_2d: np.ndarray, array_1d: np.ndarray) -> Tuple[int, np.ndarray]:
@@ -1762,16 +2158,7 @@ def print_xml(xml_string: str, is_dark: bool = True) -> None:
     display(HTML(f"<style>{formatter.get_style_defs()}</style>{highlighted}"))
 
 
-# ANSI colors
-C_TAG = "\033[95m"  # magenta
-C_ATTR = "\033[94m"  # blue
-C_VALUE = "\033[92m"  # green
-C_TEXT = "\033[0m"  # reset
-C_COMMENT = "\033[90m"  # grey
-C_RESET = "\033[0m"
-
-
-def print_xml_for_console(xml_string: str) -> str:
+def print_xml_for_console(xml_string: str) -> None:
     """Format XML for console output.
 
     Parameters
@@ -1781,8 +2168,8 @@ def print_xml_for_console(xml_string: str) -> str:
 
     Returns
     -------
-    str
-        Colorized XML string formatted for terminal output.
+    None
+        This function prints the colorized XML to standard output.
     """
 
     # ---- Pretty print XML ----
@@ -1862,7 +2249,7 @@ def replace_attr_values_in_xml(xml_text: str, old: str, new: str, substring: boo
     return new_xml, replacements
 
 
-def find_attr_values_in_xml(xml_text: str, value: str, substring: bool = False) -> tuple[str, int]:
+def find_attr_values_in_xml(xml_text: str, value: str, substring: bool = False) -> List[List[str]]:
     """Find XML attributes whose values match a target string.
 
     Parameters
@@ -1882,7 +2269,7 @@ def find_attr_values_in_xml(xml_text: str, value: str, substring: bool = False) 
     root = ET.fromstring(xml_text)
 
     parent = ""
-    elements = []
+    elements: List[List[str]] = []
     for elem in root.iter():
         elem_type = elem.tag
         elem_name = elem.attrib.get("name", "(no-name)")

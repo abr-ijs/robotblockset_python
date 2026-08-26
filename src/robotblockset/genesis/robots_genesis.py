@@ -12,11 +12,11 @@ try:
     import genesis as gs
     from genesis.repr_base import RBC
 except Exception as e:
-    raise e from RuntimeError("Genesis not installed. \nYou can install genesis through pip:\n   pip install genesis-world")
+    raise ModuleNotFoundError(f"{e}\nGenesis not installed. \nYou can install genesis through pip:\n   pip install genesis-world") from None
 try:
     import torch
 except Exception as e:
-    raise e from RuntimeError("Torch not installed. \nYou have to install it")
+    raise ModuleNotFoundError(f"{e}\nTorch not installed. \nYou have to install it") from None
 
 from robotblockset.tools import isvector, vector
 from robotblockset.transformations import map_pose
@@ -79,7 +79,7 @@ class robot_genesis(robot):
         self.GetState()
         self.ResetCurrentTarget()
         self.ResetTime()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     def simtime(self) -> float:
         """

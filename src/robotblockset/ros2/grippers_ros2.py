@@ -16,14 +16,14 @@ try:
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed or sourced.")
+    raise RuntimeError("ROS2 rclpy not installed or sourced.") from None
 
 try:
     from franka_msgs.action import Grasp, Homing, Move
     from std_srvs.srv import Trigger
     from sensor_msgs.msg import JointState
 except Exception as e:
-    raise e from RuntimeError("Problems with importing ROS2 messages. Check if franka_msgs and std_srvs are installed.")
+    raise RuntimeError("Problems with importing ROS2 messages. Check if franka_msgs and std_srvs are installed.") from None
 
 from robotblockset.grippers import gripper
 from robotblockset.robots import robot
@@ -68,6 +68,7 @@ class FrankaGripper(gripper):
         **kwargs : Any
             Additional keyword arguments for future extensions or configuration.
         """
+        gripper.__init__(self, **kwargs)
         self.Name = "Franka:Gripper:ROS2"
         self.GripperTagNames = "gripper"
         self.Robot = robot
@@ -122,7 +123,7 @@ class FrankaGripper(gripper):
             10,
         )
 
-        self.Message("Created", 2)
+        self.DebugMessage("Created")
 
     def __del__(self) -> None:
         """Shut down the internal node and executor when used standalone."""

@@ -330,7 +330,7 @@ def reconfigure_base_from_tcp(
     if motion_enable:
         platform.Message("Reconfiguration started", 1)
         robot.EEFixed = True
-        robot.Message("TCP fixed", 2)
+        robot.DebugMessage("TCP fixed")
 
         platform.ResetCurrentTarget()
         robot.ResetCurrentTarget()
@@ -349,7 +349,7 @@ def reconfigure_base_from_tcp(
         robot.Abort()
         robot.GetState()
         robot.EEFixed = False
-        robot.Message("TCP released", 2)
+        robot.DebugMessage("TCP released")
         platform.Message("Reconfiguration finished", 1)
 
     if return_debug:
@@ -452,7 +452,7 @@ def track_panda_vf(
             return 0
 
         if platform.Robot is None:
-            platform.Message("No robot attached to platform!", 1)
+            platform.ErrorMessage("No robot attached to platform!")
             return 2
 
         dt = platform.tsamp

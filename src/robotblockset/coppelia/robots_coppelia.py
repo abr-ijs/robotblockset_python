@@ -25,7 +25,7 @@ from robotblockset.rbs_typing import ArrayLike, HomogeneousMatrixType, JointConf
 try:
     from coppeliasim_zmqremoteapi_client import RemoteAPIClient
 except Exception as e:
-    raise e from RuntimeError("Python interface for CoppeliaSim not installed. \nYou can install it  through pip:\n   pip install coppeliasim-zmqremoteapi-client")
+    raise RuntimeError("Python interface for CoppeliaSim not installed. \nYou can install it  through pip:\n   pip install coppeliasim-zmqremoteapi-client") from None
 
 c_float_p = ctypes.POINTER(ctypes.c_float)
 
@@ -223,7 +223,7 @@ class robot_coppelia(robot):
         self.GetState()
         self.ResetCurrentTarget()
         self.ResetTime()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     def GetState(self) -> None:
         """
@@ -262,7 +262,7 @@ class robot_coppelia(robot):
             if self._TCPHandle is not None:
                 _x = self.sim.getObjectPose(self._TCPHandle | self.sim.handleflag_wxyzquat, -1)
                 self._actual.x = self.WorldToBase(_x)
-                _pd, _w = self.sim.getObjectVelocity(self._TCPHandle, -1)
+                _pd, _w = self.sim.getObjectVelocity(self._TCPHandle)
                 _v = np.concatenate([_pd, _w])
                 self._actual.v = self.WorldToBase(_v, typ="Twist")
             else:
@@ -300,17 +300,6 @@ class robot_coppelia(robot):
         """
         return self.sim.getSimulationState() != self.sim.simulation_stopped
 
-    def isActive(self) -> bool:
-        """
-        Check if the robot target is active.
-
-        Returns
-        -------
-        bool
-            Indicating if the robot target is active.
-        """
-        return True
-
     def Restart(self, qpos: Optional[JointConfigurationType] = None) -> None:
         """
         Restart the simulation.
@@ -333,7 +322,7 @@ class robot_coppelia(robot):
         t0 = self.simtime()
         while self.sim.getSimulationState() != self.sim.simulation_stopped:
             if (self.simtime() - t0) > 10.0:
-                self.WarningMessage("Simulation did not stop within 10 seconds", 2)
+                self.WarningMessage("Simulation did not stop within 10 seconds")
                 return
             sleep(0.1)
         self.sim.startSimulation()
@@ -424,7 +413,7 @@ class robot_coppelia(robot):
         if isinstance(ide, str):
             handle = self.sim.getObject(ide, {"noError": True})
             if handle == -1:
-                self.Message(f"No object with name '{ide}' exists", 2)
+                self.WarningMessage(f"No object with name '{ide}' exists")
                 return None
         else:
             handle = ide
@@ -461,7 +450,7 @@ class robot_coppelia(robot):
             if isinstance(ide, str):
                 handle = self.sim.getObject(ide, {"noError": True})
                 if handle == -1:
-                    self.Message(f"No object with name '{ide}' exists", 2)
+                    self.WarningMessage(f"No object with name '{ide}' exists")
                     return None
             else:
                 handle = ide
@@ -515,14 +504,13 @@ class lwr(robot_coppelia, lwr_spec):
             This constructor initializes the LWR robot wrapper in place.
         """
         lwr_spec.__init__(self)
-        self.joint_k = [1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0]
         self.BaseOffset = rp2t(rot_z(np.pi), [0.0, 0.0, 0.059])  # Robot base offset between Coppelia and correct model
-        self.joint_k = 1.0  # Joint position factors between Coppelia and correct model
+        self.joint_k = np.array([1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0])  # Joint position factors between Coppelia and correct model
         robot_coppelia.__init__(self, robot_name, **kwargs)
 
     def __del__(self) -> None:
         robot_coppelia.__del__(self)
-        self.Message("Robot deleted", 2)
+        self.DebugMessage("Robot deleted")
 
 
 class ur10(robot_coppelia, ur10_spec):
@@ -550,7 +538,7 @@ class ur10(robot_coppelia, ur10_spec):
 
     def __del__(self) -> None:
         robot_coppelia.__del__(self)
-        self.Message("Robot deleted", 2)
+        self.DebugMessage("Robot deleted")
 
 
 class panda(robot_coppelia, panda_spec):
@@ -580,7 +568,7 @@ class panda(robot_coppelia, panda_spec):
 
     def __del__(self) -> None:
         robot_coppelia.__del__(self)
-        self.Message("Robot deleted", 2)
+        self.DebugMessage("Robot deleted")
 
 
 class iiwa(robot_coppelia, iiwa_spec):
@@ -610,7 +598,7 @@ class iiwa(robot_coppelia, iiwa_spec):
 
     def __del__(self) -> None:
         robot_coppelia.__del__(self)
-        self.Message("Robot deleted", 2)
+        self.DebugMessage("Robot deleted")
 
 
 if __name__ == "__main__":

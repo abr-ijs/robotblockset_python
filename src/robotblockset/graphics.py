@@ -18,11 +18,11 @@ try:
     import matplotlib.pyplot as plt
     from mpl_toolkits.mplot3d.art3d import Line3D
 except Exception as e:
-    raise e from RuntimeError("Python module matplotlib not installed. \nYou can install it through pip:\n   pip install matplotlib")
+    raise ModuleNotFoundError(f"{e}\nPython module matplotlib not installed. \nYou can install it through pip:\n   pip install matplotlib") from None
 
 from robotblockset.transformations import map_pose
 from robotblockset.tools import gradientCartesianPath, gradientPath, isscalar, rbs_type, vecnormalize, vector
-from robotblockset.rbs_typing import ArrayLike, HomogeneousMatricesType, JointPathType, NumpyFloatImageType, NumpyIntImageType, OpenCVIntImageType, Poses3DType, QuaternionsType, RotationMatricesType, TimesType, Vector3DType, WrenchType
+from robotblockset.rbs_typing import Accelerations3DType, ArrayLike, HomogeneousMatricesType, JointPathType, NumpyFloatImageType, NumpyIntImageType, OpenCVIntImageType, Poses3DType, QuaternionsType, RotationMatricesType, TimesType, Vector3DType, Velocities3DType, WrenchType
 
 
 def plotucs(x: ArrayLike, UCS_length: ArrayLike = np.ones(3), UCS_linewidth: float = 1, UCS_labels: Optional[Sequence[str]] = None, UCS_handles: Optional[List[Any]] = None, ax: Optional[plt.Axes] = None) -> Tuple[List[Any], plt.Axes]:
@@ -44,7 +44,8 @@ def plotucs(x: ArrayLike, UCS_length: ArrayLike = np.ones(3), UCS_linewidth: flo
     UCS_labels : Sequence[str], optional
         Labels for UCS axes, by default None.
     UCS_handles : List[Any], optional
-        Handles used for updating UCS, by default None.
+        Handles used for updating UCS. Updated handles are included in the
+        returned handle list, by default None.
     ax : plt.Axes, optional
         Axes used to plot UCS, by default None.
 
@@ -120,18 +121,23 @@ def plotucs(x: ArrayLike, UCS_length: ArrayLike = np.ones(3), UCS_linewidth: flo
             UCS_handles[i].set_xdata([0, R[0, i] * UCS_length[i]] + p[0])
             UCS_handles[i].set_ydata([0, R[1, i] * UCS_length[i]] + p[1])
             UCS_handles[i].set_3d_properties([0, R[2, i] * UCS_length[i]] + p[2])
+        hx.extend(UCS_handles[:3])
 
     if UCS_labels:
         for i, _lab in enumerate(UCS_labels):
-            hx.append(
-                ax.text(
-                    R[0, i] * UCS_length[i] + p[0],
-                    R[1, i] * UCS_length[i] + p[1],
-                    R[2, i] * UCS_length[i] + p[2],
-                    _lab,
-                    color=c[i],
-                )
+            label_position = (
+                R[0, i] * UCS_length[i] + p[0],
+                R[1, i] * UCS_length[i] + p[1],
+                R[2, i] * UCS_length[i] + p[2],
             )
+            if UCS_handles and len(UCS_handles) > i + 3:
+                label_handle = UCS_handles[i + 3]
+                label_handle.set_position(label_position[:2])
+                label_handle.set_3d_properties(label_position[2])
+                label_handle.set_text(_lab)
+            else:
+                label_handle = ax.text(*label_position, _lab, color=c[i])
+            hx.append(label_handle)
 
     return hx, ax
 
@@ -182,14 +188,17 @@ def plotspheregrid(radius: float = 1.0, alpha: float = 1.0, pos: Vector3DType = 
     if len(p) != 3:
         raise ValueError("Invalid 'pos' argument. It should be a 3-element numeric array.")
 
-    if not isinstance(radius, (int, float)):
+    if not isinstance(radius, (int, float, np.integer, np.floating)):
         raise ValueError("Invalid 'radius' argument. It should be a scalar numeric value.")
+    radius = float(radius)
 
-    if not isinstance(N, int) or N < 12:
+    if not isinstance(N, (int, np.integer)) or N < 12:
         raise ValueError("Invalid 'N' argument. It should be an integer greater than or equal to 12.")
+    N = int(N)
 
-    if not isinstance(alpha, (int, float)) or alpha < 0 or alpha > 1:
+    if not isinstance(alpha, (int, float, np.integer, np.floating)) or alpha < 0 or alpha > 1:
         raise ValueError("Invalid 'alpha' argument. It should be a numeric value between 0 and 1.")
+    alpha = float(alpha)
 
     # Create sphere grid
     th, phi = np.meshgrid(np.linspace(0, 2 * np.pi, N + 1), np.linspace(0, np.pi, N + 1))
@@ -215,9 +224,9 @@ def plotspheregrid(radius: float = 1.0, alpha: float = 1.0, pos: Vector3DType = 
         )
 
     ax.set_box_aspect([1, 1, 1])
-    ax.set_xlim(-radius, radius)
-    ax.set_ylim(-radius, radius)
-    ax.set_zlim(-radius, radius)
+    ax.set_xlim(p[0] - radius, p[0] + radius)
+    ax.set_ylim(p[1] - radius, p[1] + radius)
+    ax.set_zlim(p[2] - radius, p[2] + radius)
 
     return hx, ax
 
@@ -237,7 +246,7 @@ def plotarrow(p1: Vector3DType, p2: Vector3DType, radius: float = 0.02, head_len
     p2 : Vector3DType
         Final arrow position (3,).
     radius : float, optional
-        Arrow line width, by default 0.02.
+        Arrow line width in points, by default 0.02.
     head_length : float, optional
         Relative arrow head length, by default 0.12.
     head_radius : float, optional
@@ -273,33 +282,36 @@ def plotarrow(p1: Vector3DType, p2: Vector3DType, radius: float = 0.02, head_len
     p2 = vector(p2, dim=3)
     dp = p2 - p1
     dp_norm = np.linalg.norm(dp)
-    radius = np.max((1.0, radius))
+    radius = float(radius)
+    if radius <= 0:
+        raise ValueError("Arrow line width has to be positive")
     head_length = head_length * dp_norm
     head_radius = head_radius * dp_norm
 
-    hx = []
-    phi = np.arctan2(head_radius, head_length)
-    theta = np.arctan2(dp[1], dp[0])
-    hx.append(
+    if dp_norm > 0:
+        direction = dp / dp_norm
+        # Select the coordinate axis least aligned with the arrow to obtain a
+        # stable perpendicular direction for the arrowhead in 3-D.
+        reference = np.eye(3)[np.argmin(np.abs(direction))]
+        perpendicular = np.cross(direction, reference)
+        perpendicular /= np.linalg.norm(perpendicular)
+
+        head_base = p2 - head_length * direction
+        head_1 = head_base + head_radius * perpendicular
+        head_2 = head_base - head_radius * perpendicular
+        arrow_points = np.vstack((p1, p2, head_1, p2, head_2))
+    else:
+        arrow_points = np.vstack((p1, p2))
+
+    hx = [
         ax.plot(
-            [
-                p1[0],
-                p2[0],
-                p2[0] - np.cos(theta + phi) * head_length,
-                p2[0],
-                p2[0] - np.cos(theta - phi) * head_length,
-            ],
-            [
-                p1[1],
-                p2[1],
-                p2[1] - np.sin(theta + phi) * head_length,
-                p2[1],
-                p2[1] - np.sin(theta - phi) * head_length,
-            ],
+            arrow_points[:, 0],
+            arrow_points[:, 1],
+            arrow_points[:, 2],
             color=color,
             linewidth=radius,
         )
-    )
+    ]
     return hx, ax
 
 
@@ -378,16 +390,22 @@ def plotcpos_ori(
     """
     t = rbs_type(t)
     x = map_pose(x=x, T=T, p=p, R=R, Q=Q, out="x")
+    typ = str(typ).upper()
+    graph = str(graph).upper()
+    if typ not in ("POS", "ORI"):
+        raise ValueError("typ must be either 'Pos' or 'Ori'")
+    if graph not in ("TIME", "3D"):
+        raise ValueError("graph must be either 'Time' or '3D'")
 
     if ax is None:
         fig = plt.figure(num=fig_num, figsize=fig_size)
         fig.clear()
-        if np.char.upper(graph) == "3D":
+        if graph == "3D":
             ax = fig.add_subplot(projection="3d")
         else:
             ax = fig.add_subplot()
     else:
-        if np.char.upper(graph) == "3D":
+        if graph == "3D":
             if ax.name != "3d":
                 raise ValueError("Axes projection is not 3D")
         else:
@@ -396,22 +414,22 @@ def plotcpos_ori(
         fig = ax.get_figure()
 
     hx = []
-    if np.char.upper(graph) == "TIME":
-        if np.char.upper(typ) == "POS":
+    if graph == "TIME":
+        if typ == "POS":
             hx.append(ax.plot(t, x[:, 0:3]))
             ax.set_ylabel("$p$")
-        elif np.char.upper(typ) == "ORI":
+        elif typ == "ORI":
             hx.append(ax.plot(t, x[:, 3:]))
             ax.set_ylabel("$Q$")
         ax.set_xlabel("$t$")
         ax.grid(grid)
 
-    elif np.char.upper(graph) == "3D":
-        if np.char.upper(typ) == "POS":
+    elif graph == "3D":
+        if typ == "POS":
             hx.append(ax.plot(x[:, 0], x[:, 1], x[:, 2]))
             if UCS:
                 for i in range(x.shape[0]):
-                    plotucs(x[i, :], UCS_length=0.04)
+                    plotucs(x[i, :], UCS_length=0.04, ax=ax)
             ax.grid(grid)
             ax.axis("equal")
             if label:
@@ -428,11 +446,14 @@ def plotcpos_ori(
             ax.set_xlabel("$x$", fontsize=12)
             ax.set_ylabel("$y$", fontsize=12)
             ax.set_zlabel("$z$", fontsize=12)
-        elif np.char.upper(typ) == "ORI":
+        elif typ == "ORI":
             if grid:
                 plotspheregrid(ax=ax, alpha=alpha)
             ax.axis("off")
-            qq = x[:, np.append(3, np.array(ori_sel) + 3)]
+            ori_sel = np.asarray(ori_sel)
+            if ori_sel.shape != (2,) or not np.issubdtype(ori_sel.dtype, np.integer) or np.any((ori_sel < 1) | (ori_sel > 3)) or ori_sel[0] == ori_sel[1]:
+                raise ValueError("ori_sel must contain two distinct integers selected from {1, 2, 3}")
+            qq = x[:, np.append(3, ori_sel + 3)]
             qq = vecnormalize(qq)
             hx.append(ax.plot(qq[:, 0], qq[:, 1], qq[:, 2]))
             if label:
@@ -452,7 +473,9 @@ def plotcpos_ori(
     return hx, ax
 
 
-def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = None, auxpoints: Optional[Poses3DType] = None, grid: bool = True, UCS: bool = True, label: bool = True, ori_sel: List[int] = [0, 1], normscale: float = 1, fig_num: Union[str, int] = "Cartesian path", fig_size: ArrayLike = (9, 6), **kwargs) -> Tuple[List[Any], List[plt.Axes]]:
+def plotcpath(
+    s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = None, auxpoints: Optional[Poses3DType] = None, grid: bool = True, UCS: bool = True, label: bool = True, ori_sel: List[int] = [1, 2], normscale: float = 1, fig_num: Union[str, int] = "Cartesian path", fig_size: ArrayLike = (9, 6), **kwargs: Any
+) -> Tuple[List[Any], List[plt.Axes]]:
     """
     Plot positions, orientations, velocities, and accelerations for a Cartesian path vs path parameter.
 
@@ -478,7 +501,7 @@ def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = N
     label : bool, optional
         Label points, by default True.
     ori_sel : List[int], optional
-        Selection of quaternion rotations for 3D plot, by default [1, 2].
+        Selection of two quaternions rotations for 3D plot (1, 2 or 3), by default [1, 2]
     normscale : float, optional
         Scale factor for normalizing the path, by default 1.
     fig_num : str, optional
@@ -503,6 +526,7 @@ def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = N
     hx = []
     # 3D positions
     fig_rgt = plt.figure(num=fig_num, figsize=fig_size)
+    fig_rgt.clear()
     ax3d = fig_rgt.add_subplot(position=[0.0, 0.5, 0.38, 0.45], projection="3d")
     # ax3d.set_position([0.0, 0.5, 0.45, 0.45])
     if points is not None:
@@ -516,12 +540,12 @@ def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = N
             for _x in xaux:
                 plotucs(_x, UCS_length=0.04, UCS_linewidth=1)
         for _x in xi:
-            plotucs(_x, UCS_length=0.02, UCS_linewidth=0.25)
+            plotucs(_x, UCS_length=0.025, UCS_linewidth=0.5)
         plotucs(xi[0, :], UCS_length=0.1, UCS_linewidth=2)
     # Labels for points
     if points is not None and label:
         for i in range(points.shape[0]):
-            if i == 1 or any(points[i, :3] != points[i - 1, :3]):
+            if i == 0 or any(points[i, :3] != points[i - 1, :3]):
                 ax3d.text(points[i, 0], points[i, 1], points[i, 2], "$P_" + str(i + 1) + "$")
 
     ax3d.grid(visible=grid)
@@ -529,6 +553,7 @@ def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = N
     ax3d.set_ylabel("y")
     ax3d.set_zlabel("z")
     ax3d.set_title("Generated path positions")
+    ax3d.axis("equal")
 
     # 3D Euler angles
     if nd == 7:
@@ -537,6 +562,9 @@ def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = N
         plotspheregrid(ax=ax3do, alpha=0.1)
         ax3do.axis("off")
         ax3do.set_title("Generated path orientations")
+        ori_sel = np.asarray(ori_sel)
+        if ori_sel.shape != (2,) or not np.issubdtype(ori_sel.dtype, np.integer) or np.any((ori_sel < 1) | (ori_sel > 3)) or ori_sel[0] == ori_sel[1]:
+            raise ValueError("ori_sel must contain two distinct integers selected from {1, 2, 3}")
         if points is not None:
             ptq = vecnormalize(points[:, np.append(3, np.array(ori_sel) + 3)]) * 1.05
             hx.append(ax3do.plot(ptq[:, 0], ptq[:, 1], ptq[:, 2], "r--", linewidth=2))
@@ -548,7 +576,7 @@ def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = N
 
         if points is not None and label:
             for i in range(points.shape[0]):
-                if i == 1 or any(ptq[i, :] != ptq[i - 1, :]):
+                if i == 0 or any(ptq[i, :] != ptq[i - 1, :]):
                     ax3do.text(ptq[i, 0], ptq[i, 1], ptq[i, 2], "$Q_" + str(i + 1) + "$")
 
     # Path responses versis s
@@ -630,7 +658,18 @@ def plotcpath(s: ArrayLike, path: Poses3DType, points: Optional[Poses3DType] = N
     return hx, ax
 
 
-def plotctraj(t: TimesType, xt: Poses3DType, *args: ArrayLike, grid: bool = True, fig_num: Union[str, int] = "Cartesian trajectory", fig_size: ArrayLike = (9, 6), ax: Optional[np.ndarray] = None, **kwargs) -> Tuple[List[Any], np.ndarray]:
+def plotctraj(
+    t: TimesType,
+    xt: Poses3DType,
+    xdt: Optional[Velocities3DType] = None,
+    xddt: Optional[Accelerations3DType] = None,
+    *,
+    grid: bool = True,
+    fig_num: Union[str, int] = "Cartesian trajectory",
+    fig_size: ArrayLike = (9, 6),
+    ax: Optional[np.ndarray] = None,
+    **kwargs,
+) -> Tuple[List[Any], np.ndarray]:
     """
     Plot positions, orientations, velocities, and accelerations for Cartesian trajectory.
 
@@ -644,16 +683,21 @@ def plotctraj(t: TimesType, xt: Poses3DType, *args: ArrayLike, grid: bool = True
         Time array (n,).
     xt : Poses3DType
         Cartesian position trajectory (n, 7).
-    *args : ArrayLike, optional
-        Cartesian velocity and acceleration trajectories (n, 6), by default None.
+    xdt : Velocities3DType, optional
+        Cartesian velocity trajectory (n, 6). If omitted, it is estimated from
+        ``xt``, by default None.
+    xddt : Accelerations3DType, optional
+        Cartesian acceleration trajectory (n, 6). If omitted, it is estimated
+        from ``xdt``, by default None.
     grid : bool, optional
         Grid flag, by default True.
-    fig_num : str, optional
+    fig_num : str or int, optional
         Figure identifier, by default "Cartesian trajectory".
     fig_size : ArrayLike, optional
         Figure size, by default (9, 6)
     ax : np.ndarray, optional
-        List of axes to be used for plot (3, 2), by default None.
+        Axes used for plotting, with shape (3, 2) for pose trajectories or
+        (3,) for position trajectories, by default None.
     **kwargs : optional
         Additional arguments passed to plot commands.
 
@@ -666,15 +710,6 @@ def plotctraj(t: TimesType, xt: Poses3DType, *args: ArrayLike, grid: bool = True
     """
     t = vector(t)
     xt = rbs_type(xt)
-    if len(args) > 0:
-        xdt = rbs_type(args[0])
-    else:
-        xdt = gradientCartesianPath(xt, t)
-    if len(args) > 1:
-        xddt = rbs_type(args[1])
-    else:
-        xddt = gradientPath(xdt, t)
-
     nd = xt.shape[1]
     hx = []
     if nd == 7:
@@ -685,6 +720,15 @@ def plotctraj(t: TimesType, xt: Poses3DType, *args: ArrayLike, grid: bool = True
         else:
             if ax.shape != (3, 2):
                 raise ValueError("Axes have to represent (3, 2) subplots")
+
+        if xdt is None:
+            xdt = gradientCartesianPath(xt, t)
+        else:
+            xdt = rbs_type(xdt)
+        if xddt is None:
+            xddt = gradientPath(xdt, t)
+        else:
+            xddt = rbs_type(xddt)
 
         hx.append(ax[0, 0].plot(t, xt[:, :3], **kwargs))
         ax[0, 0].grid(visible=grid)
@@ -722,8 +766,18 @@ def plotctraj(t: TimesType, xt: Poses3DType, *args: ArrayLike, grid: bool = True
             fig.clear()
             ax = fig.subplots(3, 1)
         else:
-            if ax.shape != (3, 1):
-                raise ValueError("Axes have to represent (3, 1) subplots")
+            if ax.shape != (3,):
+                raise ValueError("Axes have to represent (3,) subplots")
+
+        if xdt is None:
+            xdt = gradientPath(xt, t)
+        else:
+            xdt = rbs_type(xdt)
+        if xddt is None:
+            xddt = gradientPath(xdt, t)
+        else:
+            xddt = rbs_type(xddt)
+            
         hx.append(ax[0].plot(t, xt[:, :3], **kwargs))
         ax[0].grid(visible=grid)
         # ax[0].set_xlabel("$t$")
@@ -743,7 +797,7 @@ def plotctraj(t: TimesType, xt: Poses3DType, *args: ArrayLike, grid: bool = True
     return hx, ax
 
 
-def plotpathpoints(x: Optional[Poses3DType] = None, T: Optional[HomogeneousMatricesType] = None, p: Optional[ArrayLike] = None, label: bool = False, fig_num: Union[str, int] = "Path", fig_size: ArrayLike = (9, 6), ax: Optional[plt.Axes] = None, **kwargs) -> Tuple[List[Any], plt.Axes]:
+def plotpathpoints(x: Optional[Poses3DType] = None, T: Optional[HomogeneousMatricesType] = None, p: Optional[ArrayLike] = None, label: bool = False, fig_num: Union[str, int] = "Path", fig_size: ArrayLike = (9, 6), ax: Optional[plt.Axes] = None, **kwargs: Any) -> Tuple[List[Any], plt.Axes]:
     """
     Plot the path points of a Cartesian trajectory.
 
@@ -766,6 +820,8 @@ def plotpathpoints(x: Optional[Poses3DType] = None, T: Optional[HomogeneousMatri
         Figure size, by default (9, 6)
     ax : plt.Axes, optional
         Axes to be used for plot, by default None.
+    **kwargs : optional
+        Additional arguments passed to the path line plot.
 
     Returns
     -------
@@ -775,22 +831,25 @@ def plotpathpoints(x: Optional[Poses3DType] = None, T: Optional[HomogeneousMatri
         Axes where the points were plotted.
     """
     if ax is None:
-        if plt.get_fignums():
-            ax = plt.gca()
-        else:
-            fig = plt.figure(figsize=fig_size)
-            fig.clear()
-            ax = fig.add_subplot(projection="3d")
+        fig = plt.figure(num=fig_num, figsize=fig_size)
+        fig.clear()
+        ax = fig.add_subplot(projection="3d")
     if ax.name != "3d":
         raise ValueError("Axes projection is not 3D")
 
     points = map_pose(x=x, T=T, p=p, out="p")
+    points = np.asarray(points)
+    if points.ndim != 2 or points.shape[0] <= 1 or points.shape[1] != 3:
+        raise ValueError("At least two Cartesian path points are required")
     hx = []
-    hx.append(ax.plot(points[:, 0], points[:, 1], points[:, 2], "r--", linewidth=2))
+    line_kwargs = {"color": "r", "linestyle": "--", "linewidth": 2}
+    line_kwargs.update(kwargs)
+    hx.append(ax.plot(points[:, 0], points[:, 1], points[:, 2], **line_kwargs))
     hx.append(ax.plot(points[:, 0], points[:, 1], points[:, 2], "c.", markersize=10))
+    ax.axis("equal")
     if label:
         for i in range(points.shape[0]):
-            if i == 1 or any(points[i, :3] != points[i - 1, :3]):
+            if i == 0 or any(points[i, :3] != points[i - 1, :3]):
                 hx.append(
                     ax.text(
                         points[i, 0],
@@ -802,7 +861,7 @@ def plotpathpoints(x: Optional[Poses3DType] = None, T: Optional[HomogeneousMatri
     return hx, ax
 
 
-def plotwrench(t: TimesType, FTt: WrenchType, grid: bool = True, ax: Optional[np.ndarray] = None, fig_num: Union[str, int] = "Task forces", fig_size: ArrayLike = (9, 6), **kwargs) -> Tuple[List[Any], np.ndarray]:
+def plotwrench(t: TimesType, FTt: WrenchType, grid: bool = True, ax: Optional[np.ndarray] = None, fig_num: Union[str, int] = "Task forces", fig_size: ArrayLike = (9, 6), **kwargs: Any) -> Tuple[List[Any], np.ndarray]:
     """
     Plot force and torque signals over time.
 
@@ -822,7 +881,7 @@ def plotwrench(t: TimesType, FTt: WrenchType, grid: bool = True, ax: Optional[np
     fig_size : ArrayLike, optional
         Figure size, by default (9, 6)
     ax : np.ndarray, optional
-        List of axes to be used for plot, by default None.
+        Axes used for plotting, with shape (2,), by default None.
     **kwargs : optional
         Additional arguments passed to plot commands.
 
@@ -842,8 +901,8 @@ def plotwrench(t: TimesType, FTt: WrenchType, grid: bool = True, ax: Optional[np
         fig.clear()
         ax = fig.subplots(2, 1)
     else:
-        if ax.shape != (2, 1):
-            raise ValueError("Axes have to represent (2, 1) subplots")
+        if ax.shape != (2,):
+            raise ValueError("Axes have to represent (2,) subplots")
 
     hx.append(ax[0].plot(t, FTt[:, :3], **kwargs))
     ax[0].grid(visible=grid)
@@ -858,7 +917,18 @@ def plotwrench(t: TimesType, FTt: WrenchType, grid: bool = True, ax: Optional[np
     return hx, ax
 
 
-def plotjtraj(t: TimesType, qt: JointPathType, *args: ArrayLike, grid: bool = True, ax: Optional[np.ndarray] = None, fig_num: Union[str, int] = "Joint trajectory", fig_size: ArrayLike = (9, 6), **kwargs) -> Tuple[List[Any], np.ndarray]:
+def plotjtraj(
+    t: TimesType,
+    qt: JointPathType,
+    qdt: Optional[JointPathType] = None,
+    qddt: Optional[JointPathType] = None,
+    *,
+    grid: bool = True,
+    ax: Optional[np.ndarray] = None,
+    fig_num: Union[str, int] = "Joint trajectory",
+    fig_size: ArrayLike = (9, 6),
+    **kwargs,
+) -> Tuple[List[Any], np.ndarray]:
     """
     Plot positions, velocities, and accelerations for joint trajectory.
 
@@ -871,11 +941,15 @@ def plotjtraj(t: TimesType, qt: JointPathType, *args: ArrayLike, grid: bool = Tr
         Time (n,).
     qt : JointPathType
         Joint position trajectory (n, nj).
-    *args : ArrayLike, optional
-        Joint velocity and acceleration trajectories (n, nj), by default None.
+    qdt : JointPathType, optional
+        Joint velocity trajectory (n, nj). If omitted, it is estimated from
+        ``qt``, by default None.
+    qddt : JointPathType, optional
+        Joint acceleration trajectory (n, nj). If omitted, it is estimated from
+        ``qdt``, by default None.
     grid : bool, optional
         Grid flag, by default True.
-    fig_num : str, optional
+    fig_num : str or int, optional
         Figure identifier, by default "Joint trajectory".
     fig_size : ArrayLike, optional
         Figure size, by default (9, 6)
@@ -893,18 +967,19 @@ def plotjtraj(t: TimesType, qt: JointPathType, *args: ArrayLike, grid: bool = Tr
     """
     t = vector(t)
     qt = rbs_type(qt)
-    if len(args) > 0:
-        qdt = rbs_type(args[0])
-    else:
+    if qdt is None:
         qdt = gradientPath(qt, t)
-    if len(args) > 1:
-        qddt = rbs_type(args[1])
     else:
+        qdt = rbs_type(qdt)
+    if qddt is None:
         qddt = gradientPath(qdt, t)
+    else:
+        qddt = rbs_type(qddt)
 
     hx = []
     if ax is None:
         fig = plt.figure(num=fig_num, figsize=fig_size)
+        fig.clear()
         ax = fig.subplots(3, 1)
     else:
         if ax.shape != (3,):
@@ -929,7 +1004,19 @@ def plotjtraj(t: TimesType, qt: JointPathType, *args: ArrayLike, grid: bool = Tr
     return hx, ax
 
 
-def plotjctraj(t: TimesType, qt: JointPathType, xt: Poses3DType, *args: ArrayLike, grid: bool = True, ax: Optional[np.ndarray] = None, fig_num: Union[str, int] = "Joint and task trajectory", fig_size: ArrayLike = (12, 4), **kwargs) -> Tuple[List[Any], np.ndarray]:
+def plotjctraj(
+    t: TimesType,
+    qt: JointPathType,
+    xt: Poses3DType,
+    qdt: Optional[JointPathType] = None,
+    xdt: Optional[Velocities3DType] = None,
+    *,
+    grid: bool = True,
+    ax: Optional[np.ndarray] = None,
+    fig_num: Union[str, int] = "Joint and task trajectory",
+    fig_size: ArrayLike = (12, 4),
+    **kwargs,
+) -> Tuple[List[Any], np.ndarray]:
     """
     Plot positions, orientations, and velocities for joint and task trajectory.
 
@@ -943,17 +1030,21 @@ def plotjctraj(t: TimesType, qt: JointPathType, xt: Poses3DType, *args: ArrayLik
     qt : JointPathType
         Joint position trajectory (n, nj).
     xt : Poses3DType
-        Cartesian position trajectory (n, nj).
-    *args : ArrayLike, optional
-        Joint and task velocity trajectories, by default None.
+        Cartesian pose trajectory (n, 7).
+    qdt : JointPathType, optional
+        Joint velocity trajectory (n, nj). If omitted, it is estimated from
+        ``qt``, by default None.
+    xdt : Velocities3DType, optional
+        Cartesian velocity trajectory (n, 6). If omitted, it is estimated from
+        ``xt``, by default None.
     grid : bool, optional
         Grid flag, by default True.
-    fig_num : str, optional
+    fig_num : str or int, optional
         Figure identifier, by default "Joint and task trajectory".
     fig_size : ArrayLike, optional
         Figure size, by default (12, 4)
     ax : np.ndarray, optional
-        List of axes to be used for plot (3,), by default None.
+        Axes to be used for plotting, with shape (2, 3), by default None.
     **kwargs : optional
         Additional arguments passed to plot commands.
 
@@ -967,18 +1058,22 @@ def plotjctraj(t: TimesType, qt: JointPathType, xt: Poses3DType, *args: ArrayLik
     t = vector(t)
     qt = rbs_type(qt)
     xt = rbs_type(xt)
-    if len(args) > 0:
-        qdt = rbs_type(args[0])
-    else:
+    if xt.shape[1] != 7:
+        raise ValueError("xt is not Cartesian path!")
+    
+    if qdt is None:
         qdt = gradientPath(qt, t)
-    if len(args) > 1:
-        xdt = rbs_type(args[1])
     else:
-        xdt = gradientPath(xt, t)
+        qdt = rbs_type(qdt)
+    if xdt is None:
+        xdt = gradientCartesianPath(xt, t)
+    else:
+        xdt = rbs_type(xdt)
 
     hx = []
     if ax is None:
         fig = plt.figure(num=fig_num, figsize=fig_size)
+        fig.clear()
         ax = fig.subplots(2, 3)
     else:
         if ax.shape != (2, 3):
@@ -1069,6 +1164,8 @@ def linkxaxes(ax: Optional[Sequence[plt.Axes]] = None) -> None:
     """
     if ax is None:
         ax = plt.gcf().axes
+    if len(ax) == 0:
+        return
     parent = ax[0]
     for i in range(1, len(ax)):
         ax[i].sharex(parent)
@@ -1111,7 +1208,10 @@ def display_images(images: Sequence[Union[OpenCVIntImageType, NumpyIntImageType,
     """
     N = len(images)
     cols = math.ceil(math.sqrt(N))
-    rows = math.ceil(N / cols)
+    if cols == 0:
+        rows = 1
+    else:
+        rows = math.ceil(N / cols)
 
     for i, img in enumerate(images):
         if bgr2rgb and img.ndim == 3 and img.shape[2] == 3:

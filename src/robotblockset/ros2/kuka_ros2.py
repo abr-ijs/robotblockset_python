@@ -18,7 +18,7 @@ import numpy as np
 try:
     from rclpy.qos import qos_profile_sensor_data
 except Exception as e:
-    raise e from RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy")
+    raise RuntimeError("ROS2 rclpy not installed.\nYou can install rclpy with commands:\n   sudo apt update\nsudo apt install ros-<ros-distro>-rclpy") from None
 
 from robotblockset.robot_spec import iiwa_spec
 from robotblockset.ros2.controllers_ros2 import (
@@ -31,7 +31,7 @@ from robotblockset.ros2.robots_ros2 import robot_ros2
 try:
     from geometry_msgs.msg import WrenchStamped
 except Exception as e:
-    raise e from RuntimeError("Problems with importing ROS2 messages. Check if all are installed.")
+    raise RuntimeError("Problems with importing ROS2 messages. Check if all are installed.") from None
 
 
 class iiwa(robot_ros2, iiwa_spec):
@@ -101,7 +101,7 @@ class iiwa(robot_ros2, iiwa_spec):
         # Finalize robot state
         self.Init()
 
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     def Check(self, silent: bool = False) -> list:
         """Return the current list of detected robot issues."""

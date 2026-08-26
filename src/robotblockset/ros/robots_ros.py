@@ -85,7 +85,7 @@ class robot_ros(robot):
         else:
             self.controller = None
             self._control_strategy = None
-            self.Message("Initializing robot object without a controller. You will only be able to read robot state.", 1)
+            self.WarningMessage("Initializing robot object without a controller. You will only be able to read robot state.")
 
     def _init_ros_node(self, anonymous: bool = False) -> None:
         """
@@ -99,7 +99,7 @@ class robot_ros(robot):
         try:
             rospy.init_node("FrankaHandler_{}".format(self.Name), anonymous=anonymous)
         except rospy.ROSException as e:
-            self.Message("Skipping node init because of exception: {}".format(e), 0)
+            self.ErrorMessage("Skipping node init because of exception: {}".format(e))
 
     # @abstractmethod
     # def save_ros_parameters(self):
@@ -213,7 +213,7 @@ class robot_ros(robot):
             # Check if object is initialized
             if self.isReady():
                 if self._control_strategy == new_strategy:
-                    self.Message(f"Not switching because already using '{new_strategy}'", 2)
+                    self.DebugMessage(f"Not switching because already using '{new_strategy}'")
                     return False
 
                 # Stop any existing movements
@@ -239,7 +239,7 @@ class robot_ros(robot):
                 self._control_strategy = new_strategy
                 self.controller = self._strategy_to_class_mapping[new_strategy](self, self._namespace)
             else:
-                self.Message("Switching failed. Check ros logs!", 0)
+                self.ErrorMessage("Switching failed. Check ros logs!")
                 return False
 
         else:
@@ -288,7 +288,7 @@ class robot_ros(robot):
         int
             Motion result code.
         """
-        self.Message(f"position: {q}, vel: {qdot}, trq: {trq}", 4)
+        self.WarningMessage(f"position: {q}, vel: {qdot}, trq: {trq}")
         self.controller.GoTo_q(q, qdot, trq)
 
         self._synchro_control(wait)
@@ -337,7 +337,7 @@ class robot_ros(robot):
         if do_not_publish_msg:
             raise Exception("Not supported anymore. Use GoTo_Xtraj instead.")
 
-        self.Message(f"pose: {x}, vel: {xdot}, trq: {trq}", 4)
+        self.WarningMessage(f"pose: {x}, vel: {xdot}, trq: {trq}")
         self.controller.GoTo_X(x, xdot, trq, wait, **kwargs)
         self._command.x = x
         self._command.v = xdot

@@ -39,7 +39,7 @@ class ros_controller_interface(rbs_object):
         Name of the ROS logger associated with the controller.
     """
 
-    def __init__(self, ros_controller_name: str, ros_logger_name: str) -> None:
+    def __init__(self, ros_controller_name: str, ros_logger_name: str, **kwrags) -> None:
         """
         Initialize the ROS controller interface base.
 
@@ -55,6 +55,7 @@ class ros_controller_interface(rbs_object):
         None
             This constructor initializes the ROS controller interface in place.
         """
+        rbs_object.__init__(self)
         self._ros_controller_name = ros_controller_name  # name in ros_control json
         self._ros_logger_name = ros_logger_name
         self._register_interface()

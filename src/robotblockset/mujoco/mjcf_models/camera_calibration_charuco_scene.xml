@@ -1,0 +1,104 @@
+<mujoco model="camera_calibration_charuco_scene">
+  <compiler angle="radian" meshdir="assets/" texturedir="assets/"/>
+
+  <option timestep="0.001" integrator="implicitfast"/>
+
+  <visual>
+    <global offwidth="2560" offheight="1920"/>
+    <map stiffness="700" fogstart="1" fogend="15" zfar="40" haze="1" shadowscale="0.5"/>
+    <rgba haze="0.9 0.9 0.9 1"/>
+  </visual>
+
+  <statistic meansize="0.05"/>
+
+  <default>
+    <light castshadow="false"/>
+    <general biastype="affine" biasprm="0 -1"/>
+    <default class="cam_main">
+      <light castshadow="true"/>
+      <general biastype="none" biasprm="0 0"/>
+      <default class="cam_cam">
+        <material specular="0" shininess="0.25"/>
+        <default class="cam_visual">
+          <geom type="mesh" contype="0" conaffinity="0" group="2"/>
+        </default>
+        <default class="cam_collision">
+          <geom type="mesh" group="3"/>
+        </default>
+      </default>
+    </default>
+    <default class="plate_main">
+      <light castshadow="true"/>
+      <general biastype="none" biasprm="0 0"/>
+    </default>
+  </default>
+
+  <asset>
+    <texture type="skybox" colorspace="auto" builtin="gradient" rgb1="0.9 0.9 0.9" rgb2="0.9 0.9 0.9" width="512" height="3072"/>
+    <texture type="2d" colorspace="auto" name="texplane" builtin="checker" mark="cross" rgb1="0.2 0.3 0.4" rgb2="0.1 0.15 0.2" markrgb="0.8 0.8 0.8" width="512" height="512"/>
+    <texture type="2d" colorspace="sRGB" name="plate_charuco_tex" file="charuco_320x250_5x7_40_30_DICT_4x4.png"/>
+    <texture type="2d" colorspace="sRGB" name="plate_checker_tex" file="checker_320x250_5x6_40.png"/>
+    <material name="matplane" texture="texplane" texuniform="true" texrepeat="10 10" reflectance="0.3"/>
+    <material name="cam_Black_Acrylic" class="cam_cam" rgba="0.07036 0.07036 0.07036 1"/>
+    <material name="cam_Cameras_Gray" class="cam_cam" rgba="0.296138 0.296138 0.296138 1"/>
+    <material name="cam_IR_Emitter_Lens" class="cam_cam" rgba="0.28744 0.665387 0.327778 1"/>
+    <material name="cam_IR_Lens" class="cam_cam" rgba="0.035601 0.035601 0.035601 1"/>
+    <material name="cam_IR_Rim" class="cam_cam" rgba="0.799102 0.806952 0.799103 1"/>
+    <material name="cam_Metal_Casing" class="cam_cam"/>
+    <material name="cam_RGB_Pupil" class="cam_cam" rgba="0.08714 0.002866 0.009346 1"/>
+    <material name="plate_charuco_mat" texture="plate_charuco_tex"/>
+    <material name="plate_checker_mat" texture="plate_checker_tex"/>
+    <mesh name="cam_d435i_0" content_type="model/obj" file="realsense_d435i/d435i_0.obj"/>
+    <mesh name="cam_d435i_1" content_type="model/obj" file="realsense_d435i/d435i_1.obj"/>
+    <mesh name="cam_d435i_2" content_type="model/obj" file="realsense_d435i/d435i_2.obj"/>
+    <mesh name="cam_d435i_3" content_type="model/obj" file="realsense_d435i/d435i_3.obj"/>
+    <mesh name="cam_d435i_4" content_type="model/obj" file="realsense_d435i/d435i_4.obj"/>
+    <mesh name="cam_d435i_5" content_type="model/obj" file="realsense_d435i/d435i_5.obj"/>
+    <mesh name="cam_d435i_6" content_type="model/obj" file="realsense_d435i/d435i_6.obj"/>
+    <mesh name="cam_d435i_7" content_type="model/obj" file="realsense_d435i/d435i_7.obj"/>
+    <mesh name="cam_d435i_8" content_type="model/obj" file="realsense_d435i/d435i_8.obj"/>
+  </asset>
+
+  <worldbody>
+    <geom name="ground" size="0 0 1" type="plane" friction="2 0.05 0.01" rgba="0.9 0.9 0.9 1"/>
+    <site pos="0.5 0 0" quat="0.707107 0 0.707107 0" size="0.005 0.5" type="cylinder" rgba="1 0 0 1"/>
+    <site pos="0 0.5 0" quat="0.707107 0.707107 0 0" size="0.005 0.5" type="cylinder" rgba="0 1 0 1"/>
+    <site pos="0 0 0.5" size="0.005 0.5" type="cylinder" rgba="0 0 1 1"/>
+    <light pos="0 0 2" dir="0 0 -1" diffuse="0.4 0.4 0.4" specular="0.1 0.1 0.1"/>
+    <light pos="0 0 4" dir="0 0 -1" type="directional" diffuse="0.8 0.8 0.8" specular="0.2 0.2 0.2"/>
+    <body name="Target" mocap="true">
+      <site pos="0.05 0 0" quat="0.707107 0 0.707107 0" size="0.002 0.05" group="4" type="cylinder" rgba="1 0 0 1"/>
+      <site pos="0 0.05 0" quat="0.707107 0.707107 0 0" size="0.002 0.05" group="4" type="cylinder" rgba="0 1 0 1"/>
+      <site pos="0 0 0.05" size="0.002 0.05" group="4" type="cylinder" rgba="0 0 1 1"/>
+      <site name="Target" pos="0 0 0" size="0.01" group="1" rgba="1 0.5 1 0.5"/>
+    </body>
+    <body name="cam_cam" childclass="cam_cam" pos="0.013 0 1.015" quat="0.5 0.5 0.5 0.5" mocap="true">
+      <geom name="cam_d435i_0" class="cam_visual" mass="0" material="cam_IR_Lens" mesh="cam_d435i_0"/>
+      <geom name="cam_d435i_1" class="cam_visual" mass="0" material="cam_IR_Emitter_Lens" mesh="cam_d435i_1"/>
+      <geom name="cam_d435i_2" class="cam_visual" mass="0" material="cam_IR_Rim" mesh="cam_d435i_2"/>
+      <geom name="cam_d435i_3" class="cam_visual" mass="0" material="cam_IR_Lens" mesh="cam_d435i_3"/>
+      <geom name="cam_d435i_4" class="cam_visual" mass="0" material="cam_Cameras_Gray" mesh="cam_d435i_4"/>
+      <geom name="cam_d435i_5" class="cam_visual" mass="0" material="cam_Black_Acrylic" mesh="cam_d435i_5"/>
+      <geom name="cam_d435i_6" class="cam_visual" mass="0" material="cam_Black_Acrylic" mesh="cam_d435i_6"/>
+      <geom name="cam_d435i_7" class="cam_visual" mass="0" material="cam_RGB_Pupil" mesh="cam_d435i_7"/>
+      <geom name="cam_d435i_8" class="cam_visual" mass="0.072" material="cam_Metal_Casing" mesh="cam_d435i_8"/>
+      <geom class="cam_collision" size="0.00968864 0.0334784" pos="0.00145113 -0.000319327 -0.0135412" quat="0.0290189 0.708312 0.0275476 0.704764" type="capsule" mass="0"/>
+      <site pos="0.0625 0 0" quat="0.707107 0 0.707107 0" size="0.005 0.0625" group="5" type="cylinder" rgba="1 0 0 1"/>
+      <site pos="0 0.0625 0" quat="0.707107 0.707107 0 0" size="0.005 0.0625" group="5" type="cylinder" rgba="0 1 0 1"/>
+      <site pos="0 0 0.0625" size="0.005 0.0625" group="5" type="cylinder" rgba="0 0 1 1"/>
+      <site name="cam_RGB_frame" pos="0.032 0 -0.002" quat="0 0 0 1" size="0.001" group="3" rgba="1 0 1 1"/>
+      <site pos="-0.0305 0 -0.002" quat="0.707107 0 0.707107 0" size="0.005 0.0625" group="2" type="cylinder" rgba="1 0 0 1"/>
+      <site pos="0.032 -0.0625 -0.002" quat="0.707107 0.707107 0 0" size="0.005 0.0625" group="2" type="cylinder" rgba="0 1 0 1"/>
+      <site pos="0.032 0 0.0605" size="0.005 0.0625" group="2" type="cylinder" rgba="0 0 1 1"/>
+      <site name="cam_frame" pos="0 0 0" quat="0 0 0 1" size="0.001" group="1" rgba="1 0 1 1"/>
+      <camera name="cam_RGB" pos="0.032 0 -0.002" quat="0 0 1 0" fovy="42.5"/>
+      <camera name="cam_depth" pos="0 0 0" quat="0 0 1 0" fovy="58"/>
+    </body>
+    <body name="plate_calib_charuco" pos="0.99 0 1" quat="-0.5 -0.5 0.5 0.5" mocap="true">
+      <geom name="plate_charuco_pattern" size="0.16 0.125 0.001" type="box" contype="0" conaffinity="0" material="plate_charuco_mat" rgba="1 1 1 1"/>
+      <geom name="plate_charuco_back" size="0.16 0.125 0.0005" pos="0 0 -0.001" type="box" contype="0" conaffinity="0" group="1" rgba="1 1 1 1"/>
+      <site name="plate_charuco_center" pos="0 0 0" group="1" rgba="1 0 0 1"/>
+      <site name="plate_charuco_origin" pos="-0.14 0.1 0" quat="0 1 0 0" group="3" rgba="1 1 0 1"/>
+    </body>
+  </worldbody>
+</mujoco>

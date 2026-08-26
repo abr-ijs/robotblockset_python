@@ -15,16 +15,19 @@ from typing import Any, List, Optional, Sequence, Union
 try:
     import mujoco
 except Exception as e:
-    raise e from RuntimeError("MuJoCo not installed. \nYou can install MuJoCo through pip:\n   pip install mujoco")
+    raise ModuleNotFoundError(f"{e}\nMuJoCo not installed. \nYou can install MuJoCo through pip:\n   pip install mujoco") from None
 
 from robotblockset.mujoco.scene_pymujoco_sim import mujoco_scene
-from robotblockset.mujoco.tools_pymujoco import get_joints_under_body, get_actuators_for_joints
+from robotblockset.mujoco.tools_pymujoco import get_actuators_for_joints, get_joints_under_body, check_object_weld, weld_all_objects
 from robotblockset.tools import isvector, vector
 from robotblockset.transformations import map_pose, r2q, checkx, world2frame
 from robotblockset.robot_spec import panda_spec, fr3_spec, lwr_spec, iiwa_spec, ur10_spec, ur10e_spec, ur5_spec, ur5e_spec, crx20_spec, hc20_spec, hc30_spec, z1_spec, b2_spec
 from robotblockset.robots import robot, MotionResultCodes, CommandModeCodes
 from robotblockset.rbs_typing import ArrayLike, HomogeneousMatrixType, JointConfigurationType, JointTorqueType, JointVelocityType, Pose3DType, QuaternionType, RotationMatrixType, Vector3DType
 
+ObjectIdType = Union[str, int]
+PoseInputType = Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType, QuaternionType, ArrayLike]
+PoseOutputType = Union[Pose3DType, HomogeneousMatrixType, Vector3DType, RotationMatrixType]
 
 # Base class for robots using simulation in Python MuJoCo
 class robot_pymujoco(robot):
@@ -46,7 +49,7 @@ class robot_pymujoco(robot):
 
     """
 
-    def __init__(self, robot_name: str, scene: mujoco_scene = None, tsamp: float = 0.0, **kwargs: Any) -> None:
+    def __init__(self, robot_name: str, scene: Optional[mujoco_scene] = None, tsamp: float = 0.0, **kwargs: Any) -> None:
         """Create a robot interface backed by a MuJoCo scene.
 
         Parameters
@@ -62,7 +65,9 @@ class robot_pymujoco(robot):
 
         Notes
         -----
-        When constrructing objects of this class, the following keyword arguments are supported for explicit configuration of model element names. If not provided, default names based on the platform name are used.:
+        When constructing objects of this class, the following keyword arguments
+        can explicitly configure model element names. If omitted, names are
+        derived from the robot name:
             `JointNames` : list[str] or str, optional
                 Explicit joint names, ``"auto"`` to use model-based names, or
                 ``"gen"`` to generate names from `robot_name`.
@@ -265,9 +270,9 @@ class robot_pymujoco(robot):
             dtype=np.int32,
         )
         self._ActuatorHandles = np.array([self.scene.model.actuator(self.ActuatorNames[i]).id if self.ActuatorNames[i] in self._ActuatorNamesList else -1 for i in range(self.nj)], dtype=np.int32)
-        if np.any(self._JointPosHandles == -1) or np.unique(self._JointPosHandles).size != self._JointPosHandles.size:
+        if np.any(self._JointPosHandles < 0) or np.unique(self._JointPosHandles).size != self._JointPosHandles.size:
             raise Exception("Check naming of joints in MJCF model")
-        if np.any(self._ActuatorHandles == -1) or np.unique(self._ActuatorHandles).size != self._ActuatorHandles.size:
+        if np.any(self._ActuatorHandles < 0) or np.unique(self._ActuatorHandles).size != self._ActuatorHandles.size:
             raise Exception("Check naming of actuators in MJCF model")
         self._SensorNamesList = [self.scene.model.sensor(i).name for i in range(self.scene.model.nsensor)]
 
@@ -352,12 +357,12 @@ class robot_pymujoco(robot):
         self.GetState()
         self.ResetCurrentTarget()
         self.ResetTime()
-        self.Message("Initialized", 2)
+        self.DebugMessage("Initialized")
 
     @property
     def t(self) -> float:
         """
-        Get the elapsed time since the robot was initiated.
+        Return the elapsed simulation time since the robot was initialized.
 
         Returns
         -------
@@ -369,23 +374,23 @@ class robot_pymujoco(robot):
     @property
     def c(self) -> JointTorqueType:
         """
-        Coriolis, centrifugal, gravitational joint torques
+        Return the Coriolis, centrifugal, and gravitational joint torques.
 
         Returns
         -------
         JointTorqueType
-            Joint force/torque bias (gravity, ...).
+            Joint bias forces, including gravity and velocity-dependent terms.
         """
         return self.scene.data.qfrc_bias[self._JointVelHandles]
 
     @property
     def H(self) -> np.ndarray:
         """
-        Inertia matrix H(q) in joint space.
+        Return the joint-space inertia matrix ``H(q)``.
 
         Returns
         -------
-        np.ndarray:
+        np.ndarray
             Symmetric inertia matrix in joint space.
         """
         sys_H_inv = np.zeros((self.scene.model.nv, self.scene.model.nv))
@@ -402,11 +407,11 @@ class robot_pymujoco(robot):
     @property
     def M(self) -> np.ndarray:
         """
-        Inertia matrix H(q) in task space.
+        Return the task-space inertia matrix.
 
         Returns
         -------
-        np.ndarray:
+        np.ndarray
             Symmetric inertia matrix in task space.
         """
         M_inv = self.J @ np.linalg.inv(self.H) @ self.J.T
@@ -419,7 +424,7 @@ class robot_pymujoco(robot):
 
     def simtime(self) -> float:
         """
-        Returns the current simulation timefrom MuJoCO simulator.
+        Return the current simulation time from the MuJoCo simulator.
 
         Returns
         -------
@@ -437,7 +442,7 @@ class robot_pymujoco(robot):
         time : float
             Duration to wait in seconds of MuJoCo simulation time.
 
-        This method uses the MuJoCO simulation time to simulate pause
+        This method uses MuJoCo simulation time to pause execution
         for the specified duration.
         """
         _nsamp = round(time / self.scene.model.opt.timestep)
@@ -502,7 +507,7 @@ class robot_pymujoco(robot):
         """
         return not self.scene.pause
 
-    def Restart(self, qpos: Optional[ArrayLike] = None, u: Optional[ArrayLike] = None, reset: bool = True, keyframe: Optional[int] = None) -> None:
+    def Restart(self, qpos: Optional[ArrayLike] = None, u: Optional[ArrayLike] = None, reset: bool = True, keyframe: Optional[int] = None, mocap_list: Optional[Sequence[ObjectIdType]] = None) -> None:
         """
         Restart the simulation.
 
@@ -516,18 +521,67 @@ class robot_pymujoco(robot):
             If ``True``, reset the simulator before applying state updates.
         keyframe : int, optional
             Keyframe index used for simulator reset.
+        mocap_list : sequence of str or int, optional
+            Names or body IDs of mocap bodies whose poses should be preserved
+            during reset.
+
+        Raises
+        ------
+        TypeError
+            If a `mocap_list` entry is not a body name or integer body ID.
+        ValueError
+            If a requested body does not exist or is not a mocap body.
         """
+        model = self.scene.model
+        data = self.scene.data
+        welded_objects = check_object_weld(model, data, self.BaseName)
+        mocap_poses = []
+        
         if reset:
-            self.scene.mj_reset(keyframe)
+            self.scene.mj_pause()
+            if mocap_list is None:
+                self.scene.mj_reset(keyframe)  
+            else:
+                for bid in mocap_list:
+                    if isinstance(bid, str):
+                        body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, bid)
+                    elif isinstance(bid, (int, np.integer)) and not isinstance(bid, (bool, np.bool_)):
+                        body_id = int(bid)
+                    else:
+                        raise TypeError("mocap_list entries must be body names or integer body IDs")
+                    if body_id < 0 or body_id >= model.nbody:
+                        raise ValueError(f"Mocap body '{bid}' does not exist")
+
+                    mocap_id = int(model.body_mocapid[body_id])
+                    if mocap_id < 0:
+                        raise ValueError(f"Body '{bid}' is not a mocap body")
+                    x = self.GetObjectPose("body", body_id, out="x")
+                    mocap_poses.append((mocap_id, x))
+                self.scene.mj_reset(keyframe)
+                for mocap_id, x in mocap_poses:
+                    self.SetMocapPose(mocap_id, x)
+            mujoco.mj_forward(model, data)
+            self.scene.mj_run()
+
+        for weld_id in welded_objects:
+            self.scene.data.eq_active[weld_id] = 0
+
         if qpos is not None:
             if isvector(qpos, dim=self.scene.model.nq):
-                self.scene.data.qpos = qpos
+                data.qpos[:] = qpos
         if u is not None:
             if isvector(u, dim=self.nj):
-                self.scene.data.qpos[self._JointPosHandles] = u
+                data.qpos[self._JointPosHandles] = u
                 self.SendRobot_u(u)
-        self.scene.data.qvel = np.zeros(self.scene.model.nv)
-        mujoco.mj_forward(self.scene.model, self.scene.data)
+        data.qvel[:] = 0
+        mujoco.mj_forward(model, data)
+
+        for weld_id in welded_objects:
+            data.eq_active[weld_id] = 1
+        if welded_objects:
+            weld_all_objects(model, data, self.BaseName)
+            mujoco.mj_forward(model, data)
+
         self.ResetCurrentTarget()
         self.ResetTime()
 
@@ -613,8 +667,9 @@ class robot_pymujoco(robot):
         u : JointConfigurationType
             Joint command vector.
         """
+        u = vector(u, dim=self.nj)
         self._command.u = u
-        if self.isReady:
+        if self.isReady():
             self._ctrl = self.scene.data.ctrl.copy()
             for i, x in zip(self._ActuatorHandles, u):
                 self._ctrl[i] = x
@@ -630,7 +685,7 @@ class robot_pymujoco(robot):
             Full actuator control vector.
         """
         self._command.u = np.take(u, self._ActuatorHandles)
-        if self.isReady:
+        if self.isReady():
             self._ctrl = u
             self.scene.data.ctrl = self._ctrl
 
@@ -644,10 +699,33 @@ class robot_pymujoco(robot):
             Actuator indices to update.
         val : ArrayLike
             Control values to assign.
+
+        Raises
+        ------
+        TypeError
+            If an actuator index is not an integer.
+        ValueError
+            If an actuator index is out of range or the number of values does
+            not match the number of indices.
         """
+        try:
+            indices = list(idx)
+        except TypeError as exc:
+            raise TypeError("idx must be a sequence of integer actuator indices") from exc
+        if any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) for i in indices):
+            raise TypeError("idx must contain only integer actuator indices")
+        indices = [int(i) for i in indices]
+        if any(i < 0 or i >= self.scene.model.nu for i in indices):
+            raise ValueError(f"Actuator indices must be in the range [0, {self.scene.model.nu})")
+        if not indices:
+            if np.asarray(val).size != 0:
+                raise ValueError("The number of control values must match the number of actuator indices")
+            return
+        values = vector(val, dim=len(indices))
+
         if self.scene.model.nu > 0:
             self._ctrl = self.scene.data.ctrl.copy()
-            for i, x in zip(idx, val):
+            for i, x in zip(indices, values):
                 self._ctrl[i] = x
             self.scene.data.ctrl = self._ctrl
 
@@ -665,9 +743,9 @@ class robot_pymujoco(robot):
         JointConfigurationType
             Joint positions for the selected indices.
         """
-        return np.take(self.data.qpos, ide)
+        return np.take(self.scene.data.qpos, ide)
 
-    def GetSensor(self, ide: Union[str, int] = None) -> np.ndarray:
+    def GetSensor(self, ide: Optional[ObjectIdType] = None) -> np.ndarray:
         """
         Read sensor data by name or id, or return the full sensor array.
 
@@ -686,7 +764,7 @@ class robot_pymujoco(robot):
         else:
             return self.scene.data.sensordata
 
-    def GetContacts(self, ide: Union[str, int] = None) -> Optional[np.ndarray]:
+    def GetContacts(self, ide: Optional[ObjectIdType] = None) -> Optional[np.ndarray]:
         """
         Return contact forces for a geom or for all contacts.
 
@@ -706,7 +784,7 @@ class robot_pymujoco(robot):
         if ncon > 0:
             if ide is not None:
                 if isinstance(ide, str):
-                    idx = self.scene.geom(ide).id
+                    idx = self.scene.model.geom(ide).id
                 else:
                     idx = ide
                 ii = list(set(np.where(contacts.geom1 == idx)[0]) | set(np.where(contacts.geom2 == idx)[0]))
@@ -716,7 +794,7 @@ class robot_pymujoco(robot):
             forcetorque = np.zeros(6)
             for i, ix in enumerate(ii):
                 mujoco.mj_contactForce(self.scene.model, self.scene.data, ix, forcetorque)
-                R = contacts.frame[i].reshape(3, 3)
+                R = contacts.frame[ix].reshape(3, 3)
                 F = forcetorque[:3]
                 Fx[i, :] = np.squeeze(R @ F)
             return Fx
@@ -746,20 +824,20 @@ class robot_pymujoco(robot):
             self.SetMocapPose(self.BaseName, x)
             self.ResetCurrentTarget()
 
-    def SetMocapPose(self, ide: Union[str, int], x: Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType, QuaternionType, ArrayLike]) -> None:
-        """Set pose of a mocap body
+    def SetMocapPose(self, ide: ObjectIdType, x: PoseInputType) -> None:
+        """Set the pose of a mocap body.
 
         Parameters
         ----------
-        ide : Union[str, int]
-            mocap body name or id
-        x : Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType, QuaternionType, ArrayLike]
-            mocap pose
+        ide : ObjectIdType
+            Mocap body name or ID.
+        x : PoseInputType
+            Mocap pose.
 
         Raises
         ------
         ValueError
-            Wrong pose shape
+            If the mocap body cannot be resolved or if the pose shape is unsupported.
 
         Note
         ----
@@ -769,9 +847,18 @@ class robot_pymujoco(robot):
             mocap_pos = self.scene.data.mocap_pos.copy()
             mocap_quat = self.scene.data.mocap_quat.copy()
             if isinstance(ide, str):
+                if ide not in self.MocapNames:
+                    self.WarningMessager(f"No mocap body with name '{ide}' exists")
+                    return
                 idx = self.MocapNames.index(ide)
             else:
-                idx = ide
+                ide = int(ide)
+                if ide >= 0 and ide < self.scene.model.nmocap:
+                    idx = ide
+                else:
+                    self.WarningMessage(f"Mocap body id {ide} is out of range")
+                    return
+                
             x = self.spatial(x)
             if x.shape == (4, 4):
                 xx = map_pose(T=x)
@@ -792,7 +879,7 @@ class robot_pymujoco(robot):
             self.scene.data.mocap_pos = mocap_pos
             self.scene.data.mocap_quat = mocap_quat
 
-    def GetMocapPose(self, ide: Union[str, int], out: str = "x") -> Optional[Union[Pose3DType, HomogeneousMatrixType, Vector3DType, RotationMatrixType]]:
+    def GetMocapPose(self, ide: ObjectIdType, out: str = "x") -> Optional[PoseOutputType]:
         """
         Return mocap body pose in the requested output format.
 
@@ -811,15 +898,21 @@ class robot_pymujoco(robot):
         """
         if self.scene.model.nmocap > 0:
             if isinstance(ide, str):
+                if ide not in self.MocapNames:
+                    self.WarningMessager(f"No mocap body with name '{ide}' exists")
+                    return
                 idx = self.MocapNames.index(ide)
-                if idx < 0:
-                    self.Message(f"No mocap body with name '{ide}' exits", 2)
-                    return None
             else:
-                idx = ide
+                ide = int(ide)
+                if ide >= 0 and ide < self.scene.model.nmocap:
+                    idx = ide
+                else:
+                    self.WarningMessage(f"Mocap body id {ide} is out of range")
+                    return
+                
             return map_pose(p=self.scene.data.mocap_pos[idx], Q=self.scene.data.mocap_quat[idx], out=out)
 
-    def GetObjectData(self, ide: Union[str, int]) -> Any:
+    def GetObjectData(self, ide: ObjectIdType) -> Any:
         """
         Return raw MuJoCo body data for a body name or id.
 
@@ -835,7 +928,7 @@ class robot_pymujoco(robot):
         """
         return self.scene.data.body(ide).copy()
 
-    def GetObjectPose(self, typ: str, ide: Union[str, int], out: str = "x") -> Optional[Union[Pose3DType, HomogeneousMatrixType, Vector3DType, RotationMatrixType]]:
+    def GetObjectPose(self, typ: str, ide: ObjectIdType, out: str = "x") -> Optional[PoseOutputType]:
         """
         Return the pose of a body, site, or geom in the requested format.
 
@@ -863,7 +956,7 @@ class robot_pymujoco(robot):
                 R = np.array(eval(f"self.scene.data.{typ}({ide}).xmat.copy()")).reshape(3, 3)
             return map_pose(p=pos, R=R, out=out)
 
-    def SetObjectPose(self, ide: Union[str, int], x: Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType, QuaternionType, ArrayLike]) -> None:
+    def SetObjectPose(self, ide: ObjectIdType, x: PoseInputType) -> None:
         """
         Set a MuJoCo body pose from a spatial representation.
 
@@ -898,8 +991,9 @@ class robot_pymujoco(robot):
             raise ValueError(f"Parameter shape {x.shape} not supported")
         self.scene.data.body(ide).xpos = pos
         self.scene.data.body(ide).xquat = quat
+        self.scene.mj_forward()
 
-    def SetEquality(self, ide: Union[str, int], val: Union[int, bool]) -> None:
+    def SetEquality(self, ide: ObjectIdType, val: Union[int, bool]) -> None:
         """
         Set an equality constraint activation flag.
 
@@ -911,6 +1005,7 @@ class robot_pymujoco(robot):
             Activation flag value.
         """
         self.scene.data.eq_active[self.scene.model.eq(ide).id] = val
+        self.scene.mj_forward()
 
     def SetBasePlatform(self, platform: Any, x: Optional[Union[Pose3DType, HomogeneousMatrixType, RotationMatrixType, Vector3DType]] = None) -> None:
         """
@@ -925,7 +1020,8 @@ class robot_pymujoco(robot):
             Optional platform pose.
         """
         if platform is None:
-            self.Platform.Detach()
+            if self.Platform is not None:
+                self.Platform.Detach()
             self.Platform = None
         else:
             self.Platform = platform
@@ -1370,7 +1466,13 @@ class panda_joint_control(robot_pymujoco_joint_control, panda_spec):
     :class:`panda_spec`.
     """
 
-    def __init__(self, robot_name: str = "Panda", scene: Optional[mujoco_scene] = None, ActuatorNames: List[str] = ["Panda_mot_joint1", "Panda_mot_joint2", "Panda_mot_joint3", "Panda_mot_joint4", "Panda_mot_joint5", "Panda_mot_joint6", "Panda_mot_joint7"], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        robot_name: str = "Panda",
+        scene: Optional[mujoco_scene] = None,
+        ActuatorNames: List[str] = ["Panda_mot_joint1", "Panda_mot_joint2", "Panda_mot_joint3", "Panda_mot_joint4", "Panda_mot_joint5", "Panda_mot_joint6", "Panda_mot_joint7"],
+        **kwargs: Any,
+    ) -> None:
         """
         Create a Panda robot with internal joint impedance control.
 

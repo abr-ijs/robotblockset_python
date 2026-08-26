@@ -1,7 +1,7 @@
 """MuJoCo camera backend.
 
 This module defines a MuJoCo-backed RGB camera wrapper that implements the shared camera interface.
-It provides image capture from MuJoCo scene cameras, configurable resolution and frame-rate settings,
+It provides image capture from MuJoCo scene cameras, configurable resolution and nominal frame-rate metadata,
 and optional intrinsics handling for simulation-based perception workflows. The implementation enables
 simulated camera streams to be used interchangeably with hardware camera backends.
 
@@ -69,22 +69,37 @@ class MujocoCam(RGBCamera):
             Image resolution ``(width, height)`` in pixels.
         fps : int, optional
             int, default=30
-            Target frame rate.
+            Nominal frame rate metadata. Frames are rendered on demand and capture is not rate-limited.
         """
+        if len(resolution) != 2 or resolution[0] <= 0 or resolution[1] <= 0:
+            raise ValueError("resolution must contain positive (width, height) values")
+        if fps <= 0:
+            raise ValueError("fps must be positive")
+
         self.scene = scene
         self.cam_id = mujoco_camera_id
         self.name = scene.model.camera(mujoco_camera_id).name
         self.scene_option = scene_option
-        self._resolution = resolution
+        self._resolution = (int(resolution[0]), int(resolution[1]))
         if intrinsics_matrix is None:
-            self._intrinsics_matrix = np.eye(3)
+            self._intrinsics_matrix = None
         else:
-            self._intrinsics_matrix = intrinsics_matrix
+            intrinsics = np.asarray(intrinsics_matrix, dtype=float)
+            if intrinsics.shape != (3, 3):
+                raise ValueError("intrinsics_matrix must have shape (3, 3)")
+            if not np.all(np.isfinite(intrinsics)):
+                raise ValueError("intrinsics_matrix must contain only finite values")
+            if intrinsics[0, 0] <= 0 or intrinsics[1, 1] <= 0:
+                raise ValueError("intrinsics_matrix focal lengths must be positive")
+            if not np.allclose(intrinsics[2], (0.0, 0.0, 1.0)):
+                raise ValueError("intrinsics_matrix last row must be [0, 0, 1]")
+            self._intrinsics_matrix = intrinsics.copy()
         self._fps = fps
+        self._frame: Optional[NumpyIntImageType] = None
 
     @property
     def fps(self) -> int:
-        """The frames per second of the camera."""
+        """The nominal frame rate; rendering itself occurs on demand."""
         return self._fps
 
     @property
@@ -137,18 +152,31 @@ class MujocoCam(RGBCamera):
             If intrinsics were not provided.
         """
         if self._intrinsics_matrix is None:
-            raise RuntimeError("OpenCVVideoCapture does not have a preset intrinsics matrix. Pass it to the constructor if you know it.")
-        return self._intrinsics_matrix
+            raise RuntimeError("Mujoco camera has no intrinsics matrix. Pass one to the constructor or derive it from the MuJoCo camera model.")
+        return self._intrinsics_matrix.copy()
 
     def _grab_images(self) -> None:
         """Capture the latest RGB image from the MuJoCo scene."""
         image = self.scene.mj_capture_camera(self.cam_id, width=self.resolution[0], height=self.resolution[1], scene_option=self.scene_option)
-        self._frame = image
+        expected_shape = (self.resolution[1], self.resolution[0], 3)
+        if not isinstance(image, np.ndarray):
+            raise RuntimeError("MuJoCo camera capture did not return a NumPy array")
+        if image.shape != expected_shape:
+            raise RuntimeError(f"MuJoCo camera returned image shape {image.shape}, expected {expected_shape}")
+        if image.dtype != np.uint8:
+            raise RuntimeError(f"MuJoCo camera returned image dtype {image.dtype}, expected uint8")
+        self._frame = image.copy()
+
+    def _require_frame(self) -> NumpyIntImageType:
+        """Return the captured frame or raise if no frame is available."""
+        if self._frame is None:
+            raise RuntimeError("_grab_images must be called before retrieving images")
+        return self._frame
 
     def _retrieve_rgb_image(self) -> NumpyFloatImageType:
         """Return the current RGB image as float image."""
-        return ImageConverter.from_numpy_int_format(self._frame).image_in_numpy_format
+        return ImageConverter.from_numpy_int_format(self._require_frame()).image_in_numpy_format
 
     def _retrieve_rgb_image_as_int(self) -> NumpyIntImageType:
         """Return the current RGB image as uint8 image."""
-        return self._frame
+        return self._require_frame().copy()

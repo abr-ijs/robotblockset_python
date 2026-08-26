@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 class gripper_pymujoco(gripper):
     """PyMuJoCo gripper interface operating on a :class:`~robotblockset.mujoco.scene_pymujoco.mujoco_scene` instance."""
 
-    def __init__(self, name: str, actuator_name: str, width_max: float, scene: Optional[mujoco_scene] = None, ctrl_sign: float = 1.0, **kwargs: Any) -> None:
+    def __init__(self, name: str, actuator_name: str, width_max: float = 0, scene: Optional[mujoco_scene] = None, ctrl_sign: float = 1.0, **kwargs: Any) -> None:
         """
         Initialize a PyMuJoCo gripper interface.
 
@@ -63,6 +63,8 @@ class gripper_pymujoco(gripper):
         self.tsamp = 0.01
         self._width_grasp = 0
         self._width = 0
+        if width_max < 0:
+            raise ValueError("Max gripper width must be positive!")
         self._width_max = width_max
         self._state = -1
         self._ActuatorNames = [actuator_name]
@@ -81,7 +83,7 @@ class gripper_pymujoco(gripper):
         actuator_names = [self.scene.model.actuator(i).name for i in range(self.scene.model.nu)]
         actuator_handle = self.scene.model.actuator(self._ActuatorNames[0]).id if self._ActuatorNames[0] in actuator_names else -1
         self._ActuatorHandles = np.array(actuator_handle, dtype=np.int32)
-        if int(self._ActuatorHandles) == -1:
+        if int(self._ActuatorHandles) < 0:
             raise Exception("Check naming of actuators in MJCF model")
 
     def GetState(self) -> str:
@@ -126,6 +128,21 @@ class gripper_pymujoco(gripper):
             `True` if the target width is reached, `False` on timeout.
         """
         del speed
+        validated = {}
+        for name, value in (("width", width), ("timeout", timeout), ("eps", eps)):
+            if isinstance(value, (bool, np.bool_)) or not np.isscalar(value):
+                raise ValueError(f"{name} must be a finite real scalar")
+            try:
+                value = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be a finite real scalar") from exc
+            if not np.isfinite(value):
+                raise ValueError(f"{name} must be a finite real scalar")
+            validated[name] = value
+
+        width = validated["width"]
+        timeout = validated["timeout"]
+        eps = validated["eps"]
         target_width = max(min(width, self._width_max), 0.0)
         self.SendCmd(target_width)
         success = True
@@ -135,10 +152,10 @@ class gripper_pymujoco(gripper):
             t0 = self.simtime()
             while np.abs(self.GetWidth() - target_width) > eps:
                 if (self.simtime() - t0) > max(timeout, 2.0):
-                    self.Message("Gripper move goal not reached", 2)
+                    self.WarningMessage("Gripper move goal not reached")
                     success = False
                     break
-        self.Message("Gripper moveed", 2)
+        self.DebugMessage("Gripper moveed")
         self._state = -1
         return success
 

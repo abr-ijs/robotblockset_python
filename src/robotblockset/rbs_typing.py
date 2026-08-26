@@ -39,6 +39,13 @@ Pose3DArrayType = np.ndarray
 Poses3DType = Union[Pose3DType, Pose3DArrayType]
 """a convenience type that represents a (7,) 3D pose or (N,7) array of 3D poses."""
 
+Pose3DErrorType = np.ndarray
+""" a (6, ) np array that represents 3D positions/quaterion error"""
+Pose3DErrorArrayType = np.ndarray
+""" a (N,6) np array that represents N 3D positions/quaterion error"""
+Poses3DErrorType = Union[Pose3DType, Pose3DArrayType]
+"""a convenience type that represents a (6,) 3D pose error or (N,6) array of 3D pose errors."""
+
 Velocity3DType = np.ndarray
 """ a (6, ) np array that represents 3D velocities"""
 Velocity3DArrayType = np.ndarray

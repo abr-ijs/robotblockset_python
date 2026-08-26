@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 try:
     import mujoco
 except Exception as e:
-    raise e from RuntimeError("MuJoCo not installed. \nYou can install MuJoCo through pip:\n   pip install mujoco")
+    raise ModuleNotFoundError(f"{e}\nMuJoCo not installed. \nYou can install MuJoCo through pip:\n   pip install mujoco") from None
 
 
 def actuators_for_joint(joint: Any) -> List[Any]:

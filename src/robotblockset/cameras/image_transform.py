@@ -1,113 +1,190 @@
-"""Image transform abstractions and helpers."""
+"""Composable transforms for image arrays and pixel coordinates.
+
+The transforms support two-dimensional grayscale images and channel-last color
+images. Each transform can be applied both to image data and to corresponding
+``(x, y)`` coordinates.
+"""
 
 from abc import ABC
-from typing import Tuple, Union, List
+from typing import Sequence, Tuple, TypeAlias, Union
+
 import cv2
 import numpy as np
 
 from robotblockset.rbs_typing import NumpyFloatImageType, NumpyIntImageType, OpenCVIntImageType
 
-HWCImageType = Union[OpenCVIntImageType, NumpyFloatImageType, NumpyIntImageType]
-"""an image with shape (H,W,C)"""
+ImageArrayType: TypeAlias = Union[OpenCVIntImageType, NumpyFloatImageType, NumpyIntImageType]
+"""Grayscale ``(H, W)`` or channel-last color ``(H, W, C)`` image array."""
 
-ImageShapeType = Union[Tuple[int, int, int], Tuple[int, int]]
-ImagePointType = Union[Tuple[int, int], Tuple[float, float]]
+# Retained for compatibility with code importing the former public alias.
+HWCImageType: TypeAlias = ImageArrayType
+"""Compatibility alias for :data:`ImageArrayType`."""
+
+ImageShapeType: TypeAlias = Union[Tuple[int, int], Tuple[int, int, int]]
+ImageCoordinateType: TypeAlias = Union[int, float]
+ImagePointType: TypeAlias = Tuple[ImageCoordinateType, ImageCoordinateType]
 
 
 class ImageTransform(ABC):
-    def __init__(self, input_shape: ImageShapeType):
+    """Base interface for related image and point-coordinate transforms."""
+
+    def __init__(self, input_shape: ImageShapeType) -> None:
+        """Initialize a transform for images with a known input shape.
+
+        Parameters
+        ----------
+        input_shape : ImageShapeType
+            Grayscale ``(height, width)`` or color
+            ``(height, width, channels)`` input shape.
+        """
         self._input_shape = input_shape
 
     @property
     def _input_h(self) -> int:
+        """Input image height in pixels."""
         return self._input_shape[0]
 
     @property
     def _input_w(self) -> int:
+        """Input image width in pixels."""
         return self._input_shape[1]
 
     @property
     def shape(self) -> ImageShapeType:
-        """The shape of the transformed image.
+        """Return the shape of the transformed image.
 
         Returns
         -------
-            ImageShapeType: The shape of the transformed image.
-        """
-        raise NotImplementedError
-
-    def transform_image(self, image: HWCImageType) -> HWCImageType:
-        """Apply the image transform to an image to get a new image.
-
-        Parameters
-        ----------
-            image : HWCImageType
-                The original image, it will be unaffected by the transform.
+        ImageShapeType
+            Grayscale or channel-last output shape.
 
         Raises
         ------
-            NotImplementedError: Subclasses must implement this method.
+        NotImplementedError
+            If a subclass does not implement the property.
+        """
+        raise NotImplementedError
+
+    def transform_image(self, image: ImageArrayType) -> ImageArrayType:
+        """Apply the transform to an image array.
+
+        Parameters
+        ----------
+        image : ImageArrayType
+            Source image. Implementations return a transformed image without
+            intentionally modifying this array.
 
         Returns
         -------
-            HWCImageType: The new, transformed image.
+        ImageArrayType
+            Transformed image array.
+
+        Raises
+        ------
+        NotImplementedError
+            If a subclass does not implement the method.
         """
         raise NotImplementedError
 
     def transform_point(self, point: ImagePointType) -> ImagePointType:
-        """Map a point into transformed-image coordinates.
+        """Map a source-image point into transformed-image coordinates.
 
-        Transform the coordinates of a point from original image to transformed image."""
+        Parameters
+        ----------
+        point : ImagePointType
+            Source ``(x, y)`` coordinate.
+
+        Returns
+        -------
+        ImagePointType
+            Coordinate in the transformed image.
+
+        Raises
+        ------
+        NotImplementedError
+            If a subclass does not implement the method.
+        """
         raise NotImplementedError
 
     def reverse_transform_point(self, point: ImagePointType) -> ImagePointType:
-        """Map a transformed-image point back to the source.
+        """Map a transformed-image point back to source-image coordinates.
 
-        Transform the coordinates of a point in the transformed image back to the original image."""
+        Parameters
+        ----------
+        point : ImagePointType
+            Transformed ``(x, y)`` coordinate.
+
+        Returns
+        -------
+        ImagePointType
+            Coordinate in the source image.
+
+        Raises
+        ------
+        NotImplementedError
+            If a subclass does not implement the method.
+        """
         raise NotImplementedError
 
-    def __call__(self, image: HWCImageType) -> HWCImageType:
-        """Shorthand to transform an image."""
+    def __call__(self, image: ImageArrayType) -> ImageArrayType:
+        """Apply :meth:`transform_image` to ``image``."""
         return self.transform_image(image)
 
 
 class ComposedTransform(ImageTransform):
-    def __init__(self, transforms: List[ImageTransform]):
+    """Apply a non-empty sequence of image transforms in order."""
+
+    def __init__(self, transforms: Sequence[ImageTransform]) -> None:
+        """Create a transform composition.
+
+        Parameters
+        ----------
+        transforms : Sequence[ImageTransform]
+            Ordered, non-empty sequence of transforms.
+
+        Raises
+        ------
+        ValueError
+            If ``transforms`` is empty.
+        """
         if len(transforms) == 0:
-            raise ValueError("transforms must be a non-empty list.")
+            raise ValueError("transforms must be a non-empty sequence.")
 
         super().__init__(transforms[0]._input_shape)
         self.transforms = transforms
 
     @property
     def shape(self) -> ImageShapeType:
+        """Return the output shape of the final transform."""
         return self.transforms[-1].shape
 
-    def transform_image(self, image: HWCImageType) -> HWCImageType:
+    def transform_image(self, image: ImageArrayType) -> ImageArrayType:
+        """Apply every transform to an image in sequence."""
         for transform in self.transforms:
             image = transform.transform_image(image)
         return image
 
     def transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Map a point through every transform in sequence."""
         for transform in self.transforms:
             point = transform.transform_point(point)
             print(point)
         return point
 
     def reverse_transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Map a point backward through the transforms in reverse order."""
         for transform in reversed(self.transforms):
             point = transform.reverse_transform_point(point)
         return point
 
 
-def crop(image: HWCImageType, x: int, y: int, w: int, h: int) -> HWCImageType:
-    """
-    Crop a rectangular region from an image.
+def crop(image: ImageArrayType, x: int, y: int, w: int, h: int) -> ImageArrayType:
+    """Return a copy of a rectangular image region.
 
     Parameters
     ----------
-    image : HWCImageType
-        Image to crop.
+    image : ImageArrayType
+        Grayscale or channel-last source image.
     x : int
         X-coordinate of the top-left crop corner.
     y : int
@@ -116,8 +193,14 @@ def crop(image: HWCImageType, x: int, y: int, w: int, h: int) -> HWCImageType:
         Crop width in pixels.
     h : int
         Crop height in pixels.
+
+    Returns
+    -------
+    ImageArrayType
+        Copy of the selected region. Coordinates outside the image follow NumPy
+        slicing semantics.
     """
-    # Note that the first index of the array is the y-coordinate, because this indexes the rows of the image and the y-axis runs from top to bottom.
+    # The first array index is y because it selects rows, while the second is x.
     if len(image.shape) == 2:
         return image[y : y + h, x : x + w].copy()
 
@@ -125,9 +208,24 @@ def crop(image: HWCImageType, x: int, y: int, w: int, h: int) -> HWCImageType:
 
 
 class Crop(ImageTransform):
-    """"""
+    """Crop an image and translate corresponding point coordinates."""
 
-    def __init__(self, input_shape: ImageShapeType, x: int, y: int, w: int, h: int):
+    def __init__(self, input_shape: ImageShapeType, x: int, y: int, w: int, h: int) -> None:
+        """Create a rectangular crop transform.
+
+        Parameters
+        ----------
+        input_shape : ImageShapeType
+            Shape of the source image.
+        x : int
+            X-coordinate of the crop's top-left corner.
+        y : int
+            Y-coordinate of the crop's top-left corner.
+        w : int
+            Crop width in pixels.
+        h : int
+            Crop height in pixels.
+        """
         super().__init__(input_shape)
         self.x = x
         self.y = y
@@ -136,16 +234,25 @@ class Crop(ImageTransform):
 
     @property
     def shape(self) -> ImageShapeType:
+        """Return the declared crop shape."""
         if len(self._input_shape) == 2:
             return self.h, self.w
 
         c = self._input_shape[2]
         return self.h, self.w, c
 
-    def transform_image(self, image: HWCImageType) -> HWCImageType:
+    def transform_image(self, image: ImageArrayType) -> ImageArrayType:
+        """Return a copy of the cropped image region."""
         return crop(image, self.x, self.y, self.w, self.h)
 
     def transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Translate a source point into crop-local coordinates.
+
+        Raises
+        ------
+        ValueError
+            If the source point lies outside the crop rectangle.
+        """
         x, y = point
         if not (x >= self.x and x < self.x + self.w):
             raise ValueError(f"x-coordinate {x} is outside of the crop range [{self.x}, {self.x + self.w})")
@@ -154,6 +261,13 @@ class Crop(ImageTransform):
         return x - self.x, y - self.y
 
     def reverse_transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Translate a crop-local point into source-image coordinates.
+
+        Raises
+        ------
+        ValueError
+            If the point lies outside the crop dimensions.
+        """
         x, y = point
         if not (x >= 0 and x < self.w):
             raise ValueError(f"x-coordinate {x} is outside of the crop range [0, {self.w})")
@@ -163,24 +277,27 @@ class Crop(ImageTransform):
 
 
 class Resize(ImageTransform):
-    def __init__(self, input_shape: ImageShapeType, h: int, w: int, round_transformed_points: bool = True):
-        """Create a new Resize transform.
+    """Resize an image and scale corresponding point coordinates."""
 
-        Note: Transforming a point to or from a resized image can lead to non-integer coordinates. Pixel coordinates
-            are however often expected to be integers, e.g. by the OpenCV draw functions. So by default, this class
-            will round transformed points to the nearest integer. If you want to avoid the errors introduced by
-            rounding, you can set `round_transformed_points` to False to get the exact transformed points as floats.
+    def __init__(self, input_shape: ImageShapeType, h: int, w: int, round_transformed_points: bool = True) -> None:
+        """Create an image resize transform.
+
+        Transforming points to or from a resized image can produce fractional
+        coordinates. By default these coordinates are rounded to the nearest
+        integer. Set ``round_transformed_points`` to ``False`` to preserve the
+        floating-point result.
 
         Parameters
         ----------
-            input_shape : ImageShapeType
-                Shape of the images that will be resized.
-            h : int
-                Height of the resized image.
-            w : int
-                Width of the resized image.
-            round_transformed_points : bool, optional
-                Whether to round transformed points to the nearest integer.
+        input_shape : ImageShapeType
+            Shape of the source image.
+        h : int
+            Output height in pixels.
+        w : int
+            Output width in pixels.
+        round_transformed_points : bool, optional
+            Whether point transformations return rounded coordinates. The
+            default is ``True``.
         """
         super().__init__(input_shape)
         self.h = h
@@ -189,16 +306,25 @@ class Resize(ImageTransform):
 
     @property
     def shape(self) -> ImageShapeType:
+        """Return the resized image shape."""
         if len(self._input_shape) == 2:
             return self.h, self.w
 
         c = self._input_shape[2]
         return self.h, self.w, c
 
-    def transform_image(self, image: HWCImageType) -> HWCImageType:
+    def transform_image(self, image: ImageArrayType) -> ImageArrayType:
+        """Resize an image using OpenCV's default interpolation."""
         return cv2.resize(image, (self.w, self.h))
 
     def transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Scale a source point into resized-image coordinates.
+
+        Raises
+        ------
+        ValueError
+            If the point lies outside the source image dimensions.
+        """
         x, y = point
         if not (x >= 0 and x < self._input_w):
             raise ValueError(f"x-coordinate {x} is outside of the input image range [0, {self._input_w})")
@@ -217,6 +343,13 @@ class Resize(ImageTransform):
         return x_float, y_float
 
     def reverse_transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Scale a resized-image point back into source coordinates.
+
+        Raises
+        ------
+        ValueError
+            If the point lies outside the resized image dimensions.
+        """
         x, y = point
         if not (x >= 0 and x < self.w):
             raise ValueError(f"x-coordinate {x} is outside of the resized image range [0, {self.w})")
@@ -235,19 +368,27 @@ class Resize(ImageTransform):
 
 
 class Rotate90(ImageTransform):
-    """Rotate an image by multiples of 90 degrees."""
+    """Rotate images and corresponding points by multiples of 90 degrees."""
 
     def __init__(
         self,
         input_shape: ImageShapeType,
         num_rotations: int = 1,
-    ):
-        """Create a new Rotate transform.
+    ) -> None:
+        """Create a counter-clockwise right-angle rotation transform.
 
         Parameters
         ----------
-            num_rotations : int, optional
-                the number of 90-degree rotations to apply. Positive values rotate counter-clockwise.
+        input_shape : ImageShapeType
+            Shape of the source image.
+        num_rotations : int, optional
+            Number of counter-clockwise 90-degree rotations. Values are reduced
+            modulo four. The default is ``1``.
+
+        Raises
+        ------
+        TypeError
+            If ``num_rotations`` is not an integer.
         """
         super().__init__(input_shape)
 
@@ -258,6 +399,7 @@ class Rotate90(ImageTransform):
 
     @property
     def shape(self) -> ImageShapeType:
+        """Return the rotated image shape."""
         if self._num_rotations % 2 == 0:
             h, w = self._input_shape[:2]
         else:
@@ -269,11 +411,19 @@ class Rotate90(ImageTransform):
         c = self._input_shape[2]
         return h, w, c
 
-    def transform_image(self, image: HWCImageType) -> HWCImageType:
+    def transform_image(self, image: ImageArrayType) -> ImageArrayType:
+        """Return a copied array rotated counter-clockwise by 90-degree steps."""
         # The copy here ensure the result is not a view into the original image.
         return np.rot90(image, self._num_rotations).copy()
 
     def transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Rotate a source point into output-image coordinates.
+
+        Raises
+        ------
+        ValueError
+            If the point lies outside the source image dimensions.
+        """
         x, y = point
         if not (x >= 0 and x < self._input_w):
             raise ValueError(f"x-coordinate {x} is outside of the input image range [0, {self._input_w})")
@@ -289,6 +439,7 @@ class Rotate90(ImageTransform):
         return x, y
 
     def reverse_transform_point(self, point: ImagePointType) -> ImagePointType:
+        """Rotate an output-image point back into source coordinates."""
         x, y = point
         if self._num_rotations == 1:
             return self._input_w - y - 1, x

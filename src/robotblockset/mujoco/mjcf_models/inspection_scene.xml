@@ -1,7 +1,10 @@
 <mujoco model="inspection_scene">
   <compiler angle="radian" meshdir="assets/" texturedir="assets/"/>
 
-  <option timestep="0.0002" integrator="implicitfast"/>
+  <option timestep="0.001" integrator="implicitfast">
+    <flag gravity="disable"/>
+  </option>
+
 
   <size nkey="1"/>
 
@@ -492,6 +495,6 @@
   </sensor>
 
   <keyframe>
-    <key name="ur10e_home" qpos="1.5708 -1.5708 -1.5708 0 1.5708 0 0 0 0 0 0 0" ctrl="1.5708 -1.5708 -1.5708 0 1.5708 0 0"/>
+    <key name="ur10e_home" qpos="1.5708 -1.5708 -1.5708 0 1.5708 0 0 0 0 0 0 0" ctrl="1.5708 -1.5708 -1.5708 0 1.5708 0 0.35"/>
   </keyframe>
 </mujoco>

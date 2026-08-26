@@ -193,7 +193,7 @@ class platform_ros(platform):
             rospy.init_node("Platform_{}".format(self.Name), anonymous=anonymous)
             self._active = True
         except rospy.ROSException as e:
-            self.Message("Skipping node init because of exception: {}".format(e), 0)
+            self.ErrorMessage("Skipping node init because of exception: {}".format(e))
 
     # ROS subsciber callbacks
     def _joint_states_callback(self, data: JointState) -> None:
@@ -311,7 +311,7 @@ class platform_ros(platform):
             _resp = self._nav_service(mode)
             return _resp.output, _resp.error
         else:
-            self.Message(f"Invalid mode {mode}! Use 'MAP' or 'LOC'.", 0)
+            self.ErrorMessage(f"Invalid mode {mode}! Use 'MAP' or 'LOC'.")
             return False, "Invalid mode"
 
     # AMCL Movements
@@ -390,7 +390,7 @@ class platform_ros(platform):
         else:
             raise ValueError(f"Task space {task_space} not supported in CMoveToLocAMCL")
 
-        self.Message("CMoveToLocAMCL started", 2)
+        self.DebugMessage("CMoveToLocAMCL started")
         self.Start()
         self._command.mode = CommandModeCodes.PLANAR.value
         tmperr = 0
@@ -407,7 +407,7 @@ class platform_ros(platform):
         _, state, _ = self._move_pose_action.sendGoalAndWait(self._move_pose_goal_msg)
         _ = self.FinalGoalStates.index(state) if state in self.FinalGoalStates else -1
         self.Stop()
-        self.Message("CMoveToLocAMCL finished", 2)
+        self.DebugMessage("CMoveToLocAMCL finished")
         return tmperr
 
     def OMoveToLocAMCL(self, rp: Any, rtheta: float) -> int:
@@ -419,7 +419,7 @@ class platform_ros(platform):
         int
             Motion status code returned by `CMoveToLocAMCL`.
         """
-        self.Message("OMoveToLocAMCL -> CMoveToLocAMCL", 2)
+        self.DebugMessage("OMoveToLocAMCL -> CMoveToLocAMCL")
         return self.CMoveToLocAMCL(rp, rtheta, task_space="Object")
 
     def PMoveToLocAMCL(self, rp: Any, rtheta: float) -> int:
@@ -431,7 +431,7 @@ class platform_ros(platform):
         int
             Motion status code returned by `CMoveToLocAMCL`.
         """
-        self.Message("PMoveToLocAMCL -> CMoveToLocAMCL", 2)
+        self.DebugMessage("PMoveToLocAMCL -> CMoveToLocAMCL")
         return self.CMoveToLocAMCL(rp, rtheta, task_space="Platform")
 
     # ROS sensors
@@ -773,10 +773,10 @@ class tiagobase(tiagobase_spec, platform_ros):
         self._actual.v = block_diag(_R, _R) @ _J @ self._actual.qdot
 
         if (t - self._last_laser_scan_callback_time) > 50 * self.tsamp:
-            self.Message("No ROS laser scan msg received!", 2)
+            self.DebugMessage("No ROS laser scan msg received!")
 
         if t - self._last_sonar_callback_time > 50 * self.tsamp:
-            self.Message("No ROS sonar msg received!", 2)
+            self.DebugMessage("No ROS sonar msg received!")
 
         if self.Robot is not None:
             _tmp = x2t(self._actual.x) @ self.TRobotBase
@@ -824,24 +824,24 @@ class tiagobase(tiagobase_spec, platform_ros):
                 self._last_closest_distance = d
 
                 if abs(d) < 0.5 * self._default.ObstacleMinDist:
-                    self.Message("Very close to front obstacle", 2)
+                    self.DebugMessage("Very close to front obstacle")
                 elif abs(d) < 0.75 * self._default.ObstacleMinDist:
-                    self.Message("Close to front obstacle", 2)
+                    self.DebugMessage("Close to front obstacle")
                 elif abs(d) < self._default.ObstacleMinDist:
-                    self.Message("Reducing velocity due to fron obstacle", 2)
+                    self.DebugMessage("Reducing velocity due to fron obstacle")
                 v[0] *= smoothstep(d, 0.2, 1)
                 if (abs(d) < self._default.ObstacleMinDist) and (v[0] < self._default.MinVel):
-                    self.Message("Stopping due to front obstacle", 2)
+                    self.DebugMessage("Stopping due to front obstacle")
                     self._abort_motion = True
                     v[0] = 0
             elif v[0] < 0:
                 d = self.GetClosestRearObstacle()
                 if abs(d) < 0.5:
-                    self.Message("Very close to rear obstacle", 2)
+                    self.DebugMessage("Very close to rear obstacle")
                 elif abs(d) < 0.8:
-                    self.Message("Close to rear obstacle", 2)
+                    self.DebugMessage("Close to rear obstacle")
                 elif abs(d) < 1:
-                    self.Message("Reducing velocity due to rear obstacle", 2)
+                    self.DebugMessage("Reducing velocity due to rear obstacle")
                 v[0] *= smoothstep(d, 0.4, 1)
                 if (abs(d) < self._default.ObstacleMinDist) and (-v[0] < self._default.MinVel):
                     self.Message("Stopping due to rear obstacle", 1)
@@ -891,7 +891,7 @@ class tiagobase(tiagobase_spec, platform_ros):
                 self.opti.SetBodyID(id=self._natnet_platform_rigidbody_id)
             self.localization = "OPTI"
         else:
-            self.Message(f"Invalid selected localization  '{localization}'! Use 'SLAM' or 'OPTI'.", 0)
+            self.ErrorMessage(f"Invalid selected localization  '{localization}'! Use 'SLAM' or 'OPTI'.")
 
     def GetMapLocation(self, out: str = "2d") -> Any:
         """
