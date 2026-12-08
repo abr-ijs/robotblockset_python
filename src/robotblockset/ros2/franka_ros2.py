@@ -20,25 +20,44 @@ import rclpy
 from robotblockset.robot_spec import fr3_spec
 from robotblockset.rbs_typing import ArrayLike
 from robotblockset.transformations import map_pose
-from geometry_msgs.msg import WrenchStamped
+from geometry_msgs.msg import WrenchStamped, TransformStamped
+from tf2_ros import StaticTransformBroadcaster
 from robotblockset.ros2.controllers_ros2 import CsfCartesianImpedanceControllerInterface, JointPositionControllerInterface, JointTrajectoryControllerInterface
 from robotblockset.ros2.robots_ros2 import robot_ros2
 from franka_msgs.srv import SetLoad, SetTCPFrame, SetFullCollisionBehavior
 
 from rclpy.action import ActionClient
+from action_msgs.msg import GoalStatus
 from rclpy.qos import qos_profile_sensor_data
 from franka_msgs.action import ErrorRecovery as ErrorRecoveryAction
 import time
 
 
 class fr3(robot_ros2, fr3_spec):
-    def __init__(self, name: str = "fr3", ns: str = "", control_strategy: str = "CartesianImpedance", SIM: bool = False) -> None:
-        """Initialize the ROS 2 Franka FR3 robot wrapper."""
+    def __init__(self, name: str = "fr3", ns: str = "", control_strategy: str = "CartesianImpedance", SIM: bool = False, *, target_frame: str | None = None) -> None:
+        """Initialize FR3 with Cartesian commands in robot-base coordinates.
+
+        If target_frame is omitted, a dedicated TF frame tracks the local TCP
+        relative to fr3_link8, including subsequent SetTCP updates. An explicit
+        target_frame uses an externally supplied tool frame instead; its offset
+        must agree with the local TCP used for RobotBlockSet kinematics.
+        """
         namespace = "" if ns is None or ns == "" else "/" + str(ns).strip("/")
 
         # Initialize specification (kinematics, joint names, etc.)
         fr3_spec.__init__(self)
         self.joint_names = [f"{name}_joint{i+1}" for i in range(self.nj)]
+
+        # Keep command reference coordinates separate from the commanded tool.
+        self._tcp_parent_frame = f"{name}_link8"
+        self._tcp_target_frame = (
+            f"{namespace.strip('/') + '/' if namespace else ''}{name}_rbs_tcp"
+            if target_frame is None else None
+        )
+        cartesian_target_frame = self._tcp_target_frame if target_frame is None else str(target_frame).strip('/')
+        if not cartesian_target_frame:
+            raise ValueError("target_frame must be a nonempty TF frame")
+        self._tcp_tf_broadcaster = None
 
         # Initialize interfaces for available control strategies
         cartesian_impedance_controller = CsfCartesianImpedanceControllerInterface(
@@ -49,7 +68,8 @@ class fr3(robot_ros2, fr3_spec):
             Kr=np.array([30.0, 30.0, 30.0]),
             R=np.eye(3),
             D=2.0,
-            command_frame=f"{name}_link8",
+            reference_frame=f"{name}_link0",
+            target_frame=cartesian_target_frame,
         )
 
         joint_position_trajectory_controller = JointTrajectoryControllerInterface(ros_plugin_name="fr3_arm_controller", topic="joint_trajectory", action="follow_joint_trajectory", namespace=namespace)
@@ -68,6 +88,10 @@ class fr3(robot_ros2, fr3_spec):
             joint_states_topic="joint_states",
             control_strategy=control_strategy,
         )
+
+        if self._tcp_target_frame is not None:
+            self._tcp_tf_broadcaster = StaticTransformBroadcaster(self._node)
+            self._publish_tcp_transform()
 
         self.SIM = SIM
         
@@ -287,6 +311,9 @@ class fr3(robot_ros2, fr3_spec):
         while rclpy.ok() and not result_future.done():
             sleep(0.01)
         if result_future.done() and result_future.result() is not None:
+            if result_future.result().status != GoalStatus.STATUS_SUCCEEDED:
+                self.ErrorMessage("ErrorRecovery: Recovery action did not succeed")
+                return -1
             self.DebugMessage("ErrorRecovery: Robot error recovered")
             
             # Hardware may be in unconfigured state after error recovery.
@@ -317,12 +344,54 @@ class fr3(robot_ros2, fr3_spec):
                     self.ErrorMessage("ErrorRecovery: Failed to activate controller")
                     return -1
             self.DebugMessage("ErrorRecovery: Controller ready")
+
+            previous = self.joint_state
+            previous_stamp = (
+                (previous.header.stamp.sec, previous.header.stamp.nanosec)
+                if previous is not None else None
+            )
+            deadline = time.monotonic() + 5.0
+            while rclpy.ok() and time.monotonic() < deadline:
+                state = self.joint_state
+                if state is not None and state is not previous:
+                    stamp = (state.header.stamp.sec, state.header.stamp.nanosec)
+                    if previous_stamp is None or stamp > previous_stamp:
+                        if (all(name in state.name for name in self.joint_names)
+                                and len(state.position) == len(state.name)
+                                and np.isfinite(state.position).all()):
+                            self.ResetCurrentTarget(do_move=False)
+                            self.DebugMessage("ErrorRecovery: Target reset to fresh measured state")
+                            break
+                sleep(0.01)
+            else:
+                self.ErrorMessage("ErrorRecovery: No fresh joint state; target was not reset")
+                return -1
             
             self.DebugMessage("ErrorRecovery: Recovery complete")
             return 0
         else:
             self.ErrorMessage(f"ErrorRecovery: Failed {result_future.exception()}")
             return -1
+
+    def SetPayload(self, mass: float, COM: ArrayLike = (0, 0, 0),
+                   inertia: ArrayLike | None = None, frame_id: str | None = None,
+                   *, stop_start: bool = False, apply_on_activation: bool = False,
+                   timeout: float = 5.0) -> int:
+        """Set additional Cartesian-controller payload, independently of SetLoad.
+
+        Use frame_id="fr3_hand_tcp" for properties in the stock hand TCP.
+        Otherwise the current Cartesian interface target_frame is used. Inertia
+        defaults to zero. stop_start=True uses ROS controller-manager switching
+        and bypasses payload smoothing on restart. Never also pass this same
+        additional mass to the hardware SetLoad service. Works in real and SIM
+        modes when the Cartesian controller has payload compensation enabled.
+        """
+        if not isinstance(self.controller, CsfCartesianImpedanceControllerInterface):
+            self.ErrorMessage("SetPayload: requires the Cartesian impedance controller interface")
+            return -1
+        return self.controller.SetPayload(
+            mass, COM=COM, inertia=inertia, frame_id=frame_id,
+            stop_start=stop_start, apply_on_activation=apply_on_activation, timeout=timeout)
 
     def SetLoad(self, mass: float, COM: tuple = [0, 0, 0], inertia: tuple = None) -> int:
         """Update the load configuration on the physical robot."""
@@ -353,9 +422,28 @@ class fr3(robot_ros2, fr3_spec):
             self.ErrorMessage(f"SetLoad: Service call failed {future.exception()}")
             return -1
 
+    def _publish_tcp_transform(self) -> None:
+        """Publish the local TCP used by kinematics as the Cartesian target frame."""
+        broadcaster = getattr(self, "_tcp_tf_broadcaster", None)
+        if broadcaster is None:
+            return
+        pose = map_pose(T=self.TCP, out="x")
+        transform = TransformStamped()
+        transform.header.stamp = self._node.get_clock().now().to_msg()
+        transform.header.frame_id = self._tcp_parent_frame
+        transform.child_frame_id = self._tcp_target_frame
+        transform.transform.translation.x = float(pose[0])
+        transform.transform.translation.y = float(pose[1])
+        transform.transform.translation.z = float(pose[2])
+        transform.transform.rotation.w = float(pose[3])
+        transform.transform.rotation.x = float(pose[4])
+        transform.transform.rotation.y = float(pose[5])
+        transform.transform.rotation.z = float(pose[6])
+        broadcaster.sendTransform(transform)
+
     def SetTCP(self, *tcp: np.ndarray, frame: str = "Gripper", send_to_robot: bool = True, EE_frame: str = "Flage") -> int:
         """Set the TCP locally and optionally forward it to the robot service."""
-        if len(tcp) > 0:
+        if len(tcp) > 0 and tcp[0] is not None:
             x = self.spatial(tcp[0])
             if x.shape == (4, 4):
                 _tcp = x
@@ -378,9 +466,10 @@ class fr3(robot_ros2, fr3_spec):
         else:
             raise ValueError(f"Frame '{frame}' not supported")
         self.TCP = newTCP
+        self._publish_tcp_transform()
         rx, rJ = self.Kinmodel(self._command.q)
         self._command.x = rx
-        self._command.v = srJ @ self._command.qdot
+        self._command.v = rJ @ self._command.qdot
 
         if send_to_robot:
             return self._set_tcp_frame(newTCP)

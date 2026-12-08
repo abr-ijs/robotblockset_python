@@ -6,20 +6,20 @@ Authors: Leon Zlajpah.
 """
 
 import numpy as np
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
-from robotblockset.transformations import map_pose
+from robotblockset.transformations import map_pose, spatial2t
 from robotblockset.rbs_typing import TCPType
-from robotblockset.tools import search_valid_range
 
 pi = np.pi
 
 
-def invkin_model_panda_valid(self, x: np.ndarray, q7: float, q_initial: np.ndarray, tcp: TCPType, closest: bool = True) -> Tuple[np.ndarray, ...]:
+def invkin_model_panda_valid(self, x: np.ndarray, q7: float, q_initial: np.ndarray, tcp: TCPType, closest: bool = True) -> Optional[np.ndarray]:
     """
-    Check if the inverse kinematics solution is valid for the given end-effector pose and joint angle q7.
+    Find an inverse-kinematics solution for the requested q7, or the nearest feasible q7.
 
-    if the joint angle q7 is within the valid range, it computes the inverse kinematics solution, otherwise it finds the closest valid joint configuration.
+    If the requested joint angle is infeasible, the feasible range is sampled
+    and the closest feasible value is selected.
 
     Parameters
     ----------
@@ -36,23 +36,88 @@ def invkin_model_panda_valid(self, x: np.ndarray, q7: float, q_initial: np.ndarr
 
     Returns
     -------
-    Tuple[np.ndarray, ...]
-        A tuple containing the valid joint configurations for the given end-effector pose and joint angle q7.
+    Optional[np.ndarray]
+        The selected joint configuration, or all valid configurations when
+        ``closest`` is False. Returns None if no feasible q7 is found.
     """
-    fun = lambda q7: invkin_model_panda(self, x, q7, q_initial, tcp)
-    q7_range = search_valid_range(fun, self.q_min[-1], self.q_max[-1])
-    if q7_range[0] <= q7 <= q7_range[1]:
-        return invkin_model_panda(self, x, q7, q_initial, tcp)
-    else:
-        distance_to_min = abs(q7 - q7_range[0])
-        distance_to_max = abs(q7 - q7_range[1])
-    if distance_to_min < distance_to_max:
-        return invkin_model_panda(self, x, q7_range[0], q_initial, tcp, closest=closest)
-    else:
-        return invkin_model_panda(self, x, q7_range[1], q_initial, tcp, closest=closest)
+    fun = lambda candidate_q7: invkin_model_panda(
+        self, x, candidate_q7, q_initial, tcp, closest=closest
+    )
+    solution = fun(q7)
+    if solution is not None:
+        return solution
+
+    nearest = _nearest_valid_q7(fun, q7, self.q_min[-1], self.q_max[-1])
+    return None if nearest is None else nearest[1]
 
 
-def invkin_model_panda(self, x: np.ndarray, q7: float, q_initial: np.ndarray, tcp: TCPType, closest: bool = True) -> Tuple[np.ndarray, ...]:
+def _nearest_valid_q7(
+    fun: Callable[[float], Optional[np.ndarray]],
+    q7_desired: float,
+    q7_min: float,
+    q7_max: float,
+    n_samples: int = 201,
+    tolerance: float = 1e-6,
+) -> Optional[Tuple[float, np.ndarray]]:
+    if n_samples <= 0:
+        raise ValueError("n_samples must be positive")
+    if q7_min >= q7_max:
+        raise ValueError("q7_min must be less than q7_max")
+    if tolerance <= 0:
+        raise ValueError("tolerance must be positive")
+
+    step = (q7_max - q7_min) / n_samples
+    origin = float(np.clip(q7_desired, q7_min, q7_max))
+    solution = fun(origin)
+    if solution is not None:
+        return origin, solution
+
+    def search_direction(
+        direction: int,
+    ) -> Optional[Tuple[float, float, np.ndarray]]:
+        boundary = q7_max if direction > 0 else q7_min
+        invalid_q7 = origin
+
+        while invalid_q7 != boundary:
+            candidate_q7 = float(
+                np.clip(invalid_q7 + direction * step, q7_min, q7_max)
+            )
+            if candidate_q7 == invalid_q7:
+                break
+
+            candidate_solution = fun(candidate_q7)
+            if candidate_solution is None:
+                invalid_q7 = candidate_q7
+                continue
+
+            return invalid_q7, candidate_q7, candidate_solution
+
+        return None
+
+    brackets = [
+        bracket
+        for bracket in (search_direction(1), search_direction(-1))
+        if bracket is not None
+    ]
+    if not brackets:
+        return None
+
+    invalid_q7, valid_q7, valid_solution = min(
+        brackets, key=lambda bracket: abs(bracket[1] - q7_desired)
+    )
+    while abs(valid_q7 - invalid_q7) > tolerance:
+        mid_q7 = (invalid_q7 + valid_q7) / 2
+        mid_solution = fun(mid_q7)
+        if mid_solution is None:
+            invalid_q7 = mid_q7
+        else:
+            valid_q7 = mid_q7
+            valid_solution = mid_solution
+
+    return valid_q7, valid_solution
+
+
+def invkin_model_panda(self, x: np.ndarray, q7: float, q_initial: np.ndarray, tcp: TCPType, closest: bool = True) -> Optional[np.ndarray]:
     """
     Calculate the inverse kinematics solution the given end-effector pose and joint angle q7.
 
@@ -77,7 +142,7 @@ def invkin_model_panda(self, x: np.ndarray, q7: float, q_initial: np.ndarray, tc
     # Initialize variables
     q_all = np.full((4, 7), np.nan)
 
-    x = self.spatial(x)  # Convert to spatial vector if not already
+    x = spatial2t(x)  # Convert to spatial vector if not already
     T_flange = x @ np.linalg.inv(tcp)
 
     # DH parameters
@@ -345,8 +410,7 @@ def kinmodel_panda_reduced_pos(q: np.ndarray, out: str = "x") -> Union[Tuple[np.
     Jp[1, 3] = a4 * c4 * s1 * s2 - a4 * s4 * (c1 * s3 + c2 * c3 * s1) - d5 * (c4 * (c1 * s3 + c2 * c3 * s1) + s1 * s2 * s4)
     Jp[1, 4] = 0
     Jp[2, 0] = 0
-    Jp[2, 1] = -d5 * (c4 * s2 - c2 * c3 * s4) - d3 * s2 - a3 * c2 * c3
-    -a4 * s2 * s4 - a4 * c2 * c3 * c4
+    Jp[2, 1] = -d5 * (c4 * s2 - c2 * c3 * s4) - d3 * s2 - a3 * c2 * c3 -a4 * s2 * s4 - a4 * c2 * c3 * c4
     Jp[2, 2] = a3 * s2 * s3 + a4 * c4 * s2 * s3 - d5 * s2 * s3 * s4
     Jp[2, 3] = a4 * c2 * c4 - d5 * (c2 * s4 - c3 * c4 * s2) + a4 * c3 * s2 * s4
     Jp[2, 4] = 0
@@ -6894,138 +6958,6 @@ def kinmodel_crx20(q: np.ndarray, tcp: Optional[TCPType] = None, out: str = "x")
     tcp : TCPType, optional
         Tool centre point (optional).
     out : str, optional
-        Output form (optional).
-
-    Returns
-    -------
-    p : np.ndarray
-        Position of the end effector.
-    R : np.ndarray
-        Rotation matrix of the end effector (3, 3).
-    J : np.ndarray
-        Jacobian matrix (6, nj).
-    """
-
-    c1 = np.cos(q[0])
-    s1 = np.sin(q[0])
-    c2 = np.cos(q[1])
-    s2 = np.sin(q[1])
-    c3 = np.cos(q[2])
-    s3 = np.sin(q[2])
-    c4 = np.cos(q[3])
-    s4 = np.sin(q[3])
-    c5 = np.cos(q[4])
-    s5 = np.sin(q[4])
-    c6 = np.cos(q[5])
-    s6 = np.sin(q[5])
-
-    p1 = 0.127700
-    p2 = 0.117300
-    p3 = 0.710000
-    p4 = 0.540000
-    p5 = -0.150000
-    p6 = 0.160000
-
-    p = np.array(
-        [
-            p3 * s2 * c1 + p4 * (s2 * s3 * c1 + c1 * c2 * c3) + p5 * (-(s2 * c1 * c3 - s3 * c1 * c2) * s4 - s1 * c4) + p6 * (((s2 * c1 * c3 - s3 * c1 * c2) * c4 - s1 * s4) * s5 + (s2 * s3 * c1 + c1 * c2 * c3) * c5),
-            p3 * s1 * s2 + p4 * (s1 * s2 * s3 + s1 * c2 * c3) + p5 * (-(s1 * s2 * c3 - s1 * s3 * c2) * s4 + c1 * c4) + p6 * (((s1 * s2 * c3 - s1 * s3 * c2) * c4 + s4 * c1) * s5 + (s1 * s2 * s3 + s1 * c2 * c3) * c5),
-            p1 + p2 + p3 * c2 + p4 * (-s2 * c3 + s3 * c2) - p5 * (s2 * s3 + c2 * c3) * s4 + p6 * ((s2 * s3 + c2 * c3) * s5 * c4 + (-s2 * c3 + s3 * c2) * c5),
-        ]
-    )
-
-    R = np.array(
-        [
-            [
-                ((s2 * c1 * c3 - s3 * c1 * c2) * c4 - s1 * s4) * s5 + (s2 * s3 * c1 + c1 * c2 * c3) * c5,
-                -(((s2 * c1 * c3 - s3 * c1 * c2) * c4 - s1 * s4) * c5 - (s2 * s3 * c1 + c1 * c2 * c3) * s5) * s6 + (-(s2 * c1 * c3 - s3 * c1 * c2) * s4 - s1 * c4) * c6,
-                (((s2 * c1 * c3 - s3 * c1 * c2) * c4 - s1 * s4) * c5 - (s2 * s3 * c1 + c1 * c2 * c3) * s5) * c6 + (-(s2 * c1 * c3 - s3 * c1 * c2) * s4 - s1 * c4) * s6,
-            ],
-            [
-                ((s1 * s2 * c3 - s1 * s3 * c2) * c4 + s4 * c1) * s5 + (s1 * s2 * s3 + s1 * c2 * c3) * c5,
-                -(((s1 * s2 * c3 - s1 * s3 * c2) * c4 + s4 * c1) * c5 - (s1 * s2 * s3 + s1 * c2 * c3) * s5) * s6 + (-(s1 * s2 * c3 - s1 * s3 * c2) * s4 + c1 * c4) * c6,
-                (((s1 * s2 * c3 - s1 * s3 * c2) * c4 + s4 * c1) * c5 - (s1 * s2 * s3 + s1 * c2 * c3) * s5) * c6 + (-(s1 * s2 * c3 - s1 * s3 * c2) * s4 + c1 * c4) * s6,
-            ],
-            [(s2 * s3 + c2 * c3) * s5 * c4 + (-s2 * c3 + s3 * c2) * c5, -(s2 * s3 + c2 * c3) * s4 * c6 - ((s2 * s3 + c2 * c3) * c4 * c5 - (-s2 * c3 + s3 * c2) * s5) * s6, -(s2 * s3 + c2 * c3) * s4 * s6 + ((s2 * s3 + c2 * c3) * c4 * c5 - (-s2 * c3 + s3 * c2) * s5) * c6],
-        ]
-    )
-
-    Jp = np.array(
-        [
-            [
-                -p3 * s1 * s2 + p4 * (-s1 * s2 * s3 - s1 * c2 * c3) + p5 * (-(-s1 * s2 * c3 + s1 * s3 * c2) * s4 - c1 * c4) + p6 * (((-s1 * s2 * c3 + s1 * s3 * c2) * c4 - s4 * c1) * s5 + (-s1 * s2 * s3 - s1 * c2 * c3) * c5),
-                p3 * c1 * c2 + p4 * (-s2 * c1 * c3 + s3 * c1 * c2) - p5 * (s2 * s3 * c1 + c1 * c2 * c3) * s4 + p6 * ((s2 * s3 * c1 + c1 * c2 * c3) * s5 * c4 + (-s2 * c1 * c3 + s3 * c1 * c2) * c5),
-                p4 * (s2 * c1 * c3 - s3 * c1 * c2) - p5 * (-s2 * s3 * c1 - c1 * c2 * c3) * s4 + p6 * ((-s2 * s3 * c1 - c1 * c2 * c3) * s5 * c4 + (s2 * c1 * c3 - s3 * c1 * c2) * c5),
-                p5 * (-(s2 * c1 * c3 - s3 * c1 * c2) * c4 + s1 * s4) + p6 * (-(s2 * c1 * c3 - s3 * c1 * c2) * s4 - s1 * c4) * s5,
-                p6 * (((s2 * c1 * c3 - s3 * c1 * c2) * c4 - s1 * s4) * c5 - (s2 * s3 * c1 + c1 * c2 * c3) * s5),
-                0,
-            ],
-            [
-                p3 * s2 * c1 + p4 * (s2 * s3 * c1 + c1 * c2 * c3) + p5 * (-(s2 * c1 * c3 - s3 * c1 * c2) * s4 - s1 * c4) + p6 * (((s2 * c1 * c3 - s3 * c1 * c2) * c4 - s1 * s4) * s5 + (s2 * s3 * c1 + c1 * c2 * c3) * c5),
-                p3 * s1 * c2 + p4 * (-s1 * s2 * c3 + s1 * s3 * c2) - p5 * (s1 * s2 * s3 + s1 * c2 * c3) * s4 + p6 * ((s1 * s2 * s3 + s1 * c2 * c3) * s5 * c4 + (-s1 * s2 * c3 + s1 * s3 * c2) * c5),
-                p4 * (s1 * s2 * c3 - s1 * s3 * c2) - p5 * (-s1 * s2 * s3 - s1 * c2 * c3) * s4 + p6 * ((-s1 * s2 * s3 - s1 * c2 * c3) * s5 * c4 + (s1 * s2 * c3 - s1 * s3 * c2) * c5),
-                p5 * (-(s1 * s2 * c3 - s1 * s3 * c2) * c4 - s4 * c1) + p6 * (-(s1 * s2 * c3 - s1 * s3 * c2) * s4 + c1 * c4) * s5,
-                p6 * (((s1 * s2 * c3 - s1 * s3 * c2) * c4 + s4 * c1) * c5 - (s1 * s2 * s3 + s1 * c2 * c3) * s5),
-                0,
-            ],
-            [
-                0,
-                -p3 * s2 + p4 * (-s2 * s3 - c2 * c3) - p5 * (-s2 * c3 + s3 * c2) * s4 + p6 * ((-s2 * s3 - c2 * c3) * c5 + (-s2 * c3 + s3 * c2) * s5 * c4),
-                p4 * (s2 * s3 + c2 * c3) - p5 * (s2 * c3 - s3 * c2) * s4 + p6 * ((s2 * s3 + c2 * c3) * c5 + (s2 * c3 - s3 * c2) * s5 * c4),
-                -p5 * (s2 * s3 + c2 * c3) * c4 - p6 * (s2 * s3 + c2 * c3) * s4 * s5,
-                p6 * ((s2 * s3 + c2 * c3) * c4 * c5 - (-s2 * c3 + s3 * c2) * s5),
-                0,
-            ],
-        ]
-    )
-
-    Jr = np.array(
-        [
-            [0, -s1, s1, -s2 * s3 * c1 - c1 * c2 * c3, (s2 * c1 * c3 - s3 * c1 * c2) * s4 + s1 * c4, -((s2 * c1 * c3 - s3 * c1 * c2) * c4 - s1 * s4) * s5 - (s2 * s3 * c1 + c1 * c2 * c3) * c5],
-            [0, c1, -c1, -s1 * s2 * s3 - s1 * c2 * c3, (s1 * s2 * c3 - s1 * s3 * c2) * s4 - c1 * c4, -((s1 * s2 * c3 - s1 * s3 * c2) * c4 + s4 * c1) * s5 - (s1 * s2 * s3 + s1 * c2 * c3) * c5],
-            [1, 0, 0, s2 * c3 - s3 * c2, (s2 * s3 + c2 * c3) * s4, -(s2 * s3 + c2 * c3) * s5 * c4 - (-s2 * c3 + s3 * c2) * c5],
-        ]
-    )
-
-    if tcp is not None:
-        tcp = np.array(tcp)
-        if tcp.shape == (4, 4):
-            p_tcp = tcp[:3, 3]
-            R_tcp = tcp[:3, :3]
-        elif tcp.shape[0] == 3:
-            p_tcp = tcp[:3]
-            R_tcp = np.eye(3)
-        elif tcp.shape[0] == 7:
-            p_tcp = tcp[:3]
-            R_tcp = map_pose(Q=tcp[3:7], out="R")
-        elif tcp.shape[0] == 6:
-            p_tcp = tcp[:3]
-            R_tcp = map_pose(RPY=tcp[3:6], out="R")
-        else:
-            raise ValueError("kinmodel: tcp is not SE3")
-        v = R @ p_tcp
-        s = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-        p = p + R @ p_tcp
-        Jp = Jp + s.T @ Jr
-        R = R @ R_tcp
-
-    J = np.vstack((Jp, Jr))
-
-    if out == "pR":
-        return p, R, J
-    else:
-        return map_pose(R=R, p=p, out=out), J
-
-    """
-    Compute forward kinematics and Jacobian for the Fanuc CRX20ia_l.
-
-    Parameters
-    ----------
-    q : np.ndarray
-        Joint angles/positions.
-    tcp : np.ndarray
-        Tool centre point (optional).
-    out : string
         Output form (optional).
 
     Returns

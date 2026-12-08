@@ -18,7 +18,7 @@ import ctypes
 
 from robotblockset.tools import isvector, vector
 from robotblockset.transformations import map_pose, r2q, world2frame, rp2t, rot_z
-from robotblockset.robot_spec import panda_spec, lwr_spec, iiwa_spec, ur10_spec  # , ur5_spec, ur5e_spec, ur10e_spec
+from robotblockset.robot_spec import panda_spec, lwr_spec, iiwa14_spec, ur10_spec  # , ur5_spec, ur5e_spec, ur10e_spec
 from robotblockset.robots import robot, MotionResultCodes
 from robotblockset.rbs_typing import ArrayLike, HomogeneousMatrixType, JointConfigurationType, JointTorqueType, JointVelocityType, Pose3DType, RotationMatrixType, Vector3DType
 
@@ -367,10 +367,9 @@ class robot_coppelia(robot):
         self._command.q = q
         self._command.qdot = qdot
         self._command.trq = trq
-        if np.floor(self._command.mode) == 1:
-            x, J = self.Kinmodel(q)
-            self._command.x = x
-            self._command.v = J @ qdot
+        x, J = self.Kinmodel(q)
+        self._command.x = x
+        self._command.v = J @ qdot
         self.Update()
         return MotionResultCodes.MOTION_SUCCESS.value
 
@@ -571,7 +570,7 @@ class panda(robot_coppelia, panda_spec):
         self.DebugMessage("Robot deleted")
 
 
-class iiwa(robot_coppelia, iiwa_spec):
+class iiwa(robot_coppelia, iiwa14_spec):
     """CoppeliaSim wrapper for the KUKA iiwa manipulator."""
 
     def __init__(self, robot_name: str = "iiwa", JointNamesAlias: str = "joint", **kwargs: Any) -> None:
@@ -591,7 +590,7 @@ class iiwa(robot_coppelia, iiwa_spec):
         None
             This constructor initializes the iiwa robot wrapper in place.
         """
-        iiwa_spec.__init__(self)
+        iiwa14_spec.__init__(self)
         self.BaseOffset = rp2t(np.eye(3), [0.00726, 0.00005, 0.07866])  # Robot base offset between Coppelia and correct model
         self.joint_k = 1.0  # Joint position factors between Coppelia and correct model
         robot_coppelia.__init__(self, robot_name, JointNamesAlias=JointNamesAlias, **kwargs)

@@ -37,7 +37,7 @@ points6d = np.array(
         [0.0, -0.2, -0.2, 0, 0, 0],
     ]
 )
-points6d_init = [0.3, 0, 0.5, 0, 0, np.pi]
+points6d_init = [0.3, 0, 0.5, np.pi, 0, 0]
 for i in range(points6d.shape[0]):
     points6d[i, :] = points6d[i, :] + points6d_init
 points = prpy2x(points6d)
@@ -58,12 +58,11 @@ path_con.qdmax = np.ones(7) * 1
 path_con.qddmax = np.ones(7) * 2
 
 # Path kinematics
-scale = [1, 1]
 Cartesian = False
 if Cartesian:
-    path_kin = path_kinematics(path_x, path_q=path_q, dkin=dkin, Cartesian=True, scale=scale)
+    path_kin = path_kinematics(path_x, path_q=path_q, dkin=dkin, Cartesian=True)
 else:
-    path_kin = path_kinematics(path_q, dkin=dkin, Cartesian=False, scale=scale)
+    path_kin = path_kinematics(path_q, dkin=dkin, Cartesian=False)
 
 # Bounds in (s, sd) plane
 sd_bounds = plot_path_bounds(path_kin, path_con)

@@ -40,7 +40,7 @@ except Exception as e:
     raise ModuleNotFoundError(f"{e}\nPython module matplotlib not installed. \nYou can install it through pip:\n   pip install matplotlib") from None
 
 from robotblockset.tools import check_option, gradientCartesianPath, gradientPath, ismatrix, ismatrixarray, isscalar, isvector, normalize, vector
-from robotblockset.transformations import ang4v, prpy2x, qerr, qexp, qinv, qlog, qmtimes, q2r, r2q, rbs_type, t2x, uniqueCartesianPath, x2t, xerr, xnormalize, rot_v, qnormalize
+from robotblockset.transformations import parse_norm_scale, xerrnorm, ang4v, prpy2x, qerr, qexp, qinv, qlog, qmtimes, q2r, r2q, rbs_type, t2x, uniqueCartesianPath, x2t, xerr, xnormalize, rot_v, qnormalize
 from robotblockset.rbf import encodeRBF, decodeRBF, decodeCartesianRBF
 from robotblockset.rbs_typing import (
     Velocity3DType,
@@ -160,13 +160,8 @@ def carctraj(x0: Pose3DType, x1: Pose3DType, pC: Vector3DType, t: TimesType, tra
 
     Returns
     -------
-    tuple
-        - xt : Poses3DType
-          Cartesian trajectory - pose (nsamp, 7)
-        - xdt : Velocities3DType
-          Cartesian trajectory - velocity (nsamp, 6)
-        - xddt : Accelerations3DType
-          Cartesian trajectory - acceleration (nsamp, 6)
+    tuple: (Poses3DType, Velocities3DType, Accelerations3DType)
+        Cartesian trajectory: pose, velocity, and acceleration.
 
     Raises
     ------
@@ -215,13 +210,8 @@ def jline(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
 
     Returns
     -------
-    tuple
-        - qt : JointPathType
-          Interpolated joint positions (nsamp, n).
-        - qdt : JointPathType
-          Interpolated joint velocities (nsamp, n), constant throughout the trajectory.
-        - qddt : JointPathType
-          Interpolated joint accelerations (nsamp, n), which are zero since velocity is constant.
+    tuple: (JointPathType, JointPathType, JointPathType)
+        Interpolated joint positions, velocities, and accelerations.
 
     Raises
     ------
@@ -240,11 +230,9 @@ def jline(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
     if q0.size == q1.size:
         t = t - t[0]  # Normalize time so it starts from zero
         tmax = np.max(t)  # Find the maximum time value
-        _t = t / tmax  # Normalize time to the range [0, 1]
-
-        # Check if the maximum time is valid (positive)
         if tmax <= 0:
             raise ValueError("Incorrect trajectory time values")
+        _t = t / tmax  # Normalize time to the range [0, 1]
 
         # Linear interpolation of joint positions
         if q0.size == 1:  # Scalar case (single joint)
@@ -287,13 +275,8 @@ def jtrap(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
 
     Returns
     -------
-    tuple
-        - qt : JointPathType
-          Interpolated joint positions (nsamp, n).
-        - qdt : JointPathType
-          Interpolated joint velocities (nsamp, n).
-        - qddt : JointPathType
-          Interpolated joint accelerations (nsamp, n).
+    tuple: (JointPathType, JointPathType, JointPathType)
+        Interpolated joint positions, velocities, and accelerations.
 
     Raises
     ------
@@ -380,13 +363,8 @@ def jpoly(
 
     Returns
     -------
-    tuple
-        - qt : JointPathType
-          Interpolated joint positions (nsamp, n).
-        - qdt : JointPathType
-          Interpolated joint velocities (nsamp, n).
-        - qddt : JointPathType
-          Interpolated joint accelerations (nsamp, n).
+    tuple: (JointPathType, JointPathType, JointPathType)
+        Interpolated joint positions, velocities, and accelerations.
 
     Raises
     ------
@@ -488,13 +466,8 @@ def jjerk(
 
     Returns
     -------
-    tuple
-        - qt : JointPathType
-          Interpolated joint positions (nsamp, n).
-        - qdt : JointPathType
-          Interpolated joint velocities (nsamp, n).
-        - qddt : JointPathType
-          Interpolated joint accelerations (nsamp, n).
+    tuple: (JointPathType, JointPathType, JointPathType)
+        Interpolated joint positions, velocities, and accelerations.
 
     Raises
     ------
@@ -632,13 +605,8 @@ def jtraj(q0: JointConfigurationType, q1: JointConfigurationType, t: TimesType, 
 
     Returns
     -------
-    tuple
-        - qt : JointPathType
-            Interpolated joint positions (nsamp, n).
-        - qdt : JointPathType
-            Interpolated joint velocities (nsamp, n).
-        - qddt : JointPathType
-            Interpolated joint accelerations (nsamp, n).
+    tuple: (JointPathType, JointPathType, JointPathType)
+        Interpolated joint positions, velocities, and accelerations.
 
     Raises
     ------
@@ -687,13 +655,8 @@ def cline(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kw
 
     Returns
     -------
-    tuple
-        - xt : Poses3DType
-          Cartesian trajectory - pose (nsamp, 7).
-        - xdt : Velocities3DType
-          Cartesian trajectory - velocity (nsamp, 6).
-        - xddt : Accelerations3DType
-          Cartesian trajectory - acceleration (nsamp, 6).
+    tuple: (Poses3DType, Velocities3DType, Accelerations3DType)
+       Cartesian trajectory: pose, velocity,  acceleration.
 
     Raises
     ------
@@ -709,7 +672,7 @@ def cline(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kw
     return xt, xdt, xddt
 
 
-def ctrap(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kwargs: Any) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
+def ctrap(x0: Pose3DType, x1: Pose3DType, t: TimesType, ta: float = 0.1, short: bool = True, **kwargs: Any) -> Tuple[Poses3DType, Velocities3DType, Accelerations3DType]:
     """
     Generate a Cartesian trajectory from `x0` to `x1` with trapezoidal velocity profile.
 
@@ -729,19 +692,16 @@ def ctrap(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kw
         representing the final pose.
     t : TimesType
         Time array (nsamp,) for the trajectory evaluation.
+    ta : float, optional
+        Acceleration time for the trapezoidal velocity profile. Default is 0.1.
     short : bool, optional
         If True (default), the shortest rotation is taken between the initial and
         final orientations. If False, the long path is taken.
 
     Returns
     -------
-    tuple
-        - xt : Poses3DType
-          Cartesian trajectory - pose (nsamp, 7).
-        - xdt : Velocities3DType
-          Cartesian trajectory - velocity (nsamp, 6).
-        - xddt : Accelerations3DType
-          Cartesian trajectory - acceleration (nsamp, 6).
+    tuple: (Poses3DType, Velocities3DType, Accelerations3DType)
+       Cartesian trajectory: pose, velocity,  acceleration.
 
     Raises
     ------
@@ -750,7 +710,7 @@ def ctrap(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kw
     """
     x0 = vector(x0, dim=7)
     x1 = vector(x1, dim=7)
-    s, _, _ = jtrap(0.0, 1.0, t)
+    s, _, _ = jtrap(0.0, 1.0, t, ta=ta)
     xt = xinterp(x0, x1, s, short=short)
     xdt = gradientCartesianPath(xt, t)
     xddt = gradientPath(xdt, t)
@@ -783,13 +743,8 @@ def cpoly(x0: Pose3DType, x1: Pose3DType, t: TimesType, short: bool = True, **kw
 
     Returns
     -------
-    tuple
-        - xt : Poses3DType
-          Cartesian trajectory - pose (nsamp, 7).
-        - xdt : Velocities3DType
-          Cartesian trajectory - velocity (nsamp, 6).
-        - xddt : Accelerations3DType
-          Cartesian trajectory - acceleration (nsamp, 6).
+    tuple: (Poses3DType, Velocities3DType, Accelerations3DType)
+       Cartesian trajectory: pose, velocity,  acceleration.
 
     Raises
     ------
@@ -878,13 +833,8 @@ def cjerk(
 
     Returns
     -------
-    tuple
-        - xt : Poses3DType
-          Cartesian trajectory - pose (nsamp, 7).
-        - xdt : Velocities3DType
-          Cartesian trajectory - velocity (nsamp, 6).
-        - xddt : Accelerations3DType
-          Cartesian trajectory - acceleration (nsamp, 6).
+    tuple: (Poses3DType, Velocities3DType, Accelerations3DType)
+       Cartesian trajectory: pose, velocity,  acceleration.
 
     Raises
     ------
@@ -910,7 +860,7 @@ def cjerk(
         angle = np.linalg.norm(x_delta[3:])
         if angle > _eps:
             axis = x_delta[3:] / angle
-            x_delta[3:] = axis * (2 * np.pi - angle)
+            x_delta[3:] = -axis * (2 * np.pi - angle)
 
     position, velocity, acceleration = jjerk(
         x_start,
@@ -964,13 +914,8 @@ def ctraj(x0: Pose3DType, x1: Pose3DType, t: TimesType, traj: str = "Poly", shor
 
     Returns
     -------
-    tuple
-        - xt : Poses3DType
-          Cartesian trajectory - pose (nsamp, 7).
-        - xdt : Velocities3DType
-          Cartesian trajectory - velocity (nsamp, 6).
-        - xddt : Accelerations3DType
-          Cartesian trajectory - acceleration (nsamp, 6).
+    tuple: (Poses3DType, Velocities3DType, Accelerations3DType)
+       Cartesian trajectory: pose, velocity,  acceleration.
 
     Raises
     ------
@@ -1192,9 +1137,11 @@ def qspline(Q: QuaternionsType, s: ArrayLike, mode: str) -> QuaternionsType:
 
     for i in range(m):
         si = s[i]
-        qout[i] = Q[0]
-
-        if si != 0 and si != 1:
+        if si == 0:
+            qout[i] = Q[0]
+        elif si == 1:
+            qout[i] = Q[-1]
+        else:
             val = Q[0]
             EPS = 1e-9
 
@@ -1757,7 +1704,8 @@ def pathauxpoints(pnt: ArrayLike, auxpoints: str = "absolute", auxdistance: Arra
     return auxpnt
 
 
-def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: float = 0.02, n_points: int = 0, auxpoints: str = "none", auxdistance: list = [0.1, 0.1], viapoints: bool = False, natural: bool = False, normscale: list = [1, 1], plot: bool = False, ori_sel: list = [1, 2], bc_type: Union[str, tuple] = "clamped") -> np.ndarray:
+
+def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: float = 0.02, n_points: int = 0, auxpoints: str = "none", auxdistance: list = [0.1, 0.1], viapoints: bool = False, natural: bool = False, norm_scale: Union[float, ArrayLike] = 1.0, plot: bool = False, ori_sel: list = [1, 2], bc_type: Union[str, tuple] = "clamped") -> tuple[np.ndarray, np.ndarray]:
     """
     Generate a path through a set of waypoints.
 
@@ -1771,7 +1719,9 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
     pnt : np.ndarray
         Waypoints for the path, which can be of shape (n, 7), (n, 4, 4), (n, 3), or (n, 6) where each row represents
         a point in 3D, Cartesian coordinates (with position and orientation as quaternion), homogenous matrices, positions only, 
-        or positions and RPY representation of poses.
+        or positions and RPY representation of poses. Six-component rows
+        are ``[px, py, pz, roll, pitch, yaw]``, with angles in radians and
+        ``R = Rz(yaw) @ Ry(pitch) @ Rx(roll)``.
 
     interp : str, optional
         Interpolation method. Options include:
@@ -1806,8 +1756,10 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
     natural : bool, optional
         If `True`, use arc length as the path parameter. The default is `False`.
 
-    normscale : list, optional
-        Scaling factors for the position and rotation norms. The default is [1, 1].
+    norm_scale : float or list of float or numpy.ndarray, optional
+        Finite, nonnegative factors ``[position, orientation]``. A scalar
+        means ``[1.0, norm_scale]``. Default is 1.0; zero excludes a part.
+        The combined norm is ``sqrt((sp * ||ep||)**2 + (sr * ||er||)**2)``.
 
     plot : bool, optional
         If `True`, plot the generated path. The default is `False`.
@@ -1838,48 +1790,75 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
     - The path parameterization can be adjusted to use either natural path lengths or custom intervals based on `step` or `n_points`.
     """
 
+    def _qunwrap(q):
+        q = qnormalize(np.asarray(q, dtype=float).copy())
+        for i in range(1, q.shape[0]):
+            if np.dot(q[i - 1], q[i]) < 0:
+                q[i] = -q[i]
+        return q
+
+    def _qmid(q0, q1):
+        q0, q1 = qnormalize(q0), qnormalize(q1)
+        dot = np.sum(q0 * q1, axis=-1, keepdims=True)
+        q1 = np.where(dot < 0, -q1, q1)
+        return qnormalize(q0 + q1)
+
     def _spcrv(x, k=4, maxpnt=None):
-        y = x.copy()
-        kntstp = 1
+        y = np.asarray(x, dtype=float).copy()
         if k is None:
             k = 4
         n, d = y.shape
+        cartesian = d == 7
 
         if n < k:
             raise ValueError(f"Too few points ({n}) for the specified order ({k}).")
-        elif k < 2:
+        if k < 2:
             raise ValueError(f"Order ({k}) is too small; it must be at least 2.")
-        else:
-            if k > 2:
-                if maxpnt is None:
-                    maxpnt = 100
+        if cartesian:
+            y[:, 3:7] = _qunwrap(y[:, 3:7])
 
-                while n < maxpnt:
-                    kntstp = 2 * kntstp
-                    m = 2 * n
-                    yy = np.zeros((m, d))
-                    yy[1:m:2, :] = y
-                    yy[0:m:2, :] = y
+        if k > 2:
+            if maxpnt is None:
+                maxpnt = 100
 
-                    for r in range(2, k + 1):
-                        yy[1:m, :] = (yy[1:m, :] + yy[: m - 1, :]) * 0.5
+            while n < maxpnt:
+                m = 2 * n
+                yy = np.zeros((m, d))
+                yy[1:m:2, :] = y
+                yy[0:m:2, :] = y
 
-                    y = yy[(k - 1) : m, :].copy()
-                    n = m + 1 - k
+                for _ in range(2, k + 1):
+                    if cartesian:
+                        left, right = yy[:m - 1, :].copy(), yy[1:m, :].copy()
+                        yy[1:m, :3] = 0.5 * (left[:, :3] + right[:, :3])
+                        yy[1:m, 3:7] = _qmid(left[:, 3:7], right[:, 3:7])
+                    else:
+                        yy[1:m, :] = 0.5 * (yy[1:m, :] + yy[:m - 1, :])
 
-            return y
+                y = yy[k - 1:m, :].copy()
+                if cartesian:
+                    y[:, 3:7] = _qunwrap(y[:, 3:7])
+                n = m + 1 - k
+
+        if cartesian:
+            y[:, 3:7] = _qunwrap(y[:, 3:7])
+        return y
+
+    norm_scale = parse_norm_scale(norm_scale)
 
     if order < 2:
         raise ValueError("Order must be >= 2")
-    auxdistance = np.asarray(auxdistance, dtype="float").flatten()
-    if not all(0 <= val <= 0.5 for val in auxdistance):
-        raise ValueError("auxdistance values out of range")
     if interp not in ["inner", "spline", "RBF", "none"]:
         raise ValueError("Invalid selected interpolation")
     if auxpoints not in ["absolute", "relative", "none"]:
         raise ValueError("Invalid selection of auxilary points")
 
+    auxdistance = np.asarray(auxdistance, dtype=float).flatten()
+    if auxpoints == "relative" and not all(0 <= val <= 0.5 for val in auxdistance):
+        raise ValueError("auxdistance values out of range")
+
     pnt = rbs_type(pnt)
+
     if len(pnt.shape) == 3:
         if ismatrixarray(pnt, shape=(4, 4)):
             _xx = uniqueCartesianPath(t2x(pnt))
@@ -1887,113 +1866,104 @@ def pathoverpoints(pnt: ArrayLike, interp: str = "inner", order: int = 4, step: 
             raise ValueError("Input 'pnt' must be a (..., 4, 4) array")
     elif ismatrix(pnt):
         nd = pnt.shape[1]
-        if not (nd == 3 or nd == 6 or nd == 7):
+        if nd not in [3, 6, 7]:
             raise ValueError("Wrong input points dimension")
-        if nd == 6:
-            _xx = prpy2x(pnt)
-        else:
-            _xx = pnt
+        _xx = prpy2x(pnt) if nd == 6 else pnt.copy()
     else:
-        raise ValueError("Input 'pnt' must be a (..., 3) or (..., 6) or (..., 7) array")
+        raise ValueError("Input 'pnt' must be a (..., 3), (..., 6), (..., 7), or (..., 4, 4) array")
 
-    points = _xx
+    if _xx.shape[1] == 7:
+        _xx = _xx.copy()
+        _xx[:, 3:7] = _qunwrap(_xx[:, 3:7])
+
+    points = _xx.copy()
     xaux = pathauxpoints(_xx, auxpoints=auxpoints, auxdistance=auxdistance, viapoints=viapoints)
     npoints, nd = xaux.shape
 
-    if natural:
-        kpoints = 4
-    else:
-        kpoints = 1
+    if nd == 7:
+        xaux = xaux.copy()
+        xaux[:, 3:7] = _qunwrap(xaux[:, 3:7])
+
+    kpoints = 4 if natural else 1
 
     # Inner spline interpolation
     if interp == "inner":
-        ya = np.vstack(
-            (
-                (
-                    np.repeat([xaux[0, :]], order - 2, axis=0),
-                    xaux,
-                    np.repeat([xaux[-1, :]], order - 2, axis=0),
-                )
-            )
-        )
+        ya = np.vstack((np.repeat(xaux[[0], :], order - 2, axis=0), xaux, np.repeat(xaux[[-1], :], order - 2, axis=0)))
+
         if n_points == 0:
             ys = _spcrv(ya, order)
-            vx = np.diff(ys, axis=0)
-            s1 = np.cumsum(np.hstack((0, np.linalg.norm(vx, axis=1))))
-            npoints = int(np.ceil(np.max(s1) / step)) + 1
+
+            if nd == 7:
+                s1 = pathlen(ys, norm_scale=norm_scale)
+            else:
+                vx = np.diff(ys, axis=0)
+                s1 = np.cumsum(np.hstack((0, np.linalg.norm(vx, axis=1))))
+
+            npoints = int(np.ceil(s1[-1] / step)) + 1
         else:
             npoints = n_points
+
         xi = _spcrv(ya, order, npoints * kpoints)
+
     # Cubic spline interpolation
     elif interp == "spline":
         _npts = xaux.shape[0]
         sp = spi.CubicSpline(np.arange(_npts), xaux, bc_type=bc_type)
-        if n_points == 0:
-            s2 = np.arange(0, _npts - 1, step / kpoints)
-        else:
-            s2 = np.linspace(0, _npts - 1, n_points * kpoints)
+        s2 = np.arange(0, _npts - 1, step / kpoints) if n_points == 0 else np.linspace(0, _npts - 1, n_points * kpoints)
         xi = sp(s2)
+
     # RBF interpolation
     elif interp == "RBF":
-        sp = pathlen(xaux, scale=normscale)
+        sp = pathlen(xaux, norm_scale=norm_scale)
         init_cond = np.zeros((4, xaux.shape[1]))
         RBF = encodeRBF(sp, xaux, N=len(sp), sigma2=0.6, bc=init_cond)
-        if n_points == 0:
-            t = np.arange(sp[0], sp[-1], step)
-        else:
-            t = np.linspace(sp[0], sp[-1], n_points)
-        if nd == 7:
-            xi = decodeCartesianRBF(t, RBF)
-        else:
-            xi = decodeRBF(t, RBF)
+        t = np.arange(sp[0], sp[-1], step) if n_points == 0 else np.linspace(sp[0], sp[-1], n_points)
+        xi = decodeCartesianRBF(t, RBF) if nd == 7 else decodeRBF(t, RBF)
+
     else:
-        xi = xaux
+        xi = xaux.copy()
 
     if nd == 7:
         xi = xnormalize(xi)
+        xi[:, 3:7] = _qunwrap(xi[:, 3:7])
         xi = uniqueCartesianPath(xi)
 
     # Remove duplicate endpoints
-    n = xi.shape[0]
-    idx = []
+    n, idx = xi.shape[0], []
+
     for i in range(1, n):
         if np.array_equal(xi[i, :], xi[0, :]):
             idx.append(i)
         else:
             break
+
     for i in range(n - 2, -1, -1):
         if np.array_equal(xi[i, :], xi[n - 1, :]):
             idx.append(i)
         else:
             break
+
     xi = np.delete(xi, idx, axis=0)
 
-    # Compute the path parameterization
+    # Compute path parameterization
     if not natural:
         si = np.linspace(0, 1, xi.shape[0])
     elif interp == "RBF":
         si = t
     else:
-        si = pathlen(xi, scale=normscale)
-        sid = np.diff(si)
-        ff = np.where(sid == 0)[0]
-        si = np.delete(si, ff)
-        xi = np.delete(xi, ff, axis=0)
+        si = pathlen(xi, norm_scale=norm_scale)
+        ff = np.where(np.diff(si) == 0)[0]
+        si, xi = np.delete(si, ff), np.delete(xi, ff, axis=0)
         sie = np.linspace(0, np.max(si), len(si) // kpoints)
-        if nd == 7:
-            xi = interpCartesianPath(si, xi, sie)
-        else:
-            xi = interpPath(si, xi, sie)
-        si = pathlen(xi, scale=normscale)
+        xi = interpCartesianPath(si, xi, sie) if nd == 7 else interpPath(si, xi, sie)
+        si = pathlen(xi, norm_scale=norm_scale)
 
-    # Plot the generated path
     if plot:
-        plotcpath(si, xi, points=points, auxpoints=xaux, ori_sel=ori_sel, fig_num="Generated path over points")
+        plotcpath(si, xi, points=points, auxpoints=xaux, ori_sel=ori_sel, norm_scale=norm_scale, fig_num="Generated path over points")
 
     return xi, si
 
-
-def pathlen(path: ArrayLike, scale: Union[float, ArrayLike] = [1.0, 1.0], Cartesian: bool = True) -> np.ndarray:
+def pathlen(path: ArrayLike, norm_scale: Union[float, ArrayLike] = 1.0, Cartesian: bool = True) -> np.ndarray:
     """
     Calculate the cumulative path length in an m-dimensional space.
 
@@ -2008,13 +1978,13 @@ def pathlen(path: ArrayLike, scale: Union[float, ArrayLike] = [1.0, 1.0], Cartes
         The path data, where each row represents a point in the path. The shape of the path
         should be (n, m), where n is the number of points, and m is the dimensionality of each point.
         For Cartesian paths, m should be 7 (3D position and 4D quaternion). For other types of paths,
-        m can vary based on the path's structure.
+        m can vary based on the path's structure. Shape (n, 1) represents a
+        one-dimensional path; shape (m,) represents a single point.
 
-    scale : Union[float, ArrayLike], optional
-        Scaling factors for the position and orientation norms, by default [1.0, 1.0].
-        If the path is in Cartesian space (7D), this parameter scales the position and orientation
-        components differently. The first value scales the position (default is 1.0) and the second
-        value scales the orientation (default is 1.0).
+    norm_scale : float or list of float or numpy.ndarray, optional
+        Finite, nonnegative factors ``[position, orientation]``. A scalar
+        means ``[1.0, norm_scale]``. Default is 1.0; zero excludes a part.
+        The combined norm is ``sqrt((sp * ||ep||)**2 + (sr * ||er||)**2)``.
 
     Cartesian : bool, optional
         If `True`, treat the path as Cartesian and compute its length
@@ -2037,36 +2007,42 @@ def pathlen(path: ArrayLike, scale: Union[float, ArrayLike] = [1.0, 1.0], Cartes
     -----
     - If the path is a Cartesian path, the function computes the distance using both position and orientation.
     - The path length is calculated by accumulating the distances between consecutive points, considering the specified scaling.
+    - Position-only Cartesian paths use sp; quaternion-only paths use sr.
+    - With Cartesian=False, ordinary joint-space length ignores norm_scale.
     - A one-point path returns 0.
     """
-    path = rbs_type(path)
-    if isvector(path):
-        return 0 
-
-    if isscalar(scale):
-        scale = [1, scale]
+    norm_scale = parse_norm_scale(norm_scale)
+    path = np.asarray(path, dtype=float)
+    if path.ndim == 1:
+        return 0
+    if path.ndim != 2:
+        raise ValueError(f"path must have shape (n, m) or (m,), got {path.shape}")
+    if path.shape[0] == 1:
+        return 0
 
     m = path.shape[1]
 
     if m == 7 and Cartesian:
         dp = np.atleast_2d(np.diff(path[:, 0:3], axis=0))
         dq = np.atleast_2d(2 * qlog(qmtimes(path[1:, 3:7], qinv(path[:-1, 3:7]))))
-        dx = (scale[0] * np.sum(dp**2, axis=1) + scale[1] * np.sum(dq**2, axis=1)) ** 0.5
+        dx = np.sqrt(norm_scale[0] ** 2 * np.sum(dp**2, axis=1) + norm_scale[1] ** 2 * np.sum(dq**2, axis=1))
     elif m == 4 and Cartesian:
         dq = np.atleast_2d(2 * qlog(qmtimes(path[1:, :], qinv(path[:-1, :]))))
-        dx = np.sum(dq**2, axis=1) ** 0.5
+        dx = norm_scale[1] * np.linalg.norm(dq, axis=1)
     else:
         dp = np.atleast_2d(np.diff(path, axis=0))
-        dx = np.sum(dp**2, axis=1) ** 0.5
+        dx = np.linalg.norm(dp, axis=1)
+        if m == 3 and Cartesian:
+            dx *= norm_scale[0]
 
     si = np.cumsum(np.concatenate(([0], np.abs(dx))))
 
     return si
 
 
-def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, scale: float = 1.0) -> Tuple[np.ndarray, float, float]:
+def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, norm_scale: Union[float, ArrayLike] = 1.0) -> Tuple[np.ndarray, float, float]:
     """
-    Find the closest point on a given path and compute the distance to it.
+    Find the closest stored path sample using the scaled Euclidean norm.
 
     This function computes the closest point on a path to a given point `x`,
     along with the distance to that point and the path parameter associated with it.
@@ -2085,9 +2061,10 @@ def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, scale: float = 1.
         Path parameter associated with each point in the path (n,). These values typically
         represent the progression along the path.
 
-    scale : float, optional
-        Scaling factor for the orientation-error norm, used only for Cartesian paths with shape (n, 7).
-        The default is 1.0.
+    norm_scale : float or list of float or numpy.ndarray, optional
+        Finite, nonnegative factors ``[position, orientation]``. A scalar
+        means ``[1.0, norm_scale]``. Default is 1.0; zero excludes a part.
+        The combined norm is ``sqrt((sp * ||ep||)**2 + (sr * ||er||)**2)``.
 
     Returns
     -------
@@ -2109,20 +2086,22 @@ def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, scale: float = 1.
     -----
     - The distance is calculated using the Euclidean norm for the position and orientation (if applicable).
     - For Cartesian paths (7D), both position and orientation are considered in the distance calculation.
-    - The function handles 3D and Cartesian paths differently.
+    - Position queries use only the position factor.
+    - Only stored samples are searched; no projection onto segments is performed.
     """
+    norm_scale = parse_norm_scale(norm_scale)
     x = vector(x)
     s2 = path.shape
     if isvector(x, dim=3) and (x.size >= 3):
         path = path[:, :3]
         tmp1 = path - x
-        tmp2 = np.linalg.norm(tmp1, axis=1)
+        tmp2 = norm_scale[0] * np.linalg.norm(tmp1, axis=1)
         i = np.argmin(tmp2)
     elif isvector(x, dim=7) and (s2[1] == 7):
         x = np.expand_dims(x, 0)
         x = np.repeat(x, s2[0], axis=0)
         tmp1 = xerr(path, x)
-        tmp2 = np.linalg.norm(tmp1[:, :3], axis=1) + scale * np.linalg.norm(tmp1[:, 3:6], axis=1)
+        tmp2 = xerrnorm(tmp1, norm_scale=norm_scale)
         i = np.argmin(tmp2)
     else:
         raise ValueError("Wrong input dimension")
@@ -2131,7 +2110,7 @@ def distance2path(x: ArrayLike, path: ArrayLike, s: ArrayLike, scale: float = 1.
     return px, d, s[i]
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover    
     from robotblockset.transformations import map_pose, rot_x, rot_y, rot_z, rpy2q
 
     np.set_printoptions(formatter={"float": "{: 0.4f}".format})
@@ -2354,7 +2333,8 @@ if __name__ == "__main__":
     ax.set_ylabel("y")
     ax.set_zlabel("z")
 
-    rpy = np.array([[0, 0, 0], [np.pi, -np.pi / 2, 0], [0, np.pi / 2, 0], [0, 0, 0]])
+    # RPY columns are [roll, pitch, yaw]; retain the example orientations.
+    rpy = np.array([[0, 0, 0], [0, -np.pi / 2, np.pi], [0, np.pi / 2, 0], [0, 0, 0]])
     print(rpy)
     q = rpy2q(rpy)
     q[:, 3] = 0
@@ -2373,12 +2353,13 @@ if __name__ == "__main__":
     q_hermite = qspline(q, t, "hermite_cubic")
     print("Q hermite interpolation:\n", q_hermite)
 
+    # Position followed by [roll, pitch, yaw].
     pte = np.array(
         [
             [-0.2, -0.2, -0.175, 0, 0, 0],
-            [-0.2, -0.2, 0.075, 0, 0, -np.pi / 2],
+            [-0.2, -0.2, 0.075, -np.pi / 2, 0, 0],
             [-0.2, 0.1, 0.075, -np.pi / 2, 0, -np.pi / 2],
-            [0.2, 0.1, 0.075, -np.pi, 0, -np.pi / 2],
+            [0.2, 0.1, 0.075, -np.pi / 2, 0, -np.pi],
         ]
     )
     pt = prpy2x(pte)

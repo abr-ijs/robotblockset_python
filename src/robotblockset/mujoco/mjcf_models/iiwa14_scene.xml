@@ -83,6 +83,20 @@
     <site pos="0 0 0.5" size="0.005 0.5" type="cylinder" rgba="0 0 1 1"/>
     <light pos="0 0 2" dir="0 0 -1" diffuse="0.4 0.4 0.4" specular="0.1 0.1 0.1"/>
     <light pos="0 0 4" dir="0 0 -1" type="directional" diffuse="0.8 0.8 0.8" specular="0.2 0.2 0.2"/>
+    
+    <body name="Target" mocap="true">
+      <site pos="0.05 0 0" quat="0.707107 0 0.707107 0" size="0.002 0.05" group="4" type="cylinder" rgba="1 0 0 1"/>
+      <site pos="0 0.05 0" quat="0.707107 0.707107 0 0" size="0.002 0.05" group="4" type="cylinder" rgba="0 1 0 1"/>
+      <site pos="0 0 0.05" size="0.002 0.05" group="4" type="cylinder" rgba="0 0 1 1"/>
+      <site name="Target" pos="0 0 0" size="0.01" group="1" rgba="1 0 1 1"/>
+    </body>
+    <body name="Target1" mocap="true">
+      <site pos="0.05 0 0" quat="0.707107 0 0.707107 0" size="0.002 0.05" group="4" type="cylinder" rgba="1 0 0 1"/>
+      <site pos="0 0.05 0" quat="0.707107 0.707107 0 0" size="0.002 0.05" group="4" type="cylinder" rgba="0 1 0 1"/>
+      <site pos="0 0 0.05" size="0.002 0.05" group="4" type="cylinder" rgba="0 0 1 1"/>
+      <site name="Target1" pos="0 0 0" size="0.01" group="1" rgba="0 1 1 1"/>
+    </body>
+    
     <body name="iiwa14" childclass="iiwa14_robot">
       <site name="iiwa14_x" pos="0.25 0 0" quat="0.707107 0 0.707107 0" size="0.01 0.25" group="1" type="cylinder"/>
       <site name="iiwa14_y" pos="0 0.25 0" quat="0.707107 0.707107 0 0" size="0.01 0.25" group="1" type="cylinder" rgba="0 1 0 1"/>

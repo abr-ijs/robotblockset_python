@@ -1,14 +1,19 @@
-"""ROS 2 controller interfaces and helpers.
+"""ROS 2 controller lifecycle, trajectory, impedance, and LBR command interfaces.
 
-This module defines ROS 2-backed controller wrappers used by RobotBlockSet
-robot interfaces. It provides controller-manager helpers, joint-trajectory
-interfaces, and Cartesian impedance command interfaces through ROS 2 topics,
-actions, and services.
+``controller_manager_helper`` manages controller and hardware lifecycle services.
+``RosControllerInterface`` binds command interfaces to a robot and its ROS node.
+Concrete interfaces publish joint positions, trajectories, Cartesian impedance,
+or LBR position, torque, wrench, and twist commands. Trajectories also support
+FollowJointTrajectory actions with asynchronous feedback and cancellation.
+
+Requires rclpy and the standard ROS 2 control messages. Cartesian impedance
+requires compliant_controllers_msgs; LBR command messages are imported when the
+corresponding interface is activated. Blocking service operations require a
+spinning node and must be called outside its executor callbacks.
 
 Copyright (c) 2024- Jozef Stefan Institute
 
-Authors: Leon Zlajpah, Mihael Simonic.
-"""
+Authors: Leon Zlajpah, Mihael Simonic."""
 
 from __future__ import annotations
 
@@ -17,7 +22,6 @@ from __future__ import annotations
 from abc import abstractmethod
 import os
 from typing import Optional, Iterable, List, Any
-
 
 try:
     import rclpy
@@ -49,6 +53,12 @@ try:
     from compliant_controllers_msgs.msg import CartesianCommand
 except ImportError:
     CartesianCommand = None
+
+
+try:
+    from compliant_controllers_msgs.srv import SetPayload as CompliantSetPayload
+except ImportError:
+    CompliantSetPayload = None
 
 
 class controller_manager_helper:
@@ -106,7 +116,7 @@ class controller_manager_helper:
             self._namespace = ""
         else:
             self._namespace = "/" + str(namespace).strip("/")
-            
+
         self.cm_name = f"{self._namespace}/{str(controller_manager_name).strip('/')}"
         self._ros_distro = os.environ.get("ROS_DISTRO", "unknown")
         # Core service clients
@@ -145,9 +155,7 @@ class controller_manager_helper:
             req.stop_controllers = stop_list
             return
 
-        raise AttributeError(
-            f"SwitchController request has no supported controller-list fields for ROS distro '{self._ros_distro}'"
-        )
+        raise AttributeError(f"SwitchController request has no supported controller-list fields for ROS distro '{self._ros_distro}'")
 
     # ----------------------------- Query utilities -----------------------------
     def list_controllers(self) -> List[ControllerState]:
@@ -580,7 +588,7 @@ class controller_manager_helper:
         req.target_state.id = State.PRIMARY_STATE_INACTIVE  # transition from unconfigured to inactive
         result = self.set_hardware_state_client.call(req)
         ok = bool(result and result.ok)
-        
+
         # Wait for state to settle
         state = self._wait_for_hardware_state(name, states=["inactive", "active"], timeout=2.0)
         if state in ["inactive", "active"]:
@@ -617,7 +625,7 @@ class controller_manager_helper:
         req.target_state.id = State.PRIMARY_STATE_ACTIVE
         result = self.set_hardware_state_client.call(req)
         ok = bool(result and result.ok)
-        
+
         # Wait for state to settle
         state = self._wait_for_hardware_state(name, states=["active"], timeout=2.0)
         if state == "active":
@@ -759,7 +767,7 @@ class RosControllerInterface(rbs_object):
         self._init_ros_interfaces()
         self._registered = True
         self._last_control_time = robot._last_control_time
-        self._node.get_logger().info("Activated RosControllerInterface")
+        self._node.get_logger().info(f"Activated {self.__class__.__name__} ('{self._ros_plugin_name}')")
 
     # Verbosity level is proxied to the robot so changes propagate automatically after Activate()
     # integers are immutable so setting self._verbose = robot._verbose won't keep them in sync
@@ -815,7 +823,7 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
     R : np.ndarray
         Rotation matrix used to orient the translational stiffness frame.
     D : float
-        Damping scaling factor.
+        Rotational damping scaling factor in [0, 2].
     """
 
     def __init__(
@@ -824,11 +832,12 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         ros_plugin_name: str = "cartesian_impedance_controller",
         namespace: str = "",
         topic: str = "cartesian_command",
-        Kp: np.ndarray = np.array([2000.0, 2000.0, 2000.0]),
-        Kr: np.ndarray = np.array([30.0, 30.0, 30.0]),
-        R: np.ndarray = np.eye(3),
+        Kp: ArrayLike = np.array([2000.0, 2000.0, 2000.0]),
+        Kr: ArrayLike = np.array([30.0, 30.0, 30.0]),
+        R: ArrayLike = np.eye(3),
         D: float = 2.0,
-        command_frame: str = "",
+        reference_frame: str = "",
+        target_frame: str = "",
     ) -> None:
         """
         Initialize the Cartesian impedance controller interface.
@@ -843,14 +852,20 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
             Namespace used for the controller topics.
         topic : str, optional
             Cartesian command topic name.
-        Kp : np.ndarray, optional
+        Kp : ArrayLike, optional
             Translational stiffness gains.
-        Kr : np.ndarray, optional
+        Kr : ArrayLike, optional
             Rotational stiffness gains.
-        R : np.ndarray, optional
+        R : ArrayLike, optional
             Rotation matrix of the translational stiffness frame.
         D : float, optional
-            Damping scaling factor.
+            Rotational damping scaling factor in [0, 2].
+        reference_frame : str, optional
+            Coordinates used by pose, absolute twist, and feedforward wrench;
+            written to header.frame_id (normally the robot base).
+        target_frame : str, optional
+            Frame whose desired pose/twist and applied wrench are specified.
+            The wrapper converts it to its configured control_frame.
         """
         RosControllerInterface.__init__(self)
 
@@ -869,46 +884,114 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         self._default_Kr = vector(Kr, dim=3)
         self._default_R = matrix(R, shape=(3, 3))
         self._default_D = float(D)
-        self.command_frame = command_frame
+        self.reference_frame = reference_frame
+        self.target_frame = target_frame
         self._registered = False
 
-    def _normalise_compliance(
-        self,
-        stiffness: Optional[ArrayLike] = None,
-        R: Optional[ArrayLike] = None,
-        D: Optional[float] = None,
-        **kwargs,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    def SetPayload(self, mass: float, COM: ArrayLike = (0, 0, 0), inertia: Optional[ArrayLike] = None, frame_id: Optional[str] = None, *, stop_start: bool = False, apply_on_activation: bool = False, timeout: float = 5.0) -> int:
+        """Set additional controller payload; return 0 on success, -1 on failure.
+
+        CoM (metres) and symmetric CoM inertia use ``frame_id``,
+        defaulting to this interface's target_frame. Mass is in kg. Omitted
+        inertia is zero (gravity-only point mass); zero mass clears the payload.
+        Normal requests retain controller alpha smoothing. ``stop_start=True``
+        uses controller-manager deactivate/set/activate, with full compensation
+        on activation. An initially inactive controller stays inactive. Failure
+        after stopping leaves it stopped; no hardware lifecycle state is changed.
+        ``apply_on_activation=True`` alone supports manual stop/start sequences.
+        Requires a spinning ROS node; call outside its executor callbacks and
+        without concurrent motion commands. timeout bounds service discovery and
+        the payload response separately; controller-manager uses its own timeouts.
         """
-        Accepts 'stiffness' (scalar, 2D, or 6D), and optional R, D.
-        Returns (Kp, Kr, R, D) as 3D vectors/matrix/scalar.
-        """
-        # Handle stiffness
-        if stiffness is None:
-            Kp = np.array(self.Kp, dtype=float)
-            Kr = np.array(self.Kr, dtype=float)
-        elif isscalar(stiffness):
-            Kp = np.ones(3) * float(stiffness)
-            Kr = np.ones(3) * float(stiffness)
-        elif isvector(stiffness, dim=2):
-            Kp = np.ones(3) * float(stiffness[0])
-            Kr = np.ones(3) * float(stiffness[1])
-        else:
-            s = vector(stiffness, dim=6)
-            Kp = s[:3]
-            Kr = s[3:]
-        # Handle R
-        Rm = matrix(R, shape=(3, 3)) if R is not None else self.R
-        # Handle D
-        if D is None:
-            Dval = self.D
-        elif not isscalar(D):
-            raise ValueError("Damping 'D' is not scalar")
-        else:
-            Dval = float(D)
-        if Dval < 0 or Dval > 2:
-            raise ValueError("Damping 'D' must be in range [0, 2]")
-        return np.asarray(Kp, dtype=float), np.asarray(Kr, dtype=float), np.asarray(Rm, dtype=float), Dval
+        if not np.isscalar(mass) or not np.isfinite(mass) or mass < 0:
+            raise ValueError("Payload mass must be finite and nonnegative")
+        mass = float(mass)
+        com = np.asarray(vector(COM, dim=3), dtype=float)
+        tensor = np.zeros((3, 3)) if inertia is None else np.asarray(inertia, dtype=float)
+        if tensor.shape != (3, 3) or not np.isfinite(tensor).all() or not np.isfinite(com).all():
+            raise ValueError("Payload CoM must be finite and inertia must be a finite 3x3 matrix")
+        if not np.allclose(tensor, tensor.T, rtol=0, atol=1e-12):
+            raise ValueError("Payload inertia must be symmetric")
+        moments = np.linalg.eigvalsh(tensor)
+        tolerance = 1e-12 * max(1.0, float(np.max(np.abs(tensor))))
+        if moments[0] < -tolerance or moments[2] > moments[0] + moments[1] + tolerance:
+            raise ValueError("Payload inertia must be positive semidefinite and satisfy triangle inequalities")
+        if mass == 0 and np.any(tensor != 0):
+            raise ValueError("Zero payload mass requires zero inertia")
+        frame_id = self.target_frame if frame_id is None else frame_id
+        if not isinstance(frame_id, str) or (mass > 0 and not frame_id.strip()):
+            raise ValueError("A positive payload requires an attached frame_id or target_frame")
+        if not np.isscalar(timeout) or not np.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
+        if CompliantSetPayload is None:
+            self.ErrorMessage("SetPayload: source the updated compliant_controllers_msgs package")
+            return -1
+        request = CompliantSetPayload.Request()
+        if not hasattr(request, "apply_on_activation"):
+            self.ErrorMessage("SetPayload: rebuild/source compliant_controllers_msgs with apply_on_activation")
+            return -1
+        request.frame_id = frame_id
+        request.inertia.m = mass
+        request.inertia.com.x, request.inertia.com.y, request.inertia.com.z = map(float, com)
+        request.inertia.ixx = float(tensor[0, 0])
+        request.inertia.iyy = float(tensor[1, 1])
+        request.inertia.izz = float(tensor[2, 2])
+        request.inertia.ixy = float(tensor[0, 1])
+        request.inertia.ixz = float(tensor[0, 2])
+        request.inertia.iyz = float(tensor[1, 2])
+        request.apply_on_activation = bool(stop_start or apply_on_activation)
+        try:
+            if not hasattr(self, "_payload_client"):
+                namespace = str(self._namespace).strip("/")
+                controller = str(self._ros_plugin_name).strip("/")
+                service = "/" + "/".join(filter(None, (namespace, controller, "set_payload")))
+                self._payload_client = self._node.create_client(CompliantSetPayload, service)
+            if not self._payload_client.wait_for_service(timeout_sec=float(timeout)):
+                self.ErrorMessage("SetPayload: controller payload service unavailable")
+                return -1
+            helper = None
+            was_active = False
+            if stop_start:
+                helper = getattr(getattr(self, "_robot", None), "_control_helper", None)
+                if helper is None:
+                    self.ErrorMessage("SetPayload: stop_start requires the robot's controller-manager helper")
+                    return -1
+                state = helper.get_state(self._ros_plugin_name)
+                if state not in ("active", "inactive"):
+                    self.ErrorMessage(f"SetPayload: controller must be configured, got {state!r}")
+                    return -1
+                was_active = state == "active"
+                if was_active and not helper.deactivate(self._ros_plugin_name):
+                    self.ErrorMessage("SetPayload: controller deactivation failed")
+                    return -1
+                if helper.get_state(self._ros_plugin_name) != "inactive":
+                    self.ErrorMessage("SetPayload: controller did not reach inactive state")
+                    return -1
+            future = self._payload_client.call_async(request)
+            deadline = monotonic() + float(timeout)
+            while not future.done() and rclpy.ok() and monotonic() < deadline:
+                sleep(0.01)
+            if not future.done():
+                future.cancel()
+                self.ErrorMessage("SetPayload: response timed out or ROS shut down; controller is not restarted")
+                return -1
+            response = future.result()
+            if response is None or not response.success:
+                reason = "no response" if response is None else response.message
+                self.ErrorMessage(f"SetPayload: rejected: {reason}")
+                return -1
+            if was_active:
+                # Align the Python motion reference with the pose held on restart.
+                if self._robot.ResetCurrentTarget(do_move=False) != 0:
+                    self.ErrorMessage("SetPayload: target reset failed; controller remains inactive")
+                    return -1
+                if not helper.activate(self._ros_plugin_name):
+                    self.ErrorMessage("SetPayload: payload accepted but controller activation failed")
+                    return -1
+            return 0
+        except Exception as error:
+            self.ErrorMessage(f"SetPayload: {error}; automatic restart aborted")
+            return -1
 
     def GetCsfCartesianCompliance(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Return the active Cartesian impedance parameters."""
@@ -922,22 +1005,25 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         """Return the Cartesian damping scaling factor."""
         return self.D
 
-    def SetCartesianStiffness(self, stiffness: ArrayLike, hold_pose: bool = True, **kwargs: Any) -> int:
+    def SetCartesianStiffness(self, stiffness: float | ArrayLike | None, hold_pose: bool = True, **kwargs: Any) -> int:
         """
         Update Cartesian stiffness.
 
         Parameters
         ----------
-        stiffness : ArrayLike
-            Target Cartesian stiffness (scalar, 2D, or 6D).
+        stiffness : float | ArrayLike | None
+            Scalar gain, two gains (translation, rotation), or six axis gains.
+            Translation uses N/m and rotation uses N m/rad. With None, use
+            Kp/Kr keyword vectors, retaining each omitted vector.
         hold_pose : bool, optional
             If True, hold the current pose after updating impedance parameters.
         R : ArrayLike, optional (as kwarg)
             Rotation matrix for the translational stiffness frame. If not given, keeps the current value.
         D : float, optional (as kwarg)
-            Damping scaling factor. If not given, keeps the current value.
+            Rotational damping scaling factor in [0, 2]. If not given, keeps the current value.
         **kwargs : Any
-            Additional keyword arguments (currently only R and D are supported).
+            R and D override the stiffness frame and damping. Kp and Kr are
+            used only when stiffness is None.
 
         Returns
         -------
@@ -948,7 +1034,26 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         -----
         If R or D are not provided, the current values are kept.
         """
-        Kp, Kr, R_valid, D_valid = self._normalise_compliance(stiffness=stiffness, **kwargs)
+        if stiffness is None:
+            Kp, Kr = kwargs.get("Kp"), kwargs.get("Kr")
+            Kp = vector(self.Kp if Kp is None else Kp, dim=3)
+            Kr = vector(self.Kr if Kr is None else Kr, dim=3)
+        elif isscalar(stiffness):
+            Kp = np.full(3, float(stiffness))
+            Kr = np.full(3, float(stiffness))
+        elif isvector(stiffness, dim=2):
+            Kp = np.full(3, float(stiffness[0]))
+            Kr = np.full(3, float(stiffness[1]))
+        else:
+            Kp, Kr = np.split(vector(stiffness, dim=6), 2)
+        Kp, Kr = np.asarray(Kp, dtype=float), np.asarray(Kr, dtype=float)
+        R, D = kwargs.get("R"), kwargs.get("D")
+        R_valid = np.asarray(self.R if R is None else matrix(R, shape=(3, 3)), dtype=float)
+        if D is not None and not isscalar(D):
+            raise ValueError("Damping 'D' is not scalar")
+        D_valid = self.D if D is None else float(D)
+        if D_valid < 0 or D_valid > 2:
+            raise ValueError("Damping 'D' must be in range [0, 2]")
         self.Kp = Kp
         self.Kr = Kr
         self.R = R_valid
@@ -958,16 +1063,31 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
             if x is None:
                 x = getattr(self._robot._command, "x", None)
             if x is not None:
-                trq = np.zeros(6)
-                self.GoTo_X(x, np.zeros(6), trq, 0.0, Kp=Kp, Kr=Kr, R=R_valid, D=D_valid)
+                FT = np.zeros(6)
+                self.GoTo_X(x, np.zeros(6), FT, 0.0, Kp=Kp, Kr=Kr, R=R_valid, D=D_valid)
         return MotionResultCodes.MOTION_SUCCESS.value
 
     def SetCartesianDamping(self, D: Optional[float] = None, hold_pose: bool = True) -> int:
         """Update Cartesian damping while preserving stiffness."""
         return self.SetCartesianStiffness(stiffness=np.hstack((self.Kp, self.Kr)), R=self.R, D=D, hold_pose=hold_pose)
 
-    def SetCartesianSoft(self, stiffness: ArrayLike, hold_pose: bool = True) -> int:
-        """Scale Cartesian stiffness relative to this controller's configured defaults."""
+    def SetCartesianSoft(self, stiffness: float | ArrayLike, hold_pose: bool = True) -> int:
+        """Scale stiffness and rotational damping from the configured defaults.
+
+        Parameters
+        ----------
+        stiffness : float | ArrayLike
+            Scalar, three shared translation/rotation factors, or six separate
+            axis factors. Values are clipped to [0, 1]. The maximum factor
+            scales default rotational damping; the default stiffness frame is used.
+        hold_pose : bool, optional
+            Publish a zero-velocity, zero-wrench hold command when activated.
+
+        Returns
+        -------
+        int
+            MOTION_SUCCESS after updating the impedance parameters.
+        """
         if isscalar(stiffness):
             fac_p = np.ones(3) * stiffness
             fac_r = fac_p
@@ -1002,21 +1122,16 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
             except Exception:
                 pass
             del self._cartesian_command_publisher
+        if hasattr(self, "_payload_client"):
+            try:
+                self._node.destroy_client(self._payload_client)
+            except Exception:
+                pass
+            del self._payload_client
         self._registered = False
         self._robot = None
 
-    def GoTo_X(
-        self,
-        x: Pose3DType,
-        xdot: Velocity3DType,
-        trq: WrenchType,
-        wait: TimesType,
-        Kp: Optional[ArrayLike] = None,
-        Kr: Optional[ArrayLike] = None,
-        R: Optional[ArrayLike] = None,
-        D: Optional[float] = None,
-        **kwargs: Any,
-    ) -> int:
+    def GoTo_X(self, x: Pose3DType, v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, Kp: Optional[ArrayLike] = None, Kr: Optional[ArrayLike] = None, R: Optional[ArrayLike] = None, D: Optional[float] = None, **kwargs: Any) -> int:
         """
         Publish a Cartesian impedance command.
 
@@ -1024,12 +1139,13 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         ----------
         x : Pose3DType
             Desired task pose represented as position and quaternion.
-        xdot : Velocity3DType
-            Desired task twist.
-        trq : WrenchType
-            Desired feed-forward wrench.
-        wait : TimesType
-            Kept for API compatibility; not used by the ROS 2 publisher.
+        v : Velocity3DType, optional
+            Cartesian twist (6,). Defaults to a zero velocity vector.
+        FT : WrenchType, optional
+            Cartesian force/torque (6,). Defaults to a zero wrench vector.
+        wait : float, optional
+            Accepted for API compatibility; this publisher does not wait.
+            Defaults to the attached robot sample time when available.
         Kp : ArrayLike, optional
             Translational stiffness vector.
         Kr : ArrayLike, optional
@@ -1037,7 +1153,7 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         R : ArrayLike, optional
             Rotation matrix of the translational stiffness frame.
         D : float, optional
-            Damping scaling factor.
+            Rotational damping scaling factor in [0, 2].
 
         Returns
         -------
@@ -1049,17 +1165,29 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         The method updates the stored compliance parameters with the values
         used for the published command.
         """
+        v = np.zeros(6) if v is None else vector(v, dim=6)
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
+        wait = self._robot.tsamp if wait is None and self._robot is not None else wait
 
-        Kp, Kr, R, D = self._normalise_compliance(Kp=Kp, Kr=Kr, R=R, D=D)
+
+        Kp = np.asarray(vector(self.Kp if Kp is None else Kp, dim=3), dtype=float)
+        Kr = np.asarray(vector(self.Kr if Kr is None else Kr, dim=3), dtype=float)
+        R = np.asarray(self.R if R is None else matrix(R, shape=(3, 3)), dtype=float)
+        if D is not None and not isscalar(D):
+            raise ValueError("Damping 'D' is not scalar")
+        D = self.D if D is None else float(D)
+        if D < 0 or D > 2:
+            raise ValueError("Damping 'D' must be in range [0, 2]")
 
         command_x = np.asarray(x, dtype=float)
-        command_xdot = np.asarray(xdot, dtype=float)
-        command_trq = np.asarray(trq, dtype=float)
+        command_v = np.asarray(v, dtype=float)
+        command_FT = np.asarray(FT, dtype=float)
 
         # Build CartesianCommand message
         cmd = CartesianCommand()
         cmd.header.stamp = self._node.get_clock().now().to_msg()
-        cmd.header.frame_id = self.command_frame
+        cmd.header.frame_id = self.reference_frame
+        cmd.target_frame = self.target_frame
 
         # Pose
         cmd.pose.position.x = command_x[0]
@@ -1071,20 +1199,29 @@ class CsfCartesianImpedanceControllerInterface(RosControllerInterface):
         cmd.pose.orientation.w = command_x[3]
 
         # Twist
-        cmd.velocity.linear.x = command_xdot[0]
-        cmd.velocity.linear.y = command_xdot[1]
-        cmd.velocity.linear.z = command_xdot[2]
-        cmd.velocity.angular.x = command_xdot[3]
-        cmd.velocity.angular.y = command_xdot[4]
-        cmd.velocity.angular.z = command_xdot[5]
+        cmd.velocity.linear.x = command_v[0]
+        cmd.velocity.linear.y = command_v[1]
+        cmd.velocity.linear.z = command_v[2]
+        cmd.velocity.angular.x = command_v[3]
+        cmd.velocity.angular.y = command_v[4]
+        cmd.velocity.angular.z = command_v[5]
 
-        # Wrench
-        cmd.wrench_ff.force.x = command_trq[0]
-        cmd.wrench_ff.force.y = command_trq[1]
-        cmd.wrench_ff.force.z = command_trq[2]
-        cmd.wrench_ff.torque.x = command_trq[3]
-        cmd.wrench_ff.torque.y = command_trq[4]
-        cmd.wrench_ff.torque.z = command_trq[5]
+        # Feed-forward wrench
+        cmd.wrench_ff.force.x = command_FT[0]
+        cmd.wrench_ff.force.y = command_FT[1]
+        cmd.wrench_ff.force.z = command_FT[2]
+        cmd.wrench_ff.torque.x = command_FT[3]
+        cmd.wrench_ff.torque.y = command_FT[4]
+        cmd.wrench_ff.torque.z = command_FT[5]
+
+        # Message definition distiinguishes desired interaction wrench from feed-forward,
+        # but current controller implementation only supports feed-forward wrenches.
+        cmd.wrench.force.x = 0.0
+        cmd.wrench.force.y = 0.0
+        cmd.wrench.force.z = 0.0
+        cmd.wrench.torque.x = 0.0
+        cmd.wrench.torque.y = 0.0
+        cmd.wrench.torque.z = 0.0
 
         # Stiffness and damping
         trM = np.diag(Kp)
@@ -1281,13 +1418,7 @@ class JointPositionControllerInterface(RosControllerInterface):
             self.command_publisher.publish(trajectory_msg)
             self.motion_done = True
             self.motion_result = MotionResultCodes.MOTION_SUCCESS.value
-            self._robot._command.mode = CommandModeCodes.JOINT.value
-            self._robot._command.q = q
-            self._robot._command.qdot = qdot
-            x = self._robot.Kinmodel(q)[0]
-            self._robot._command.x = x
-            self._robot._command.v = np.zeros(6)
-            return MotionResultCodes.MOTION_SUCCESS.value
+            return self.motion_result
         else:
             raise ValueError("Joint position controller is not ready.")
 
@@ -1690,14 +1821,14 @@ class JointTrajectoryControllerInterface(RosControllerInterface):
             if hasattr(self, "_robot"):
                 setattr(self._robot, "_abort_motion", True)
 
-    def qtraj_feedback_callback(self, feedback_msg: FollowJointTrajectory.Feedback) -> None:
+    def qtraj_feedback_callback(self, feedback_msg: FollowJointTrajectory.Impl.FeedbackMessage) -> None:
         """
         Callback executed when feedback is received during trajectory execution.
 
         Parameters
         ----------
-        feedback_msg : FollowJointTrajectory.Feedback
-            Feedback message containing intermediate trajectory updates.
+        feedback_msg : FollowJointTrajectory.Impl.FeedbackMessage
+            Action feedback envelope whose ``feedback`` field contains trajectory updates.
 
         Notes
         -----
@@ -1841,3 +1972,286 @@ class JointTrajectoryControllerInterface(RosControllerInterface):
             GoalStatus.STATUS_ABORTED: "Goal execution was aborted due to an error or external interruption.",
         }
         return STATUS_MAP.get(status_code, f"Unknown FollowJointTrajectory goal status: {status_code}")
+
+
+# ---------------------------------------------------------------------------
+# KUKA LBR-Stack ROS 2 controller interfaces (Humble)
+# ---------------------------------------------------------------------------
+class LBRCommandControllerInterface(RosControllerInterface):
+    """Publish joint-space commands to an LBR-Stack controller.
+
+    Parameters
+    ----------
+    namespace : str
+        ROS namespace (normally ``"lbr"``).
+    ros_plugin_name : str
+        Controller-manager instance name.
+    command_type : {"forward_position", "lbr_position", "lbr_torque"}
+        LBR-Stack command transport; torque mode sends both positions and torques.
+
+    Notes
+    -----
+    Position and torque are direct setpoints, not trajectory actions. ``qdot``
+    is retained for RBS bookkeeping, but is not transmitted by these topics.
+    """
+
+    _COMMANDS = {
+        "forward_position": ("commands", "std_msgs"),
+        "lbr_position": ("command/joint_position", "lbr_position"),
+        "lbr_torque": ("command/torque", "lbr_torque"),
+    }
+
+    def __init__(self, namespace: str = "lbr", ros_plugin_name: str = "forward_position_controller", command_type: str = "forward_position") -> None:
+        """Configure the namespace and controller-manager instance name.
+
+        ROS publishers are created by :meth:`Activate`. See the class
+        documentation for the supported command transport.
+        """
+        super().__init__()
+        if command_type not in self._COMMANDS:
+            raise ValueError(f"Invalid LBR command type: {command_type}")
+        self.Name = "LBRCommandControllerInterface"
+        self._namespace = "/" + str(namespace).strip("/") if namespace else ""
+        self._ros_plugin_name = ros_plugin_name
+        self.command_type = command_type
+
+    def _init_ros_interfaces(self) -> None:
+        """Create the command publisher and select its ROS message type."""
+        if self.command_type == "forward_position":
+            from std_msgs.msg import Float64MultiArray as Msg
+        elif self.command_type == "lbr_position":
+            from lbr_fri_idl.msg import LBRJointPositionCommand as Msg
+        else:
+            from lbr_fri_idl.msg import LBRTorqueCommand as Msg
+        self._msg_type = Msg
+        suffix = self._COMMANDS[self.command_type][0]
+        # Only forward_position_controller uses a controller-prefixed command topic.
+        # LBR FRI controllers subscribe directly to /lbr/command/*.
+        if self.command_type == "forward_position":
+            topic = f"{self._namespace}/{self._ros_plugin_name}/{suffix}"
+        else:
+            topic = f"{self._namespace}/{suffix}"
+        self.command_publisher = self._node.create_publisher(Msg, topic, 10)
+        self._node.get_logger().info(f"LBR command publisher: {topic}")
+
+    def _unregister_interface(self) -> None:
+        """Destroy the command publisher and clear robot and motion bookkeeping."""
+        if hasattr(self, "command_publisher"):
+            self._node.destroy_publisher(self.command_publisher)
+            del self.command_publisher
+        self._registered = False
+        self._robot = None
+        self.motion_done = None
+
+    def GoTo_q(self, q: JointConfigurationType, qdot: Optional[JointVelocityType] = None, trq: Optional[JointTorqueType] = None, wait: Optional[float] = None, **kwargs: Any) -> int:
+        """Publish a joint-position reference and optional feedforward joint torque.
+
+        Parameters
+        ----------
+        q : JointConfigurationType
+            Finite joint positions, shape (nj,), in radians.
+        qdot : JointVelocityType, optional
+            Accepted for API compatibility; not transmitted.
+        trq : JointTorqueType, optional
+            Joint torques in N m, shape (nj,). Defaults to zero in torque mode.
+            Other modes accept only omitted or zero torques.
+        wait : float, optional
+            Accepted for API compatibility; this publisher does not wait.
+        **kwargs : Any
+            Compatibility keywords. A non-None FT is rejected.
+
+        Returns
+        -------
+        int
+            MOTION_SUCCESS after publication; this does not confirm arrival.
+
+        Raises
+        ------
+        ValueError
+            If references are nonfinite or unsupported torque/wrench is supplied.
+        """
+        if kwargs.get("FT") is not None:
+            raise ValueError("FT is supported only by JointWrench; select that strategy")
+        q = np.asarray(vector(q, dim=self.nj), dtype=float)
+        if not np.all(np.isfinite(q)):
+            raise ValueError("Joint position reference must be finite")
+        if trq is not None and self.command_type != "lbr_torque" and np.any(np.asarray(trq, dtype=float) != 0.0):
+            raise ValueError("Nonzero torque requires the JointTorque strategy")
+        msg = self._msg_type()
+        if self.command_type == "forward_position":
+            msg.data = q.tolist()
+        else:
+            msg.joint_position = q.tolist()
+            if self.command_type == "lbr_torque":
+                torque = np.zeros(self.nj) if trq is None else np.asarray(vector(trq, dim=self.nj), dtype=float)
+                if not np.all(np.isfinite(torque)):
+                    raise ValueError("Torque reference must be finite")
+                msg.torque = torque.tolist()
+        self.command_publisher.publish(msg)
+        self.motion_done = True
+        self.motion_result = MotionResultCodes.MOTION_SUCCESS.value
+        return self.motion_result
+
+
+class LBRWrenchControllerInterface(RosControllerInterface):
+    """Publish a joint-position-plus-wrench reference using LBRWrenchCommand.
+
+    This controller provides ``GoTo_q(q, FT=...)``. It does not accept a Cartesian
+    pose or twist target through ``GoTo_X``. Wrench axes are expected in Robot
+    (base) coordinates, with optional torque-origin translation.
+    """
+
+    def __init__(self, namespace: str = "lbr", ros_plugin_name: str = "lbr_wrench_command_controller") -> None:
+        """Configure the namespace and controller-manager instance name.
+
+        ROS publishers are created by :meth:`Activate`. See the class
+        documentation for the supported command transport.
+        """
+        super().__init__()
+        self.Name = "LBRWrenchControllerInterface"
+        self._namespace = "/" + str(namespace).strip("/") if namespace else ""
+        self._ros_plugin_name = ros_plugin_name
+
+    def _init_ros_interfaces(self) -> None:
+        """Create the command publisher and select its ROS message type."""
+        from lbr_fri_idl.msg import LBRWrenchCommand
+
+        self._msg_type = LBRWrenchCommand
+        topic = f"{self._namespace}/command/wrench"
+        self.command_publisher = self._node.create_publisher(LBRWrenchCommand, topic, 10)
+        self._node.get_logger().info(f"LBR wrench publisher: {topic}")
+
+    def _unregister_interface(self) -> None:
+        """Destroy the command publisher and clear robot and motion bookkeeping."""
+        if hasattr(self, "command_publisher"):
+            self._node.destroy_publisher(self.command_publisher)
+            del self.command_publisher
+        self._registered = False
+        self._robot = None
+        self.motion_done = None
+
+    _supports_wrench_joint_command = True
+
+    def GoTo_q(self, q: JointConfigurationType, qdot: Optional[JointVelocityType] = None, trq: Optional[JointTorqueType] = None, wait: Optional[float] = None, *, FT: Optional[WrenchType] = None, wrench_point_offset: Optional[ArrayLike] = None, wrench_frame: str = "Robot", **kwargs: Any) -> int:
+        """Publish joint positions plus a Cartesian wrench through LBRWrenchCommand.
+
+        Parameters
+        ----------
+        q : JointConfigurationType
+            Seven commanded joint positions in rad.
+        qdot : JointVelocityType, optional
+            Accepted for RBS bookkeeping; not represented in LBRWrenchCommand.
+        trq : JointTorqueType, optional
+            Must be absent or zero; this command cannot transmit joint torques.
+        wait : float, optional
+            Synchronization period, handled by robot_ros2.
+        FT : WrenchType, optional
+            Six-component wrench [Fx, Fy, Fz, Mx, My, Mz] in robot-base axes.
+            None means zero wrench.
+        wrench_point_offset : ArrayLike, optional
+            Offset [m] from the commanded wrench origin to its application
+            point, expressed in robot-base axes. Adds offset x force to torque.
+        wrench_frame : str, optional
+            Must be 'Robot'. Convert World/Tool via the RBS robot API first.
+        """
+        q = np.asarray(vector(q, dim=self.nj), dtype=float)
+        tau = np.zeros(self.nj) if trq is None else np.asarray(vector(trq, dim=self.nj), dtype=float)
+        wrench = np.zeros(6) if FT is None else np.asarray(vector(FT, dim=6), dtype=float).copy()
+        offset = np.zeros(3) if wrench_point_offset is None else np.asarray(vector(wrench_point_offset, dim=3), dtype=float)
+        if not all(np.all(np.isfinite(v)) for v in (q, tau, wrench, offset)):
+            raise ValueError("Joint reference, joint torques, wrench and offset must be finite")
+        if np.any(tau != 0):
+            raise ValueError("JointWrench does not support joint torque; provide FT instead of trq")
+        if wrench_frame != "Robot":
+            raise ValueError("JointWrench requires wrench_frame='Robot' (base axes)")
+        wrench[3:] += np.cross(offset, wrench[:3])
+        msg = self._msg_type()
+        msg.joint_position = q.tolist()
+        msg.wrench = wrench.tolist()
+        self.command_publisher.publish(msg)
+        self.motion_done = True
+        self.motion_result = MotionResultCodes.MOTION_SUCCESS.value
+        return self.motion_result
+
+
+class LBRTwistControllerInterface(RosControllerInterface):
+    """Publish a Cartesian velocity to the LBR-Stack twist controller.
+
+    The direction/frame are determined by the twist controller YAML parameter
+    ``inv_jac_ctrl.twist_in_tip_frame``. The requested pose is NOT tracked.
+    """
+
+    def __init__(self, namespace: str = "lbr", ros_plugin_name: str = "twist_controller") -> None:
+        """Configure the namespace and controller-manager instance name.
+
+        ROS publishers are created by :meth:`Activate`. See the class
+        documentation for the supported command transport.
+        """
+        super().__init__()
+        self.Name = "LBRTwistControllerInterface"
+        self._namespace = "/" + str(namespace).strip("/") if namespace else ""
+        self._ros_plugin_name = ros_plugin_name
+
+    def _init_ros_interfaces(self) -> None:
+        """Create the command publisher and select its ROS message type."""
+        from geometry_msgs.msg import Twist
+
+        self._msg_type = Twist
+        topic = f"{self._namespace}/command/twist"
+        self.command_publisher = self._node.create_publisher(Twist, topic, 10)
+
+    def _unregister_interface(self) -> None:
+        """Destroy the command publisher and clear robot and motion bookkeeping."""
+        if hasattr(self, "command_publisher"):
+            self._node.destroy_publisher(self.command_publisher)
+            del self.command_publisher
+        self._registered = False
+        self._robot = None
+        self.motion_done = None
+
+    def GoTo_X(self, x: Pose3DType, v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, **kwargs: Any) -> int:
+        """Publish Cartesian velocity using the configured twist-controller frame.
+
+        Parameters
+        ----------
+        x : Pose3DType
+            Accepted for API compatibility; the pose is not tracked.
+        v : Velocity3DType, optional
+            Finite Cartesian twist (6,) in m/s and rad/s; defaults to zeros.
+            Axes follow the controller inv_jac_ctrl.twist_in_tip_frame setting.
+        FT : WrenchType, optional
+            Cartesian force/torque (6,). Defaults to a zero wrench vector.
+            Wrench feedforward is unsupported; values must be finite and
+            the norm must not exceed 1e-12.
+        wait : float, optional
+            Accepted for API compatibility; this publisher does not wait.
+            Defaults to the attached robot sample time when available.
+        **kwargs : Any
+            Unused compatibility keywords.
+
+        Returns
+        -------
+        int
+            MOTION_SUCCESS after publishing the velocity.
+
+        Raises
+        ------
+        ValueError
+            If the twist is nonfinite or a nonzero wrench is requested.
+        """
+        v = np.zeros(6) if v is None else vector(v, dim=6)
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
+        wait = self._robot.tsamp if wait is None and self._robot is not None else wait
+
+        if not np.all(np.isfinite(FT)) or np.linalg.norm(FT) > 1e-12:
+            raise ValueError("CartesianTwist does not support wrench feedforward")
+        v = np.asarray(vector(v, dim=6), dtype=float)
+        if not np.all(np.isfinite(v)):
+            raise ValueError("Twist must be finite")
+        msg = self._msg_type()
+        msg.linear.x, msg.linear.y, msg.linear.z = map(float, v[:3])
+        msg.angular.x, msg.angular.y, msg.angular.z = map(float, v[3:])
+        self.command_publisher.publish(msg)
+        self.motion_done = True
+        self.motion_result = MotionResultCodes.MOTION_SUCCESS.value
+        return self.motion_result

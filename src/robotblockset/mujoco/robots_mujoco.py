@@ -17,7 +17,7 @@ from copy import deepcopy
 from robotblockset.tools import isvector, vector, find_rows
 from robotblockset.transformations import map_pose, r2q, checkx, world2frame
 from robotblockset.mujoco.mujoco_api import mjInterface
-from robotblockset.robot_spec import panda_spec, fr3_spec, lwr_spec, iiwa_spec, ur10_spec, ur10e_spec, ur5_spec, ur5e_spec, crx20_spec, hc20_spec, hc30_spec, z1_spec, b2_spec
+from robotblockset.robot_spec import panda_spec, fr3_spec, lwr_spec, iiwa14_spec, ur10_spec, ur10e_spec, ur5_spec, ur5e_spec, crx20_spec, hc20_spec, hc30_spec, z1_spec, b2_spec
 from robotblockset.robots import robot, MotionResultCodes, CommandModeCodes
 from robotblockset.rbs_typing import ArrayLike, HomogeneousMatrixType, JointConfigurationType, JointTorqueType, JointVelocityType, Pose3DType, QuaternionType, RotationMatrixType, Vector3DType
 
@@ -503,10 +503,9 @@ class robot_mujoco(robot):
         self._command.q = q
         self._command.qdot = qdot
         self._command.trq = trq
-        if np.floor(self._command.mode) == CommandModeCodes.JOINT.value:
-            x, J = self.Kinmodel(q)
-            self._command.x = x
-            self._command.v = J @ qdot
+        x, J = self.Kinmodel(q)
+        self._command.x = x
+        self._command.v = J @ qdot
         self.Update()
         return MotionResultCodes.MOTION_SUCCESS.value
 
@@ -771,6 +770,7 @@ class robot_mujoco(robot):
                     if idx < 0:
                         self.WarningMessage(f"No body with name '{ide}' exists")
                         return None
+                    idx = self.MocapHandles.index(idx)
                 else:
                     self.WarningMessage(f"Body with name '{ide}' is not Mocap")
                     return
@@ -1098,19 +1098,19 @@ class fr3(robot_mujoco, fr3_spec):
 class lwr(robot_mujoco, lwr_spec):
     """MuJoCo robot wrapper for the KUKA LWR manipulator."""
 
-    def __init__(self, robot_name: str = "LWR", **kwargs: Any) -> None:
+    def __init__(self, robot_name: str = "lwr", **kwargs: Any) -> None:
         """Create an LWR robot in MuJoCo."""
         lwr_spec.__init__(self)
         kwargs.setdefault("host", "localhost")
         robot_mujoco.__init__(self, robot_name, **kwargs)
 
 
-class iiwa(robot_mujoco, iiwa_spec):
+class iiwa(robot_mujoco, iiwa14_spec):
     """MuJoCo robot wrapper for the KUKA iiwa manipulator."""
 
-    def __init__(self, robot_name: str = "iiwa14", **kwargs: Any) -> None:
+    def __init__(self, robot_name: str = "iiwa14_spec", **kwargs: Any) -> None:
         """Create a KUKA iiwa robot in MuJoCo."""
-        iiwa_spec.__init__(self)
+        iiwa14_spec.__init__(self)
         kwargs.setdefault("host", "localhost")
         robot_mujoco.__init__(self, robot_name, **kwargs)
 

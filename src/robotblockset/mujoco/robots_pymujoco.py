@@ -22,7 +22,7 @@ from robotblockset.mujoco.scene_pymujoco import mujoco_scene
 from robotblockset.mujoco.tools_pymujoco import get_joints_under_body, get_actuators_for_joints, check_object_weld, weld_all_objects
 from robotblockset.tools import isvector, vector
 from robotblockset.transformations import map_pose, r2q, checkx, world2frame
-from robotblockset.robot_spec import panda_spec, fr3_spec, lwr_spec, iiwa_spec, ur10_spec, ur10e_spec, ur5_spec, ur5e_spec, crx20_spec, hc20_spec, hc30_spec, z1_spec, b2_spec
+from robotblockset.robot_spec import panda_spec, fr3_spec, lwr_spec, iiwa14_spec, ur10_spec, ur10e_spec, ur5_spec, ur5e_spec, crx20_spec, hc20_spec, hc30_spec, z1_spec, b2_spec
 from robotblockset.robots import robot, MotionResultCodes, CommandModeCodes
 from robotblockset.rbs_typing import ArrayLike, HomogeneousMatrixType, JointConfigurationType, JointTorqueType, JointVelocityType, Pose3DType, QuaternionType, RotationMatrixType, Vector3DType
 
@@ -626,10 +626,9 @@ class robot_pymujoco(robot):
         self._command.q = q
         self._command.qdot = qdot
         self._command.trq = trq
-        if np.floor(self._command.mode) == CommandModeCodes.JOINT.value:
-            x, J = self.Kinmodel(q)
-            self._command.x = x
-            self._command.v = J @ qdot
+        x, J = self.Kinmodel(q)
+        self._command.x = x
+        self._command.v = J @ qdot
         self.Update()
         return MotionResultCodes.MOTION_SUCCESS.value
 
@@ -838,7 +837,7 @@ class robot_pymujoco(robot):
             mocap_quat = self.scene.data.mocap_quat.copy()
             if isinstance(ide, str):
                 if ide not in self.MocapNames:
-                    self.WarningMessager(f"No mocap body with name '{ide}' exists")
+                    self.WarningMessage(f"No mocap body with name '{ide}' exists")
                     return
                 idx = self.MocapNames.index(ide)
             else:
@@ -889,7 +888,7 @@ class robot_pymujoco(robot):
         if self.scene.model.nmocap > 0:
             if isinstance(ide, str):
                 if ide not in self.MocapNames:
-                    self.WarningMessager(f"No mocap body with name '{ide}' exists")
+                    self.WarningMessage(f"No mocap body with name '{ide}' exists")
                     return
                 idx = self.MocapNames.index(ide)
             else:
@@ -948,7 +947,7 @@ class robot_pymujoco(robot):
 
     def SetObjectPose(self, ide: ObjectIdType, x: PoseInputType) -> None:
         """
-        Set a MuJoCo body pose from a spatial representation.
+        Set the world pose of a MuJoCo body attached by a free joint.
 
         Parameters
         ----------
@@ -956,13 +955,47 @@ class robot_pymujoco(robot):
             Body name or id.
         x : Pose3DType | HomogeneousMatrixType | RotationMatrixType | Vector3DType | QuaternionType | ArrayLike
             Body pose, position, orientation, or homogeneous transform.
+            Quaternions use scalar-first (w, x, y, z) order. Position-only
+            or orientation-only inputs preserve the other pose component.
 
         Raises
         ------
+        TypeError
+            If the body identifier is not a name or integer, or the input
+            cannot be interpreted as a spatial quantity.
         ValueError
-            If the pose shape is not supported.
+            If the body does not exist, has no free joint, or the pose is
+            unsupported, non-finite, or contains a zero quaternion.
         """
+        model, data = self.scene.model, self.scene.data
+        if isinstance(ide, str):
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, ide)
+            if bid < 0:
+                raise ValueError(f"Body '{ide}' not found.")
+        elif isinstance(ide, (int, np.integer)) and not isinstance(ide, (bool, np.bool_)):
+            bid = int(ide)
+            if not 0 <= bid < model.nbody:
+                raise ValueError(f"Body id {bid} is out of range.")
+        else:
+            raise TypeError("Body identifier must be a name or integer ID.")
+
+        if model.body_jntnum[bid] != 1:
+            raise ValueError(f"Body '{ide}' is not attached by a free joint.")
+        jid = int(model.body_jntadr[bid])
+        joint_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+        if joint_name is not None:
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, joint_name)
+            if jid < 0:
+                raise ValueError(f"Joint '{joint_name}' not found.")
+        if model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE:
+            raise ValueError(f"Joint '{joint_name if joint_name is not None else jid}' is not a free joint.")
+
+        qadr = model.jnt_qposadr[jid]
+        pos = data.qpos[qadr:qadr + 3].copy()
+        quat = data.qpos[qadr + 3:qadr + 7].copy()
         x = self.spatial(x)
+        if not np.all(np.isfinite(x)):
+            raise ValueError("Pose must contain only finite values.")
         if x.shape == (4, 4):
             xx = map_pose(T=x)
             pos = xx[:3]
@@ -979,8 +1012,13 @@ class robot_pymujoco(robot):
             quat = x
         else:
             raise ValueError(f"Parameter shape {x.shape} not supported")
-        self.scene.data.body(ide).xpos = pos
-        self.scene.data.body(ide).xquat = quat
+        quat_norm = np.linalg.norm(quat)
+        if not np.isfinite(quat_norm) or quat_norm == 0:
+            raise ValueError("Pose quaternion must have a finite, nonzero norm.")
+        quat = quat / quat_norm
+        data.qpos[qadr:qadr + 3] = pos
+        data.qpos[qadr + 3:qadr + 7] = quat
+        mujoco.mj_forward(model, data)
 
     def SetEquality(self, ide: ObjectIdType, val: Union[int, bool]) -> None:
         """
@@ -1083,7 +1121,7 @@ class fr3(robot_pymujoco, fr3_spec):
 class lwr(robot_pymujoco, lwr_spec):
     """PyMuJoCo robot wrapper for the KUKA LWR manipulator."""
 
-    def __init__(self, robot_name: str = "LWR", scene: Optional[mujoco_scene] = None, **kwargs: Any) -> None:
+    def __init__(self, robot_name: str = "lwr", scene: Optional[mujoco_scene] = None, **kwargs: Any) -> None:
         """Create an LWR robot in MuJoCo.
 
         Parameters
@@ -1100,10 +1138,10 @@ class lwr(robot_pymujoco, lwr_spec):
         robot_pymujoco.__init__(self, robot_name, scene=scene, **kwargs)
 
 
-class iiwa(robot_pymujoco, iiwa_spec):
+class iiwa(robot_pymujoco, iiwa14_spec):
     """PyMuJoCo robot wrapper for the KUKA iiwa manipulator."""
 
-    def __init__(self, robot_name: str = "iiwa14", scene: Optional[mujoco_scene] = None, **kwargs: Any) -> None:
+    def __init__(self, robot_name: str = "iiwa14_spec", scene: Optional[mujoco_scene] = None, **kwargs: Any) -> None:
         """Create a KUKA iiwa robot in MuJoCo.
 
         Parameters
@@ -1116,7 +1154,7 @@ class iiwa(robot_pymujoco, iiwa_spec):
             Additional keyword arguments passed to `robot_pymujoco`, including
             optional joint, actuator, flange, TCP, and sensor names.
         """
-        iiwa_spec.__init__(self)
+        iiwa14_spec.__init__(self)
         robot_pymujoco.__init__(self, robot_name, scene=scene, **kwargs)
 
 
@@ -1396,10 +1434,9 @@ class robot_pymujoco_joint_control(robot_pymujoco):
         self._command.q = q.copy()
         self._command.qdot = qdot.copy()
         self._command.trq = trq.copy()
-        if np.floor(self._command.mode) == CommandModeCodes.JOINT.value:
-            x, J = self.Kinmodel(q)
-            self._command.x = x
-            self._command.v = J @ qdot
+        x, J = self.Kinmodel(q)
+        self._command.x = x
+        self._command.v = J @ qdot
         self.Update()
         return MotionResultCodes.MOTION_SUCCESS.value
 

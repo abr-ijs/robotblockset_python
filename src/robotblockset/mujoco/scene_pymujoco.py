@@ -9,8 +9,9 @@ Copyright (c) 2025 Jozef Stefan Institute
 Authors: Leon Zlajpah.
 """
 
-from time import perf_counter, sleep
+from os import PathLike, fspath
 import threading
+from time import perf_counter, sleep
 
 try:
     import mujoco
@@ -347,6 +348,78 @@ class mujoco_scene(rbs_object):
             elif perf_counter() - last_progress >= stall_timeout:
                 raise RuntimeError("MuJoCo simulation time did not advance")
             sleep(min(max(float(self.model.opt.timestep), 1e-4), 0.01))
+
+    def mj_load(self, model_xml_file: Union[str, PathLike]) -> None:
+        """Load an XML model into the current scene.
+
+        The XML file is parsed and compiled before the current simulation is
+        stopped. If loading fails, the existing model and running scene remain
+        unchanged. After a successful load, new :class:`mujoco.MjModel` and
+        :class:`mujoco.MjData` objects replace the previous ones. A running
+        viewer is restarted with the new objects, and the scene's previous
+        paused/running state is preserved.
+
+        Parameters
+        ----------
+        model_xml_file : str or os.PathLike
+            Path to the MuJoCo XML model file to load.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        Objects that cache MuJoCo element IDs or references to ``model`` or
+        ``data`` (for example, existing robot interfaces) must be recreated
+        after loading a model.
+        """
+        if isinstance(model_xml_file, (bool, np.bool_)) or not isinstance(
+            model_xml_file, (str, PathLike)
+        ):
+            raise TypeError("model_xml_file must be a path-like object")
+
+        model_path = fspath(model_xml_file)
+        if not model_path:
+            raise ValueError("model_xml_file must not be empty")
+
+        # Build all model-dependent objects first so a parse or compile error
+        # cannot interrupt or alter the current scene.
+        new_spec = mujoco.MjSpec.from_file(model_path)
+        new_model = new_spec.compile()
+        new_data = mujoco.MjData(new_model)
+        mujoco.mj_forward(new_model, new_data)
+
+        thread = self.visual_thread
+        viewer = self.viewer
+        was_running = bool(
+            self._connected
+            and thread is not None
+            and thread.is_alive()
+            and viewer is not None
+            and viewer.is_running()
+        )
+        was_paused = self.pause
+
+        # A passive viewer is bound to the MjModel and MjData with which it was
+        # created; release it before installing the replacement objects.
+        if thread is not None or viewer is not None:
+            self.stop_simulation()
+
+        with self._data_lock:
+            self.spec = new_spec
+            self.model = new_model
+            self.data = new_data
+            self._last_step_time = perf_counter() - self.model.opt.timestep
+
+        self.viewer = None
+        self.visual_thread = None
+        self.pause = was_paused
+
+        if was_running:
+            self.start_simulation()
+
+        self.DebugMessage(f"Model loaded successfully from '{model_path}'.")
 
     def mj_reset(self, keyframe: Optional[int] = None) -> None:
         """

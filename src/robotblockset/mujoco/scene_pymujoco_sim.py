@@ -9,9 +9,11 @@ Copyright (c) 2025 Jozef Stefan Institute
 Authors: Leon Zlajpah.
 """
 
+from os import PathLike, fspath
+
 import numpy as np
 import threading
-from typing import Optional, Sequence, Union
+from typing import ContextManager, Optional, Sequence, Union
 
 try:
     import mujoco
@@ -73,6 +75,7 @@ class mujoco_scene(rbs_object):
         rbs_object.__init__(self)
         self._verbose = verbose
         self.Name = "pyMuJoCo_sim"
+        self._data_lock = threading.RLock()
         if model is not None:
             self.spec = None
             self.model = model
@@ -190,8 +193,9 @@ class mujoco_scene(rbs_object):
         """
         self.stop_simulation()
         if self.spec is not None:
-            self.model, self.data = self.spec.recompile(self.model, self.data)
-            mujoco.mj_forward(self.model, self.data)
+            with self._data_lock:
+                self.model, self.data = self.spec.recompile(self.model, self.data)
+                mujoco.mj_forward(self.model, self.data)
         self.start_simulation()
 
     def _require_camera_main_thread(self) -> None:
@@ -283,11 +287,12 @@ class mujoco_scene(rbs_object):
         None
             This method steps the MuJoCo simulation and refreshes viewers.
         """
-        if not self.pause:
-            mujoco.mj_step(self.model, self.data)
-        if self._viewer_active and self.viewer is not None and self.viewer.is_running():
-            self.viewer.sync()
-        self.update_cam_windows()
+        with self._data_lock:
+            if not self.pause:
+                mujoco.mj_step(self.model, self.data)
+            if self._viewer_active and self.viewer is not None and self.viewer.is_running():
+                self.viewer.sync()
+            self.update_cam_windows()
 
     def mj_forward(self) -> None:
         """
@@ -298,10 +303,25 @@ class mujoco_scene(rbs_object):
         None
             This method recomputes forward dynamics and refreshes viewers.
         """
-        mujoco.mj_forward(self.model, self.data)
-        if self._viewer_active and self.viewer is not None and self.viewer.is_running():
-            self.viewer.sync()
-        self.update_cam_windows()
+        with self._data_lock:
+            mujoco.mj_forward(self.model, self.data)
+            if self._viewer_active and self.viewer is not None and self.viewer.is_running():
+                self.viewer.sync()
+            self.update_cam_windows()
+
+    def lock(self) -> ContextManager[object]:
+        """Return the lock protecting the MuJoCo model and data.
+
+        The synchronous backend does not start a physics worker thread, but it
+        exposes the same locking interface as :mod:`scene_pymujoco`. This lets
+        clients safely switch between the synchronous and threaded backends.
+
+        Returns
+        -------
+        ContextManager[object]
+            Reentrant scene-data lock.
+        """
+        return self._data_lock
 
     def mj_pause(self) -> None:
         """Pause simulation stepping.
@@ -375,6 +395,72 @@ class mujoco_scene(rbs_object):
             if current_time <= previous_time:
                 raise RuntimeError("MuJoCo simulation time did not advance")
 
+    def mj_load(self, model_xml_file: Union[str, PathLike]) -> None:
+        """Load an XML model into the current scene.
+
+        The XML file is parsed and compiled before the current scene is
+        stopped. If loading fails, the existing model and viewer resources
+        remain unchanged. After a successful load, new
+        :class:`mujoco.MjModel` and :class:`mujoco.MjData` objects replace the
+        previous ones. Active viewer and camera windows are restarted with the
+        new objects, and the scene's previous paused/running state is
+        preserved.
+
+        Parameters
+        ----------
+        model_xml_file : str or os.PathLike
+            Path to the MuJoCo XML model file to load.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        Objects that cache MuJoCo element IDs or references to ``model`` or
+        ``data`` (for example, existing robot interfaces) must be recreated
+        after loading a model.
+        """
+        if isinstance(model_xml_file, (bool, np.bool_)) or not isinstance(
+            model_xml_file, (str, PathLike)
+        ):
+            raise TypeError("model_xml_file must be a path-like object")
+
+        model_path = fspath(model_xml_file)
+        if not model_path:
+            raise ValueError("model_xml_file must not be empty")
+
+        # Compile the replacement before altering the current scene, so an
+        # invalid model cannot interrupt a working simulation.
+        new_spec = mujoco.MjSpec.from_file(model_path)
+        new_model = new_spec.compile()
+        new_data = mujoco.MjData(new_model)
+        mujoco.mj_forward(new_model, new_data)
+
+        was_running = self._connected
+        was_paused = self.pause
+
+        # Viewer handles, rendering contexts, and camera scenes are bound to
+        # the model and data objects with which they were created.
+        if self._connected or self.viewer is not None or self.cam_windows:
+            self.stop_simulation()
+
+        with self._data_lock:
+            self.spec = new_spec
+            self.model = new_model
+            self.data = new_data
+            self.viewer = None
+            self.cam_windows = []
+            self.scene = None
+            self.opt = None
+            self._camera_thread_id = None
+            self.pause = was_paused
+
+        if was_running:
+            self.start_simulation()
+
+        self.DebugMessage(f"Model loaded successfully from '{model_path}'.")
+
     def mj_reset(self, keyframe: Optional[int] = None) -> None:
         """
         Resets the simulation state to its initial state, or to a specified keyframe.
@@ -389,11 +475,12 @@ class mujoco_scene(rbs_object):
         None
         """
 
-        if keyframe is None:
-            mujoco.mj_resetData(self.model, self.data)
-        else:
-            mujoco.mj_resetDataKeyframe(self.model, self.data, keyframe)
-        mujoco.mj_forward(self.model, self.data)
+        with self._data_lock:
+            if keyframe is None:
+                mujoco.mj_resetData(self.model, self.data)
+            else:
+                mujoco.mj_resetDataKeyframe(self.model, self.data, keyframe)
+            mujoco.mj_forward(self.model, self.data)
 
     def mj_capture_camera(self, camera: Union[int, str] = -1, scene_option: Optional[mujoco.MjvOption] = None, **kwargs: object) -> np.ndarray:
         """
@@ -413,7 +500,8 @@ class mujoco_scene(rbs_object):
         np.ndarray
             The rendered image as a NumPy array (RGB format).
         """
-        with mujoco.Renderer(self.model, **kwargs) as renderer:
-            renderer.update_scene(self.data, camera=camera, scene_option=scene_option)
-            frame = renderer.render()
-            return frame
+        with self._data_lock:
+            with mujoco.Renderer(self.model, **kwargs) as renderer:
+                renderer.update_scene(self.data, camera=camera, scene_option=scene_option)
+                frame = renderer.render()
+                return frame

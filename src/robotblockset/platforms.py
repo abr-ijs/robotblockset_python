@@ -700,14 +700,14 @@ class platform(rbs_object):
     @property
     def theta(self) -> float:
         """
-        Get the current platform yaw angle.
+        Get the current platform yaw angle (third RPY component).
 
         Returns
         -------
         float
             The rotation about the world z-axis extracted from the platform orientation.
         """
-        return q2rpy(copy.deepcopy(self._actual.x[3:]))[0]
+        return q2rpy(copy.deepcopy(self._actual.x[3:]))[2]
 
     @property
     def v(self) -> Velocity3DType:
@@ -868,14 +868,14 @@ class platform(rbs_object):
     @property
     def theta_ref(self) -> float:
         """
-        Get the commanded platform yaw angle.
+        Get the commanded platform yaw angle (third RPY component).
 
         Returns
         -------
         float
             The rotation about the world z-axis extracted from the commanded orientation.
         """
-        return q2rpy(copy.deepcopy(self._command.x[3:]))[0]
+        return q2rpy(copy.deepcopy(self._command.x[3:]))[2]
 
     @property
     def v_ref(self) -> Velocity3DType:
@@ -1099,8 +1099,8 @@ class platform(rbs_object):
         self._command.qdot = np.zeros(self.nj)
         self._command.trq = np.zeros(self.nj)
         self._command.u = np.zeros(self.nj)
-        self._command.x = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
-        self._command.rx = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
+        self._command.x = np.array([0, 0, 0, 1, 0, 0, 0], dtype=float)  # Default pose (identity quaternion)
+        self._command.rx = np.array([0, 0, 0, 1, 0, 0, 0], dtype=float)  # Default pose (identity quaternion)
         self._command.v = np.zeros(6)
         self._command.FT = np.zeros(6)
         self._command.ux = np.zeros(2)
@@ -1109,7 +1109,7 @@ class platform(rbs_object):
         self._actual.q = np.zeros(self.nj)
         self._actual.qdot = np.zeros(self.nj)
         self._actual.trq = np.zeros(self.nj)
-        self._actual.x = np.array([0, 0, 0, 1, 0, 0, 0])  # Default pose (identity quaternion)
+        self._actual.x = np.array([0, 0, 0, 1, 0, 0, 0], dtype=float)  # Default pose (identity quaternion)
         self._actual.v = np.zeros(6)
         self._actual.FT = np.zeros(6)
         self.Js = self.Kinmodel()[-1][[0, 5], :]
@@ -1269,10 +1269,8 @@ class platform(rbs_object):
         ValueError
             If the `state` is not "Actual" or "Commanded".
         """
-        if state is None:
-            state = self._default.State
-        if refresh is None:
-            refresh = self._default.Refresh
+        state = self._default.State if state is None else state
+        refresh = self._default.Refresh if refresh is None else refresh
         if check_option(state, "Actual"):
             if refresh:
                 self.GetState()
@@ -1305,10 +1303,8 @@ class platform(rbs_object):
         ValueError
             If the `state` is not "Actual" or "Commanded".
         """
-        if state is None:
-            state = self._default.State
-        if refresh is None:
-            refresh = self._default.Refresh
+        state = self._default.State if state is None else state
+        refresh = self._default.Refresh if refresh is None else refresh
         if check_option(state, "Actual"):
             if refresh:
                 self.GetState()
@@ -1341,10 +1337,8 @@ class platform(rbs_object):
         ValueError
             If the `state` is not "Actual" or "Commanded".
         """
-        if state is None:
-            state = self._default.State
-        if refresh is None:
-            refresh = self._default.Refresh
+        state = self._default.State if state is None else state
+        refresh = self._default.Refresh if refresh is None else refresh
         if check_option(state, "Actual"):
             if refresh:
                 self.GetState()
@@ -1374,14 +1368,10 @@ class platform(rbs_object):
         array of floats
             Platform pose
         """
-        if out is None:
-            out = self._default.TaskPoseForm
-        if state is None:
-            state = self._default.State
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if refresh is None:
-            refresh = self._default.Refresh
+        out = self._default.TaskPoseForm if out is None else out
+        state = self._default.State if state is None else state
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        refresh = self._default.Refresh if refresh is None else refresh
 
         if refresh:
             self.GetState()
@@ -1421,8 +1411,7 @@ class platform(rbs_object):
         array of floats
             platform position (3,)
         """
-        if out is None:
-            out = self._default.TaskPoseForm
+        out = self._default.TaskPoseForm if out is None else out
         if check_option(out, "2d"):
             out = "XY"
         if out in ["Position", "p", "XY"]:
@@ -1436,7 +1425,8 @@ class platform(rbs_object):
         Parameters
         ----------
         out : str, optional
-            Output form, by default "Q" ("Quaternion")
+            Output form, by default "Q" ("Quaternion"). ``"2d"`` and
+            ``"Theta"`` return yaw in radians, the third RPY component.
         task_space : str, optional
             Task space frame, by default "World"
         state : str, optional
@@ -1445,13 +1435,12 @@ class platform(rbs_object):
         Returns
         -------
         array of floats
-            platform orientation (4,) or (3,3)
+            Platform orientation (4,) or (3, 3), or a scalar heading in radians.
         """
-        if out is None:
-            out = self._default.TaskOriForm
+        out = self._default.TaskOriForm if out is None else out
         if out in ["2d", "Theta"]:
             _x = self.GetPose(out="Q", task_space=task_space, state=state)
-            return q2rpy(_x)[0]
+            return q2rpy(_x)[2]
         elif out in ["Quaternion", "Q", "RotationMatrix", "R", "Angle"]:
             return self.GetPose(out=out, task_space=task_space, state=state)
         else:
@@ -1476,14 +1465,10 @@ class platform(rbs_object):
         array of floats
             Platform velocity (6,) or (3,)
         """
-        if out is None:
-            out = self._default.TaskVelForm
-        if state is None:
-            state = self._default.State
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if refresh is None:
-            refresh = self._default.Refresh
+        out = self._default.TaskVelForm if out is None else out
+        state = self._default.State if state is None else state
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        refresh = self._default.Refresh if refresh is None else refresh
 
         if refresh:
             self.GetState()
@@ -1547,14 +1532,10 @@ class platform(rbs_object):
         ValueError
             If ``state``, ``task_space``, or ``out`` is not supported.
         """
-        if out is None:
-            out = self._default.TaskFTForm
-        if state is None:
-            state = self._default.State
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if refresh is None:
-            refresh = self._default.Refresh
+        out = self._default.TaskFTForm if out is None else out
+        state = self._default.State if state is None else state
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        refresh = self._default.Refresh if refresh is None else refresh
 
         if refresh:
             self.GetState()
@@ -1607,8 +1588,7 @@ class platform(rbs_object):
             Motion result code. The base implementation returns
             :attr:`MotionResultCodes.MOTION_SUCCESS.value`.
         """
-        if wait is None:
-            wait = self.tsamp
+        wait = self.tsamp if wait is None else wait
         v = vector(v, dim=2)
         self._command.u = self.pJs @ v
         self._command.ux = v
@@ -1687,16 +1667,11 @@ class platform(rbs_object):
         ValueError
             If ``task_space`` is not supported.
         """
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if wait is None:
-            wait = self._default.Wait
-        if vel_fac is None:
-            vel_fac = self._default.VelFac
-        if ori_err is None:
-            ori_err = self._default.OriErr
-        if k_rot is None:
-            k_rot = self._default.Krot
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        wait = self._default.Wait if wait is None else wait
+        vel_fac = self._default.VelFac if vel_fac is None else vel_fac
+        ori_err = self._default.OriErr if ori_err is None else ori_err
+        k_rot = self._default.Krot if k_rot is None else k_rot
 
         if check_option(task_space, "World"):
             pass
@@ -1944,22 +1919,14 @@ class platform(rbs_object):
         ValueError
             If ``task_space`` is not supported.
         """
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if wait is None:
-            wait = self._default.Wait
-        if min_dist is None:
-            min_dist = np.inf
-        if approach_dist is None:
-            approach_dist = self._default.ApproachDist
-        if vel_fac is None:
-            vel_fac = self._default.VelFac
-        if pos_err is None:
-            pos_err = self._default.PosErr
-        if k_dist is None:
-            k_dist = self._default.Kdist
-        if k_dir is None:
-            k_dir = self._default.Kdir
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        wait = self._default.Wait if wait is None else wait
+        min_dist = np.inf if min_dist is None else min_dist
+        approach_dist = self._default.ApproachDist if approach_dist is None else approach_dist
+        vel_fac = self._default.VelFac if vel_fac is None else vel_fac
+        pos_err = self._default.PosErr if pos_err is None else pos_err
+        k_dist = self._default.Kdist if k_dist is None else k_dist
+        k_dir = self._default.Kdir if k_dir is None else k_dir
 
         rp = vector(rp, dim=2)
         if check_option(task_space, "World"):
@@ -1985,11 +1952,9 @@ class platform(rbs_object):
         if approach_dist == 0:
             _beta = np.arctan2(_ee[1], _ee[0])
             self.DebugMessage("CMoveToLocation -> CMoveToOri")
-            self._semaphore.release()
-            self._CMoveToOri(_beta, ori_err=ori_err)
-            if not self._semaphore.acquire(blocking=False):
-                self.WarningMessage("CMoveToLocation not executed due to active threads!")
-                return MotionResultCodes.ACTIVE_THREADS.value
+            self._last_status = self._CMoveToOri(_beta, ori_err=ori_err)
+            if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
+                return self._last_status
 
         if (wait == self._default.Wait) and (pos_err < np.inf):
             wait = 100 * max(np.linalg.norm(_ee) / self.v_max[0] / vel_fac, 1)
@@ -2157,8 +2122,7 @@ class platform(rbs_object):
             self.WarningMessage("PForward not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
 
-        if traj is None:
-            traj = self._default.Traj
+        traj = self._default.Traj if traj is None else traj
 
         self.DebugMessage("PForward started")
         if not self.Start():
@@ -2255,8 +2219,7 @@ class platform(rbs_object):
             self.WarningMessage("PTurn not executed due to active threads!")
             return MotionResultCodes.ACTIVE_THREADS.value
 
-        if traj is None:
-            traj = self._default.Traj
+        traj = self._default.Traj if traj is None else traj
 
         self.DebugMessage("PTurn started")
         if not self.Start():
@@ -2656,10 +2619,7 @@ class platform(rbs_object):
             Platform pose in the requested output format and the corresponding
             Jacobian matrix.
         """
-        if q is None:
-            _q = self.x
-        else:
-            _q = q
+        _q = self.x if q is None else q
         J = np.zeros((6, 2))
         J[0, 0] = 1
         J[0, 1] = 1
@@ -2680,7 +2640,7 @@ class platform(rbs_object):
         return km[-1]
 
     # Object
-    def SetObject(self, x: Optional[Union[Pose3DType, HomogeneousMatrixType]] = None) -> None:
+    def SetObjectFrame(self, x: Optional[Union[Pose3DType, HomogeneousMatrixType]] = None) -> None:
         """
         Set the object pose in the platform coordinate system.
 
@@ -2700,10 +2660,7 @@ class platform(rbs_object):
             If the pose shape is not supported or if the input pose z-axis is not aligned
             with ``[0, 0, 1]``.
         """
-        if x is None:
-            _x = self._actual.x
-        else:
-            _x = self.spatial(x)
+        _x = self._actual.x if x is None else self.spatial(x)
         if _x.shape == (4, 4):
             _T = _x
         elif isvector(_x, dim=7):
@@ -2716,7 +2673,7 @@ class platform(rbs_object):
             raise ValueError(f"Object pose z-axis must equal [0, 0, 1], got {_z_axis}")
         self.TObject = _T
 
-    def GetObject(self, out: str = "T", task_space: Optional[str] = None) -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]:
+    def GetObjectFrame(self, out: str = "T", task_space: Optional[str] = None) -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]:
         """
         Get the object pose in the specified task space.
 
@@ -2738,8 +2695,7 @@ class platform(rbs_object):
         ValueError
             If the task space is not supported.
         """
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        task_space = self._default.TaskSpace if task_space is None else task_space
         _T = self.TObject
         if check_option(task_space, "World"):
             pass
@@ -2839,8 +2795,7 @@ class platform(rbs_object):
         Pose3DType or HomogeneousMatrixType or Vector3DType or QuaternionType or RotationMatrixType
             The robot base pose in the requested output format.
         """
-        if out is None:
-            out = self._default.TaskPoseForm
+        out = self._default.TaskPoseForm if out is None else out
         return map_pose(T=self.TRobotBase, out=out)
 
     def GetRobotBasePose(self, out: Optional[str] = None) -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]:
@@ -2858,8 +2813,7 @@ class platform(rbs_object):
         Pose3DType or HomogeneousMatrixType or Vector3DType or QuaternionType or RotationMatrixType
             The robot base pose in the world frame.
         """
-        if out is None:
-            out = self._default.TaskPoseForm
+        out = self._default.TaskPoseForm if out is None else out
         self.GetState()
         return map_pose(T=self.T @ self.TRobotBase, out=out)
 
@@ -2970,8 +2924,7 @@ class platform(rbs_object):
             return MotionResultCodes.ACTIVE_THREADS.value
 
         self.DebugMessage(f"Wait for {wait} s")
-        if dt is None:
-            dt = self.tsamp
+        dt = self.tsamp if dt is None else dt
         tx = self.simtime()
         imode = self._command.mode
         self._command.mode = CommandModeCodes.WAIT.value

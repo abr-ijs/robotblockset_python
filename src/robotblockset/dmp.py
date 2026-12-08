@@ -162,8 +162,9 @@ def encodeDMP(inputTime: ArrayLike, inputTrajectory: ArrayLike, DMP: Optional[Ma
     dmp = _parameters(DMP)
     time = _time_vector(inputTime, y.shape[0])
     dmp.setdefault("dt", float(np.mean(np.diff(time))))
-    dy = gradientPath(y, time)
-    ddy = gradientPath(dy, time)
+    # gradientPath squeezes singleton signal axes; restore (n, m) for one-DOF DMPs.
+    dy = np.asarray(gradientPath(y, time), dtype=float).reshape(y.shape)
+    ddy = np.asarray(gradientPath(dy, time), dtype=float).reshape(y.shape)
     dmp["tau"] = float(time[-1])
     dmp["goal"] = y[-1].copy()
     dmp["y0"] = y[0].copy()
@@ -548,7 +549,9 @@ def x_encodeDMP(y: ArrayLike, DMP: Mapping[str, Any]) -> DMPParameters:
         values = values[:, None]
     result["y0"], result["goal"] = values[0].copy(), values[-1].copy()
     result["tau"] = (values.shape[0] - 1) * result["dt"]
-    dy, ddy = gradientPath(values, result["dt"]), gradientPath(gradientPath(values, result["dt"]), result["dt"])
+    # Keep one-DOF trajectories two-dimensional through numerical differentiation.
+    dy = np.asarray(gradientPath(values, result["dt"]), dtype=float).reshape(values.shape)
+    ddy = np.asarray(gradientPath(dy, result["dt"]), dtype=float).reshape(values.shape)
     result["dy0"] = dy[0].copy()
     _kernels(result)
     phase = np.exp(-result["a_x"] * np.arange(values.shape[0]) * result["dt"] / result["tau"])

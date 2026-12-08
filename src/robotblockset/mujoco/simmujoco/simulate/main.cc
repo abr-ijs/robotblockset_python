@@ -46,17 +46,17 @@ extern "C" {
 }
 
 namespace {
-namespace mj = ::mujoco;
+namespace mj  = ::mujoco;
 namespace mju = ::mujoco::sample_util;
 
 // constants
-const double syncMisalign = 0.1;        // maximum mis-alignment before re-sync (simulation seconds)
+const double syncMisalign       = 0.1;  // maximum mis-alignment before re-sync (simulation seconds)
 const double simRefreshFraction = 0.7;  // fraction of refresh available for simulation
-const int kErrorLength = 1024;          // load error string length
+const int    kErrorLength       = 1024;  // load error string length
 
 // model and data
 mjModel* m = nullptr;
-mjData* d = nullptr;
+mjData*  d = nullptr;
 
 using Seconds = std::chrono::duration<double>;
 
@@ -68,33 +68,52 @@ using Seconds = std::chrono::duration<double>;
 std::string getExecutableDir() {
 #if defined(_WIN32) || defined(__CYGWIN__)
   constexpr char kPathSep = '\\';
-  std::string realpath = [&]() -> std::string {
-    std::unique_ptr<char[]> realpath(nullptr);
-    DWORD buf_size = 128;
-    bool success = false;
+  std::string    realpath = [&]() -> std::string {
+    std::unique_ptr<wchar_t[]> wrealpath(nullptr);
+    DWORD                      buf_size = 128;
+    DWORD                      written  = 0;
+    bool                       success  = false;
     while (!success) {
-      realpath.reset(new(std::nothrow) char[buf_size]);
-      if (!realpath) {
+      wrealpath.reset(new (std::nothrow) wchar_t[buf_size]);
+      if (!wrealpath) {
         std::cerr << "cannot allocate memory to store executable path\n";
         return "";
       }
 
-      DWORD written = GetModuleFileNameA(nullptr, realpath.get(), buf_size);
-      if (written < buf_size) {
-        success = true;
-      } else if (written == buf_size) {
-        // realpath is too small, grow and retry
-        buf_size *=2;
-      } else {
+      written = GetModuleFileNameW(nullptr, wrealpath.get(), buf_size);
+      if (written == 0) {
         std::cerr << "failed to retrieve executable path: " << GetLastError() << "\n";
         return "";
+      } else if (written < buf_size) {
+        success = true;
+      } else {
+        // wrealpath is too small, grow and retry
+        buf_size *= 2;
       }
     }
-    return realpath.get();
+    int len = WideCharToMultiByte(CP_UTF8,
+                                  0,
+                                  wrealpath.get(),
+                                  static_cast<int>(written),
+                                  nullptr,
+                                  0,
+                                  nullptr,
+                                  nullptr);
+    if (len <= 0) { return ""; }
+    std::string out(len, '\0');
+    WideCharToMultiByte(CP_UTF8,
+                        0,
+                        wrealpath.get(),
+                        static_cast<int>(written),
+                        out.data(),
+                        len,
+                        nullptr,
+                        nullptr);
+    return out;
   }();
 #else
   constexpr char kPathSep = '/';
-#if defined(__APPLE__)
+  #if defined(__APPLE__)
   std::unique_ptr<char[]> buf(nullptr);
   {
     std::uint32_t buf_size = 0;
@@ -109,15 +128,16 @@ std::string getExecutableDir() {
     }
   }
   const char* path = buf.get();
-#else
+  #else
   const char* path = "/proc/self/exe";
-#endif
+  #endif
   std::string realpath = [&]() -> std::string {
     std::unique_ptr<char[]> realpath(nullptr);
-    std::uint32_t buf_size = 128;
+    std::uint32_t           buf_size = 128;
+
     bool success = false;
     while (!success) {
-      realpath.reset(new(std::nothrow) char[buf_size]);
+      realpath.reset(new (std::nothrow) char[buf_size]);
       if (!realpath) {
         std::cerr << "cannot allocate memory to store executable path\n";
         return "";
@@ -126,6 +146,7 @@ std::string getExecutableDir() {
       std::size_t written = readlink(path, realpath.get(), buf_size);
       if (written < buf_size) {
         realpath.get()[written] = '\0';
+
         success = true;
       } else if (written == -1) {
         if (errno == EINVAL) {
@@ -144,20 +165,15 @@ std::string getExecutableDir() {
   }();
 #endif
 
-  if (realpath.empty()) {
-    return "";
-  }
+  if (realpath.empty()) { return ""; }
 
   for (std::size_t i = realpath.size() - 1; i > 0; --i) {
-    if (realpath.c_str()[i] == kPathSep) {
-      return realpath.substr(0, i);
-    }
+    if (realpath.c_str()[i] == kPathSep) { return realpath.substr(0, i); }
   }
 
   // don't scan through the entire file system's root
   return "";
 }
-
 
 
 // scan for libraries in the plugin directory to load additional plugins
@@ -166,9 +182,7 @@ void scanPluginLibraries() {
   int nplugin = mjp_pluginCount();
   if (nplugin) {
     std::printf("Built-in plugins:\n");
-    for (int i = 0; i < nplugin; ++i) {
-      std::printf("    %s\n", mjp_getPluginAtSlot(i)->name);
-    }
+    for (int i = 0; i < nplugin; ++i) { std::printf("    %s\n", mjp_getPluginAtSlot(i)->name); }
   }
 
   // define platform-specific strings
@@ -183,13 +197,12 @@ void scanPluginLibraries() {
   // ${EXECDIR} is the directory containing the simulate binary itself
   // MUJOCO_PLUGIN_DIR is the MUJOCO_PLUGIN_DIR preprocessor macro
   const std::string executable_dir = getExecutableDir();
-  if (executable_dir.empty()) {
-    return;
-  }
+  if (executable_dir.empty()) { return; }
 
   const std::string plugin_dir = getExecutableDir() + sep + MUJOCO_PLUGIN_DIR;
   mj_loadAllPluginLibraries(
-      plugin_dir.c_str(), +[](const char* filename, int first, int count) {
+      plugin_dir.c_str(),
+      +[](const char* filename, int first, int count) {
         std::printf("Plugins registered by library '%s':\n", filename);
         for (int i = first; i < first + count; ++i) {
           std::printf("    %s\n", mjp_getPluginAtSlot(i)->name);
@@ -203,9 +216,7 @@ void scanPluginLibraries() {
 const char* Diverged(int disableflags, const mjData* d) {
   if (disableflags & mjDSBL_AUTORESET) {
     for (mjtWarning w : {mjWARN_BADQACC, mjWARN_BADQVEL, mjWARN_BADQPOS}) {
-      if (d->warning[w].number > 0) {
-        return mju_warningText(w, d->warning[w].lastinfo);
-      }
+      if (d->warning[w].number > 0) { return mju_warningText(w, d->warning[w].lastinfo); }
     }
   }
   return nullptr;
@@ -217,18 +228,17 @@ mjModel* LoadModel(const char* file, mj::Simulate& sim) {
   mju::strcpy_arr(filename, file);
 
   // make sure filename is not empty
-  if (!filename[0]) {
-    return nullptr;
-  }
+  if (!filename[0]) { return nullptr; }
 
   // load and compile
   char loadError[kErrorLength] = "";
-  mjModel* mnew = 0;
-  auto load_start = mj::Simulate::Clock::now();
+
+  mjModel* mnew       = 0;
+  auto     load_start = mj::Simulate::Clock::now();
 
   std::string filename_str(filename);
   std::string extension;
-  size_t dot_pos = filename_str.rfind('.');
+  size_t      dot_pos = filename_str.rfind('.');
 
   if (dot_pos != std::string::npos && dot_pos < filename_str.length() - 1) {
     extension = filename_str.substr(dot_pos);
@@ -236,31 +246,31 @@ mjModel* LoadModel(const char* file, mj::Simulate& sim) {
 
   if (extension == ".mjb") {
     mnew = mj_loadModel(filename, nullptr);
-    if (!mnew) {
-      mju::strcpy_arr(loadError, "could not load binary model");
-    }
+    if (!mnew) { mju::strcpy_arr(loadError, "could not load binary model"); }
   } else if (extension == ".xml") {
     mnew = mj_loadXML(filename, nullptr, loadError, kErrorLength);
   } else {
-    mjSpec* spec = mj_parse(filename, nullptr, nullptr, loadError, kErrorLength);
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    mjSpec* spec = mj_parse(filename, nullptr, &vfs, loadError, kErrorLength);
     if (!spec) {
-      mju::strcpy_arr(loadError, "could not parse model");
+      if (!loadError[0]) { mju::strcpy_arr(loadError, "could not parse model"); }
     } else {
-      mnew = mj_compile(spec, nullptr);
+      mnew = mj_compile(spec, &vfs);
+      if (!mnew) { mju::strcpy_arr(loadError, mjs_getError(spec)); }
       mj_deleteSpec(spec);
     }
+    mj_deleteVFS(&vfs);
   }
 
   // remove trailing newline character from loadError
   if (loadError[0]) {
     int error_length = mju::strlen_arr(loadError);
-    if (loadError[error_length-1] == '\n') {
-      loadError[error_length-1] = '\0';
-    }
+    if (loadError[error_length - 1] == '\n') { loadError[error_length - 1] = '\0'; }
   }
 
-  auto load_interval = mj::Simulate::Clock::now() - load_start;
-  double load_seconds = Seconds(load_interval).count();
+  auto   load_interval = mj::Simulate::Clock::now() - load_start;
+  double load_seconds  = Seconds(load_interval).count();
 
   if (!mnew) {
     std::printf("%s\n", loadError);
@@ -289,7 +299,10 @@ mjModel* LoadModel(const char* file, mj::Simulate& sim) {
 void PhysicsLoop(mj::Simulate& sim) {
   // cpu-sim synchronization point
   std::chrono::time_point<mj::Simulate::Clock> syncCPU;
+
   mjtNum syncSim = 0;
+
+  int last_run = -1;
 
   // run until asked to exit
   while (!sim.exitrequest.load()) {
@@ -322,7 +335,7 @@ void PhysicsLoop(mj::Simulate& sim) {
       sim.uiloadrequest.fetch_sub(1);
       sim.LoadMessage(sim.filename);
       mjModel* mnew = LoadModel(sim.filename, sim);
-      mjData* dnew = nullptr;
+      mjData*  dnew = nullptr;
       if (mnew) dnew = mj_makeData(mnew);
       if (dnew) {
         sim.Load(mnew, dnew, sim.filename);
@@ -356,6 +369,15 @@ void PhysicsLoop(mj::Simulate& sim) {
 
       // run only if model is present
       if (m) {
+        // reset timers on transition between running and paused
+        if (sim.run != last_run) {
+          if (last_run != -1) {
+            std::memset(d->timer, 0, sizeof(d->timer));
+            std::memset(sim.timer_prev_, 0, sizeof(sim.timer_prev_));
+          }
+          last_run = sim.run;
+        }
+
         // running
         if (sim.run) {
           bool stepped = false;
@@ -365,21 +387,24 @@ void PhysicsLoop(mj::Simulate& sim) {
 
           // elapsed CPU and simulation time since last sync
           const auto elapsedCPU = startCPU - syncCPU;
-          double elapsedSim = d->time - syncSim;
+          double     elapsedSim = d->time - syncSim;
 
           // requested slow-down factor
           double slowdown = 100 / sim.percentRealTime[sim.real_time_index];
 
           // misalignment condition: distance from target sim time is bigger than syncMisalign
           bool misaligned =
-              std::abs(Seconds(elapsedCPU).count()/slowdown - elapsedSim) > syncMisalign;
+              std::abs(Seconds(elapsedCPU).count() / slowdown - elapsedSim) > syncMisalign;
 
           // out-of-sync (for any reason): reset sync times, step
-          if (elapsedSim < 0 || elapsedCPU.count() < 0 || syncCPU.time_since_epoch().count() == 0 ||
-              misaligned || sim.speed_changed) {
+          if (elapsedSim < 0 ||
+              elapsedCPU.count() < 0 ||
+              syncCPU.time_since_epoch().count() == 0 ||
+              misaligned ||
+              sim.speed_changed) {
             // re-sync
-            syncCPU = startCPU;
-            syncSim = d->time;
+            syncCPU           = startCPU;
+            syncSim           = d->time;
             sim.speed_changed = false;
 
             // inject noise
@@ -398,13 +423,13 @@ void PhysicsLoop(mj::Simulate& sim) {
 
           // in-sync: step until ahead of cpu
           else {
-            bool measured = false;
-            mjtNum prevSim = d->time;
+            bool   measured = false;
+            mjtNum prevSim  = d->time;
 
-            double refreshTime = simRefreshFraction/sim.refresh_rate;
+            double refreshTime = simRefreshFraction / sim.refresh_rate;
 
             // step while sim lags behind cpu and within refreshTime
-            while (Seconds((d->time - syncSim)*slowdown) < mj::Simulate::Clock::now() - syncCPU &&
+            while (Seconds((d->time - syncSim) * slowdown) < mj::Simulate::Clock::now() - syncCPU &&
                    mj::Simulate::Clock::now() - startCPU < Seconds(refreshTime)) {
               // measure slowdown before first step
               if (!measured && elapsedSim) {
@@ -427,55 +452,32 @@ void PhysicsLoop(mj::Simulate& sim) {
               }
 
               // break if reset
-              if (d->time < prevSim) {
-                break;
-              }
+              if (d->time < prevSim) { break; }
             }
           }
 
           // save current state to history buffer
-          if (stepped) {
-            sim.AddToHistory();
-          }
+          if (stepped) { sim.AddToHistory(); }
         }
 
         // paused
         else {
           // run mj_forward, to update rendering and joint sliders
           mj_forward(m, d);
-          if (sim.pause_update) {
-            mju_copy(d->qacc_warmstart, d->qacc, m->nv);
-          }
+          if (sim.pause_update) { mju_copy(d->qacc_warmstart, d->qacc, m->nv); }
           sim.speed_changed = true;
         }
       }
     }  // release std::lock_guard<std::mutex>
   }
 }
-
-
-//------------------------------------------- communication -------------------------------------------
-
-
-// communicate in background thread
-void CommunicationLoop(mj::Simulate& sim) {
-  // run until asked to exit
-  while (!sim.exitrequest.load()) {
-    // sleep for 1 ms or yield, to let main thread run
-    // yield results in busy wait - which has better timing but kills battery life
-    //    if (settings.run && settings.busywait) {
+// Process TCP requests under the same mutex as physics and rendering.
+void CommunicationLoop(mj::Simulate* sim) {
+  while (!sim->exitrequest.load()) {
     std::this_thread::yield();
-    //    } else {
-    //        std::this_thread::sleep_for(std::chrono::microseconds(1));
-    //    }
-
-    // start exclusive access
-    {
-      // lock the sim mutex
-        const std::unique_lock<std::recursive_mutex> lock(sim.mtx);
-
-      // run only if model is present
-      mx_check(m, d, &sim.run);
+    const std::unique_lock<std::recursive_mutex> lock(sim->mtx);
+    if (!sim->exitrequest.load()) {
+      mx_check(m, d, &sim->run);
     }
   }
 }
@@ -487,12 +489,14 @@ void PhysicsThread(mj::Simulate* sim, const char* filename) {
   // request loadmodel if file given (otherwise drag-and-drop)
   if (filename != nullptr) {
     sim->LoadMessage(filename);
-    m = LoadModel(filename, *sim);
-    if (m) {
-      // lock the sim mutex
+    mjModel* initial_model = LoadModel(filename, *sim);
+    {
+      // Publish model and data together to the communication thread.
       const std::unique_lock<std::recursive_mutex> lock(sim->mtx);
-
-      d = mj_makeData(m);
+      m = initial_model;
+      if (m) {
+        d = mj_makeData(m);
+      }
     }
     if (d) {
       sim->Load(m, d, filename);
@@ -509,23 +513,14 @@ void PhysicsThread(mj::Simulate* sim, const char* filename) {
 
   PhysicsLoop(*sim);
 
-  // delete everything we allocated
-  mj_deleteData(d);
-  mj_deleteModel(m);
-}
-
-//-------------------------------------- communication_thread --------------------------------------------
-
-void CommThread(mj::Simulate* sim){
-
-  CommunicationLoop(*sim);
+  // Model and data are deleted after both worker threads have joined.
 }
 
 //------------------------------------------ main --------------------------------------------------
 
 // machinery for replacing command line error by a macOS dialog box when running under Rosetta
 #if defined(__APPLE__) && defined(__AVX__)
-extern void DisplayErrorDialogBox(const char* title, const char* msg);
+extern void        DisplayErrorDialogBox(const char* title, const char* msg);
 static const char* rosetta_error_msg = nullptr;
 __attribute__((used, visibility("default"))) extern "C" void _mj_rosettaError(const char* msg) {
   rosetta_error_msg = msg;
@@ -545,7 +540,7 @@ int main(int argc, char** argv) {
 
   // print version, check compatibility
   std::printf("MuJoCo version %s\n", mj_versionString());
-  if (mjVERSION_HEADER!=mj_version()) {
+  if (mjVERSION_HEADER != mj_version()) {
     mju_error("Headers and library have different versions");
   }
 
@@ -563,39 +558,32 @@ int main(int argc, char** argv) {
 
   // simulate object encapsulates the UI
   auto sim = std::make_unique<mj::Simulate>(
-      std::make_unique<mj::GlfwAdapter>(),
-      &cam, &opt, &pert, /* is_passive = */ false
-  );
+          std::make_unique<mj::GlfwAdapter>(),
+      &cam,
+      &opt,
+      &pert,
+      /* is_passive = */ false);
 
-  // TCP server at localhost
-  const char* host = nullptr;
-  const char* port = nullptr;
-  if (argc > 2) {
-      host = argv[1];
-      port = argv[2];
-      mx_connect(host,port);
+  // Usage: simmujoco [host [port [model.xml]]]
+  const char* host = argc > 1 ? argv[1] : nullptr;
+  const char* port = argc > 2 ? argv[2] : nullptr;
+  if (mx_connect(host, port) != mjCOM_OK) {
+    std::fprintf(stderr, "Cannot start TCP server: %s\n", mx_last_result());
+    return 1;
   }
-  else if (argc > 1) {
-      host = argv[1];
-      mx_connect(host);
-  } else {
-      mx_connect();
-  }
-
-  const char* filename = nullptr;
-  if (argc >  3) {
-    filename = argv[3];
-  }
+  const char* filename = argc > 3 ? argv[3] : nullptr;
 
   // start physics thread
   std::thread physicsthreadhandle(&PhysicsThread, sim.get(), filename);
-  // start communication thread
-  std::thread commthreadhandle(&CommThread, sim.get());
+  std::thread commthreadhandle(&CommunicationLoop, sim.get());
 
   // start simulation UI loop (blocking call)
   sim->RenderLoop();
-  physicsthreadhandle.join();
   commthreadhandle.join();
-  
+  physicsthreadhandle.join();
+  mx_close();
+  mj_deleteData(d);
+  mj_deleteModel(m);
+
   return 0;
 }

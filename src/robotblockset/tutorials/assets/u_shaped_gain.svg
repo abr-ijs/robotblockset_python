@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="330" viewBox="0 0 760 330" role="img" aria-labelledby="title desc">
+  <title id="title">U-shaped joint-limit activation gain</title>
+  <desc id="desc">The gain is one at and beyond normalized joint limits minus one and one, falls smoothly to zero across the lower margin, stays zero through the safe central interval, and rises smoothly across the upper margin.</desc>
+  <rect width="760" height="330" fill="white"/>
+  <rect x="113.3" y="40" width="53.4" height="200" fill="#fce8e6"/>
+  <rect x="593.3" y="40" width="53.4" height="200" fill="#fce8e6"/>
+  <rect x="166.7" y="40" width="426.6" height="200" fill="#e8f3ec"/>
+  <g stroke="#d5d9dd" stroke-width="1">
+    <line x1="60" y1="40" x2="700" y2="40"/>
+    <line x1="60" y1="140" x2="700" y2="140"/>
+    <line x1="60" y1="240" x2="700" y2="240"/>
+  </g>
+  <g stroke="#4b5563" stroke-width="1.5">
+    <line x1="60" y1="240" x2="710" y2="240"/>
+    <line x1="60" y1="250" x2="60" y2="32"/>
+  </g>
+  <g stroke="#6b7280" stroke-width="1" stroke-dasharray="5 4">
+    <line x1="113.3" y1="40" x2="113.3" y2="248"/>
+    <line x1="166.7" y1="40" x2="166.7" y2="248"/>
+    <line x1="593.3" y1="40" x2="593.3" y2="248"/>
+    <line x1="646.7" y1="40" x2="646.7" y2="248"/>
+  </g>
+  <polyline fill="none" stroke="#1769aa" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"
+    points="60,40 113.3,40 118.7,45.6 124,60.8 129.3,83.2 134.7,110.4 140,140 145.3,169.6 150.7,196.8 156,219.2 161.3,234.4 166.7,240 593.3,240 598.7,234.4 604,219.2 609.3,196.8 614.7,169.6 620,140 625.3,110.4 630.7,83.2 636,60.8 641.3,45.6 646.7,40 700,40"/>
+  <g fill="#1f2937" font-family="Arial, sans-serif" font-size="15">
+    <text x="51" y="45" text-anchor="end">1</text>
+    <text x="51" y="245" text-anchor="end">0</text>
+    <text x="113.3" y="270" text-anchor="middle">−1</text>
+    <text x="166.7" y="270" text-anchor="middle">−1+m</text>
+    <text x="380" y="270" text-anchor="middle">0</text>
+    <text x="593.3" y="270" text-anchor="middle">1−m</text>
+    <text x="646.7" y="270" text-anchor="middle">1</text>
+    <text x="380" y="310" text-anchor="middle" font-style="italic">normalized joint position q̄</text>
+    <text x="18" y="145" text-anchor="middle" transform="rotate(-90 18 145)" font-style="italic">gain g(q̄)</text>
+    <text x="380" y="66" text-anchor="middle" fill="#357a4b">safe interval</text>
+    <text x="140" y="94" text-anchor="middle" fill="#a13c32" font-size="13">margin m</text>
+    <text x="620" y="94" text-anchor="middle" fill="#a13c32" font-size="13">margin m</text>
+  </g>
+</svg>

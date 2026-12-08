@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import os
 import importlib
+from IPython import get_ipython
 from IPython.display import HTML, display
 import pygments
 import xml.dom.minidom as minidom
@@ -88,10 +89,9 @@ def get_rbs_path() -> str:
     """
     Return the absolute filesystem path to the installed `robotblockset` package.
 
-    This function imports the `robotblockset` module and inspects its
-    `__file__` attribute to determine the directory in which the package
-    resides. It returns the directory containing the module, not the module
-    file itself.
+    This function imports the `robotblockset` package and reads its
+    `__path__` attribute to determine the directory in which the package
+    resides. It returns the first package search location.
 
     Returns
     -------
@@ -104,7 +104,7 @@ def get_rbs_path() -> str:
         If the `robotblockset` module is not installed or cannot be imported.
     """
     module = importlib.import_module("robotblockset")
-    return os.path.dirname(os.path.abspath(module.__file__))
+    return os.path.abspath(next(iter(module.__path__)))
 
 
 def _to_json_value(value: Any) -> Any:
@@ -1121,6 +1121,52 @@ def smoothstep3(x: float, x_min: float, x_max: float) -> float:
     return x * x * (3 - 2 * x)
 
 
+def u_shaped_gain(x: ArrayLike, margin: Union[float, ArrayLike] = 0.2) -> np.ndarray:
+    """Generate a smooth U-shaped gain within normalized limits ``[-1, 1]``.
+
+    The gain is one at and outside either limit, zero between the two
+    margins, and changes smoothly between each margin and its corresponding
+    limit.
+
+    Parameters
+    ----------
+    x : ArrayLike
+        Normalized input values.
+    margin : float or ArrayLike, optional
+        Transition width measured inward from the limits. A scalar applies the
+        same width at both limits. A two-value input defines the lower and
+        upper widths as ``[lower, upper]``. By default ``0.2``.
+
+    Returns
+    -------
+    np.ndarray
+        Gain values in the interval ``[0, 1]``.
+
+    Raises
+    ------
+    ValueError
+        If ``margin`` is neither scalar nor shape ``(2,)``, contains
+        non-positive values, or its two widths overlap.
+    """
+    margin = np.asarray(margin, dtype=float)
+    if margin.ndim == 0:
+        margin = np.full(2, margin.item())
+    elif margin.shape != (2,):
+        raise ValueError("margin must be scalar or have shape (2,)")
+    if np.any(margin <= 0):
+        raise ValueError("margin values must be positive")
+    if np.sum(margin) > 2:
+        raise ValueError("lower and upper margins must not overlap")
+
+    lower_margin = -1 + margin[0]
+    upper_margin = 1 - margin[1]
+
+    x = np.asarray(x, dtype=float)
+    lower_gain = 1 - smoothstep(x, -1, lower_margin)
+    upper_gain = smoothstep(x, upper_margin, 1)
+    return np.maximum(lower_gain, upper_gain)
+
+
 def fit3dcirc(X: np.ndarray, pl: bool = False) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
     """Fit a circle to a set of 3D points.
 
@@ -1304,35 +1350,6 @@ def fitplane(points: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     tangent2 /= np.linalg.norm(tangent2)
 
     R = np.column_stack((tangent1, tangent2, n))
-
-    return n, R, p
-
-
-def fitplane(points: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Fit a plane to a set of 3D points.
-
-    Parameters
-    ----------
-    points : np.ndarray
-        3D points (n x 3).
-
-    Returns
-    -------
-    n : array of floats
-        Normal to the plane (3 x 1)
-    R : array of floats
-        Orthonormal basis of the plane (3 x 3)
-    p : array of floats
-        Point on the plane (3 x 1).
-    """
-    p = np.mean(points, axis=0)
-    X = points - p
-    cov_matrix = np.dot(X.T, X)
-    eigvals, eigvecs = np.linalg.eig(cov_matrix)
-    n = eigvecs[:, 0] / np.linalg.norm(eigvecs[:, 0])
-    R = eigvecs[:, [1, 2, 0]]  # Permute columns to create an orthonormal basis
-    R /= np.linalg.norm(R, axis=0)
 
     return n, R, p
 
@@ -2290,7 +2307,34 @@ def find_attr_values_in_xml(xml_text: str, value: str, substring: bool = False) 
     return elements
 
 
-if __name__ == "__main__":
+def execution_environment() -> str:
+    """Classify the execution environment by its IPython shell class.
+
+    Returns
+    -------
+    str
+        ``"jupyter"`` for ``ZMQInteractiveShell``, ``"ipython"`` for
+        ``TerminalInteractiveShell``, or ``"interactive"`` for other shell
+        classes. Returns ``"python"`` if shell lookup raises `NameError`.
+
+    Notes
+    -----
+    If `get_ipython()` returns `None`, this function returns ``"interactive"``.
+    """
+    try:
+        shell: str = get_ipython().__class__.__name__
+
+        if shell == "ZMQInteractiveShell":
+            return "jupyter"
+        elif shell == "TerminalInteractiveShell":
+            return "ipython"
+        else:
+            return "interactive"
+    except NameError:
+        return "python"
+
+
+if __name__ == "__main__":  # pragma: no cover
     np.set_printoptions(formatter={"float": "{: 0.4f}".format})
 
     a = vector((1, 2, 3), dim=3)

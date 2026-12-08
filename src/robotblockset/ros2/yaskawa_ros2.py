@@ -164,7 +164,7 @@ class yaskawa_ros2(robot_ros2, robot):
         self._last_state_callback_time = self.simtime()
 
     # Strategies
-    def SetStrategy(self, new_strategy: str) -> None:
+    def SetStrategy(self, new_strategy: str, **kwargs) -> None:
         """
         Reject attempts to change the control strategy.
 

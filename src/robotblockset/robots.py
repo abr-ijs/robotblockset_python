@@ -30,12 +30,14 @@ import platform
 import copy
 from enum import Enum, IntEnum
 from pathlib import Path
+from scipy.optimize import lsq_linear
+from scipy.linalg import block_diag
 
-from robotblockset.tools import _struct, load_params, rbs_object, rbs_type, check_option, vector, isscalar, isvector, ismatrix, grad, normalize, damped_pinv, tool_params, load_tools_from_yaml
+from robotblockset.tools import _struct, load_params, rbs_object, rbs_type, check_option, vector, isscalar, isvector, ismatrix, grad, normalize, damped_pinv, tool_params, load_tools_from_yaml, u_shaped_gain, wrap_to_pi
 from robotblockset.trajectories import jtraj, ctraj, carctraj, interpPath, interpCartesianPath, gradientPath, gradientCartesianPath, uniqueCartesianPath
 from robotblockset.rbf import decodeRBF, decodeCartesianRBF
 from robotblockset.dmp import integrateStepDMP, integrateStepCartesianDMP
-from robotblockset.transformations import map_pose, q2r, r2q, x2x, x2t, t2x, v2s, xerr, qerr, terr, frame2world, world2frame, spatial2t
+from robotblockset.transformations import err4v, map_pose, q2r, r2q, rot_x, rot_y, rot_z, rot_v, x2x, x2t, t2x, v2s, xerr, qerr, terr, frame2world, world2frame, spatial2t, r2rpy, r2zxz, t4rpy, t4zxz
 from robotblockset.rbs_typing import (
     ArrayLike,
     HomogeneousMatrixArrayType,
@@ -189,18 +191,22 @@ class CommandModeCodes(Enum):
         ``2.1``. Cartesian motion without null-space optimization.
     CARTESIAN_MANUPULABILITY : float
         ``2.2``. Cartesian motion with manipulability optimization.
+    CARTESIAN_DIRECTIONAL_MANUPULABILITY : float
+        ``2.3``. Cartesian motion with directional manipulability optimization.
     CARTESIAN_JOINTLIMITS : float
-        ``2.3``. Cartesian motion with joint-limit avoidance.
+        ``2.4``. Cartesian motion with joint-limit avoidance.
     CARTESIAN_CONFIGURATION : float
-        ``2.4``. Cartesian motion with configuration optimization.
+        ``2.5``. Cartesian motion with joint configuration optimization.
     CARTESIAN_POSE : float
-        ``2.5``. Cartesian pose-based control.
+        ``2.6``. Cartesian motion with Cartesian pose optimization.
     CARTESIAN_TASKVELOCITY : float
-        ``2.6``. Cartesian velocity control in task space.
+        ``2.7``. Cartesian motion with task velocity control in null-space.
     CARTESIAN_JOINTVELOCITY : float
-        ``2.7``. Cartesian motion with joint-space velocity control.
+        ``2.8``. Cartesian motion with joint velocity control in null-space.
+    CARTESIAN_TRACKPATH : float
+        ``2.9``. Cartesian motion with null-space track path optimization.
     CARTESIAN_USER : float
-        ``2.9``. Cartesian motion with a user-defined optimization rule.
+        ``2.10``. Cartesian motion with a user-defined optimization rule for null-space.
     PLANAR : float
         ``3``. Generic planar motion control.
     PLANAR_POS : float
@@ -239,12 +245,14 @@ class CommandModeCodes(Enum):
     CARTESIAN = 2
     CARTESIAN_NONE = 2.1
     CARTESIAN_MANUPULABILITY = 2.2
-    CARTESIAN_JOINTLIMITS = 2.3
-    CARTESIAN_CONFIGURATION = 2.4
-    CARTESIAN_POSE = 2.5
-    CARTESIAN_TASKVELOCITY = 2.6
-    CARTESIAN_JOINTVELOCITY = 2.7
-    CARTESIAN_USER = 2.9
+    CARTESIAN_DIRECTIONAL_MANUPULABILITY = 2.3
+    CARTESIAN_JOINTLIMITS = 2.4
+    CARTESIAN_CONFIGURATION = 2.5
+    CARTESIAN_POSE = 2.6
+    CARTESIAN_TASKVELOCITY = 2.7
+    CARTESIAN_JOINTVELOCITY = 2.8
+    CARTESIAN_TRACKPATH = 2.9
+    CARTESIAN_USER = 2.10
     PLANAR = 3
     PLANAR_POS = 3.1
     PLANAR_ORI = 3.2
@@ -257,7 +265,9 @@ class CommandModeCodes(Enum):
     INTERNAL_JOINT_CARTESIAN = 11.1
     INTERNAL_CARTESIAN = 12
     INTERNAL_CARTESIAN_JOINT = 12.1
-
+    JOINT_TORQUE = 21
+    CARTESIAN_TORQUE = 22
+        
 
 COMMAND_MODE_DESC = {
     CommandModeCodes.ABORT: "Abort motion immediately",
@@ -271,13 +281,14 @@ COMMAND_MODE_DESC = {
     CommandModeCodes.JOINT_DMPPATH: "Joint-space path using a Dynamic Motion Primitive",
     CommandModeCodes.CARTESIAN: "Cartesian motion control",
     CommandModeCodes.CARTESIAN_NONE: "Cartesian motion without null-space optimization",
-    CommandModeCodes.CARTESIAN_MANUPULABILITY: "Cartesian with manipulability optimization",
-    CommandModeCodes.CARTESIAN_JOINTLIMITS: "Cartesian with joint limits avoidance",
-    CommandModeCodes.CARTESIAN_CONFIGURATION: "Cartesian with configuration (elbow/wrist) optimization",
-    CommandModeCodes.CARTESIAN_POSE: "Cartesian pose-based control",
-    CommandModeCodes.CARTESIAN_TASKVELOCITY: "Cartesian velocity control in task space",
-    CommandModeCodes.CARTESIAN_JOINTVELOCITY: "Cartesian motion with joint-space velocity control",
-    CommandModeCodes.CARTESIAN_USER: "Custom user-defined Cartesian optimization",
+    CommandModeCodes.CARTESIAN_MANUPULABILITY: "Cartesian motion with null-space manipulability optimization",
+    CommandModeCodes.CARTESIAN_JOINTLIMITS: "Cartesian motion with null-space joint limits avoidance",
+    CommandModeCodes.CARTESIAN_CONFIGURATION: "Cartesian motion with null-space joint configuration optimization",
+    CommandModeCodes.CARTESIAN_POSE: "Cartesian motion with null-space task-pose optimization",
+    CommandModeCodes.CARTESIAN_TASKVELOCITY: "Cartesian motion with null-space task velocity control",
+    CommandModeCodes.CARTESIAN_JOINTVELOCITY: "Cartesian motion with null-space joint velocity control",
+    CommandModeCodes.CARTESIAN_TRACKPATH: "Cartesian motion with null-space track path optimization",
+    CommandModeCodes.CARTESIAN_USER: "Custom motion with user-defined null-space optimization",
     CommandModeCodes.PLANAR: "2D planar motion",
     CommandModeCodes.PLANAR_POS: "Planar motion - position only",
     CommandModeCodes.PLANAR_ORI: "Planar motion - orientation control",
@@ -452,8 +463,12 @@ class _default(_struct):
     TaskContSpace : str
         The task control space for the robot, "Robot", "World", "Object", or "Tool".
     NullSpaceTask : str
-        The task in the null space of the robot, "None", "Manipulability", "JointLimits",
-        "ConfOptimization", "PoseOptimization", "TaskVelocity" or "JointVelocity".
+        The task in the null space of the robot, "None", "Manipulability", "DirectionalManipulability",
+        "JointLimits", "ConfOptimization", "PoseOptimization", "TaskVelocity" or "JointVelocity".
+    UseInternal : bool
+        Whether to use the internal control of the robot, typically set to False.
+    AllowJointMotion : bool
+        Whether to allow joint motion for the robot regardless of selected control strategy, typically set to False.
     DampedPseudoInverseFactor : float
         Damping factor for the pseudo-inverse computation.
     RotDirShort : bool
@@ -484,8 +499,12 @@ class _default(_struct):
         The feed-forward gain for the kinematic controller (velocity).
     Kns : float
         The null-space gain for the kinematic controller.
-    Kns0 : float
+    Kns_joint_limit : float
         The null-space gain for joint limits.
+    JointLimitMargin : float
+        The margin for normalized joint limits.
+    MaxNullSpaceAcceleration : float
+        The maximum null-space acceleration for the kinematic controller.
     Wait : float
         The waiting time after robot move operations (in seconds).
     TCTimeout : float
@@ -510,8 +529,10 @@ class _default(_struct):
         The maximum task deceleration for stopping the Cartesian motion.
     TaskJerk : float
         The maximum task jerk for the Cartesian motion.
-    PathApproachVelocityFactor:
+    PathApproachVelocityFactor: float
         Velocity factor for movements to path
+    MinDirectionNorm : float
+        The minimum norm for the direction vector.
     """
 
     def __init__(self) -> None:
@@ -535,6 +556,7 @@ class _default(_struct):
         self.TaskContSpace: str = "Robot"
         self.NullSpaceTask: str = "JointLimits"
         self.UseInternal: bool = False
+        self.AllowJointMotion: bool = False
         self.DampedPseudoInverseFactor: float = 0.0
         self.RotDirShort: bool = True
         self.Traj: str = "Jerk"
@@ -550,9 +572,11 @@ class _default(_struct):
         self.Kp: float = 10  # Kinematic controller: position P gain
         self.Kff: float = 1  # Kinematic controller: velocity FF gain
         self.Kns: float = 1  # Kinematic controller: null-space gain
-        self.Kns0: float = 0.1  # Kinematic controller: null-space gain for joint limits
+        self.Kns_joint_limit: float = 10  # Kinematic controller: null-space gain for joint limits
+        self.JointLimitMargin: float = 0.1  # Margin for normalized joint limits
+        self.MaxNullSpaceAcceleration: float = 5  # Maximum null-space acceleration
         self.Wait: float = 0
-        self.TCTimeout: float = 0.5
+        self.TCTimeout: float = 0.0
         self.UpdateTime: float = 1.0
         self.TrajSampTimeFac: float = 5
         self.JointVelocity: float = 1.0
@@ -564,6 +588,7 @@ class _default(_struct):
         self.TaskDeceleration: float = 5
         self.TaskJerk: float = 10.0
         self.PathApproachVelocityFactor: float = 0.1
+        self.MinDirectionNorm: float = 0.0001  # Minimum norm for the direction vector
 
 
 class robot(rbs_object):
@@ -647,8 +672,8 @@ class robot(rbs_object):
         self._t0: float = 0  # Initial wall time
         self._tt: float = 0  # Actual robot time
         self._tt0: float = 0  # Initial robot time
-        self._robottime: float = 0  # Time from simulator
-        self._robottime0: float = 0  # Initial time from simulator
+        self._robottime: float = 0  # Time from robot or simulator
+        self._robottime0: float = 0  # Initial time from robot or simulator
         self._connected: bool = False  # Connection status
         self._last_update: float = -100  # Last update timestamp
         self._last_control_time: float = -100  # Last control time timestamp
@@ -671,6 +696,7 @@ class robot(rbs_object):
         self._joint_traj_index: int = 0  # Index for joint trajectory
         self._cartesian_traj: Poses3DType = None  # Cartesian trajectory for motion
         self._cartesian_traj_index: int = 0  # Index for Cartesian trajectory
+        self._previous_quaternion_error: Optional[np.ndarray] = None  # Continuous branch used by GoTo_TC
         self._abort_motion: bool = False  # Flag to abort current motion
         self._last_status: int = 0  # Last motion command status
 
@@ -798,7 +824,13 @@ class robot(rbs_object):
         None
         This method returns no value; it only modifies the robot's internal state.
         """
-        remaining = self._last_control_time + wait - self.simtime()
+        duration = self.simtime() - self._last_control_time
+        remaining = wait - duration
+        # self._duration = duration
+        # if hasattr(self, "_max_duration"):
+        #     self._max_duration = max(self._max_duration, duration)
+        # else:
+        #     self._max_duration = duration
         if remaining > 0:
             self._sleep(remaining)
         self._last_control_time = self.simtime()
@@ -1670,7 +1702,7 @@ class robot(rbs_object):
             if not self.Start():
                 return MotionResultCodes.NOT_READY.value
 
-            if self._control_strategy.startswith("Joint"):
+            if self._control_strategy.startswith("Joint") or self._default.AllowJointMotion:
                 self._last_status = self.JMove(self._command.q, wait=1, **kwargs)
             elif self._control_strategy.startswith("Cartesian"):
                 self._last_status = self.CMove(self._command.x, wait=1, **kwargs)
@@ -1719,10 +1751,8 @@ class robot(rbs_object):
         ValueError
             If the `state` is not "Actual" or "Commanded".
         """
-        if state is None:
-            state = self._default.State
-        if refresh is None:
-            refresh = self._default.Refresh
+        state = self._default.State if state is None else state
+        refresh = self._default.Refresh if refresh is None else refresh
         if check_option(state, "Actual"):
             if refresh:
                 self.GetState()
@@ -1754,10 +1784,8 @@ class robot(rbs_object):
         ValueError
             If the `state` is not "Actual" or "Commanded".
         """
-        if state is None:
-            state = self._default.State
-        if refresh is None:
-            refresh = self._default.Refresh
+        state = self._default.State if state is None else state
+        refresh = self._default.Refresh if refresh is None else refresh
         if check_option(state, "Actual"):
             if refresh:
                 self.GetState()
@@ -1789,10 +1817,8 @@ class robot(rbs_object):
         ValueError
             If the `state` is not "Actual" or "Commanded".
         """
-        if state is None:
-            state = self._default.State
-        if refresh is None:
-            refresh = self._default.Refresh
+        state = self._default.State if state is None else state
+        refresh = self._default.Refresh if refresh is None else refresh
         if check_option(state, "Actual"):
             if refresh:
                 self.GetState()
@@ -1830,16 +1856,11 @@ class robot(rbs_object):
         ValueError
             If the `state`, `kinematics`, or `task_space` options are invalid.
         """
-        if out is None:
-            out = self._default.TaskPoseForm
-        if state is None:
-            state = self._default.State
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if kinematics is None:
-            kinematics = self._default.Kinematics
-        if refresh is None:
-            refresh = self._default.Refresh
+        out = self._default.TaskPoseForm if out is None else out
+        state = self._default.State if state is None else state
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        kinematics = self._default.Kinematics if kinematics is None else kinematics
+        refresh = self._default.Refresh if refresh is None else refresh
 
         if refresh:
             self.GetState()
@@ -1958,16 +1979,11 @@ class robot(rbs_object):
         ValueError
             If the `out`, `task_space`, or `state` values are not supported.
         """
-        if out is None:
-            out = self._default.TaskVelForm
-        if state is None:
-            state = self._default.State
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if kinematics is None:
-            kinematics = self._default.Kinematics
-        if refresh is None:
-            refresh = self._default.Refresh
+        out = self._default.TaskVelForm if out is None else out
+        state = self._default.State if state is None else state
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        kinematics = self._default.Kinematics if kinematics is None else kinematics
+        refresh = self._default.Refresh if refresh is None else refresh
 
         if refresh:
             self.GetState()
@@ -2074,21 +2090,16 @@ class robot(rbs_object):
         User defined frame `user_frame` represents the transforation from the robot flange
 
         """
-        if out is None:
-            out = self._default.TaskFTForm
-        if source is None:
-            source = self._default.Source
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if kinematics is None:
-            kinematics = self._default.Kinematics
+        out = self._default.TaskFTForm if out is None else out
+        source = self._default.Source if source is None else source
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        kinematics = self._default.Kinematics if kinematics is None else kinematics
         if check_option(task_space, "User"):
             if user_frame is None:
                 raise ValueError("User frame must be provided when task_space is 'User'")
             else:
                 user_frame = spatial2t(user_frame)
-        if refresh is None:
-            refresh = self._default.Refresh
+        refresh = self._default.Refresh if refresh is None else refresh
 
         if refresh:
             self.GetState()
@@ -2182,7 +2193,7 @@ class robot(rbs_object):
         """
         self.ResetCurrentTarget(do_move=True, **kwargs)
 
-    def GoTo_q(self, q: JointConfigurationType, qdot: Optional[JointVelocityType] = None, trq: Optional[JointTorqueType] = None, wait: Optional[float] = None, **kwargs: Any) -> None:
+    def GoTo_q(self, q: JointConfigurationType, qdot: Optional[JointVelocityType] = None, trq: Optional[JointTorqueType] = None, wait: Optional[float] = None, *, FT: Optional[WrenchType] = None, **kwargs: Any) -> None:
         """
         Abstract method to command the robot to go to a specific joint configuration.
 
@@ -2201,18 +2212,16 @@ class robot(rbs_object):
             Desired joint torques (nj,).
         wait : float, optional
             Time to wait (in seconds) after commanding the robot to move.
+        FT : WrenchType, optional
+            Optional Cartesian wrench (6,). This abstract implementation
+            rejects non-None FT; concrete backends may implement support.
         """
+        if FT is not None:
+            raise NotImplementedError("This robot backend does not support FT in GoTo_q")
         q = vector(q, dim=self.nj)
-        if qdot is None:
-            qdot = np.zeros(self.nj)
-        else:
-            qdot = vector(qdot, dim=self.nj)
-        if trq is None:
-            trq = np.zeros(self.nj)
-        else:
-            trq = vector(trq, dim=self.nj)
-        if wait is None:
-            wait = self.tsamp
+        qdot = np.zeros(self.nj) if qdot is None else vector(qdot, dim=self.nj)
+        trq = np.zeros(self.nj) if trq is None else vector(trq, dim=self.nj)
+        wait = self.tsamp if wait is None else wait
         self._command.q = q
         self._command.qdot = qdot
         self._command.trq = trq
@@ -2228,7 +2237,7 @@ class robot(rbs_object):
         self._sleep(wait)
         raise NotImplementedError("Joint position controller not implemented!")
 
-    def GoTo_qtraj(self, q: JointConfigurationType, qdot: JointVelocityType, qddotrq: JointAccelerationType, time: TimesType) -> None:
+    def GoTo_qtraj(self, q: JointPathType, qdot: JointPathType, qddot: JointPathType, time: TimesType) -> None:
         """
         Command the robot to follow a joint trajectory.
 
@@ -2239,11 +2248,11 @@ class robot(rbs_object):
 
         Parameters
         ----------
-        q : JointConfigurationType
+        q : JointPathType
             Desired joint positions for the trajectory (n, nj), where n is the number of trajectory points.
-        qdot : JointVelocityType
+        qdot : JointPathType
             Desired joint velocities for the trajectory (n, nj), where n is the number of trajectory points.
-        qddotrq : JointAccelerationType
+        qddot : JointPathType
             Desired joint accelerations for the trajectory (n, nj), where n is the number of trajectory points.
         time : TimesType
             Time points for the trajectory (n,).
@@ -2254,6 +2263,45 @@ class robot(rbs_object):
         self._command.x = x
         self._command.v = np.zeros(6)
         raise NotImplementedError("Joint trajectory controller not implemented!")
+
+    def ApplyTrq(self,  trq: JointTorqueType, duration: Optional[float] = None, **kwargs: Any) -> int:
+        """Apply joint torques to the robot.
+
+        Parameters
+        ----------
+        trq : JointTorqueType
+            The joint torques to apply (shape: (nj,)).
+        duration : float, optional
+            Time when applying the torques, by default None.
+        **kwargs : Any
+            Additional arguments passed to internal methods.
+
+        Returns
+        -------
+        int
+            Status code of the operation (0 if successful, non-zero if failed).
+        """
+        trq = np.asarray(vector(trq, dim=self.nj), dtype=float)
+        if not np.all(np.isfinite(trq)):
+            raise ValueError("trq must contain nj finite values")
+        _dur = self.tsamp if duration is None else max(duration, self.tsamp)
+
+        self.DebugMessage(f"ApplyTrq started: {trq} for {_dur:.1f}s")
+        if not self._semaphore.acquire(blocking=False):
+            self.WarningMessage("ApplyTrq not executed due to active threads!")
+            return MotionResultCodes.ACTIVE_THREADS.value
+        if not self.Start():
+            self._semaphore.release()
+            return MotionResultCodes.NOT_READY.value
+        self._command.mode = CommandModeCodes.JOINT_TORQUE.value
+
+        t0 = self.simtime()
+        while self.simtime() - t0 < _dur:
+            self._last_status = self.GoTo_q(self.q_ref, trq=trq, **kwargs)
+
+        self.Stop()
+        self.DebugMessage("ApplyTrq finished")
+        return self._last_status
 
     def _loop_joint_traj(self, qi: JointPathType, qdoti: JointPathType, trq: JointPathType, time: TimesType, wait: float = 0, **kwargs: Any) -> int:
         """
@@ -2279,7 +2327,7 @@ class robot(rbs_object):
             Desired joint velocities for the trajectory (n, nj), where n is the number of trajectory points.
             and nj is the number of joints.
         trq : JointPathType
-            Desired joint torques (nj,).
+            Desired joint torques for the trajectory (n, nj), where n is the number of trajectory points.
         time : TimesType
             Time intervals for the trajectory (n,).
         wait : float, optional
@@ -2336,7 +2384,7 @@ class robot(rbs_object):
             else:
                 # print("End status:", self._motion_error, (self.simtime() - _t_traj), time[-1])
                 return MotionResultCodes.MOTION_SUCCESS.value
-        elif self._control_strategy.startswith("Joint"):
+        elif self._control_strategy.startswith("Joint") or self._default.AllowJointMotion:
             for ii, (qt, qdt) in enumerate(zip(qi, qdoti)):
                 self._joint_traj_index = ii
                 if self._abort_motion:
@@ -2349,6 +2397,7 @@ class robot(rbs_object):
                         self.WarningMessage("Motion aborted")
                         self.StopMotion()
                         return self._last_status
+                self._joint_traj_index = -1
                 self._last_status = self.GoTo_q(qt, qdt, trq, self.tsamp, **kwargs)
                 if self._last_status != MotionResultCodes.MOTION_SUCCESS.value:
                     self.WarningMessage("Motion aborted")
@@ -2364,12 +2413,12 @@ class robot(rbs_object):
 
             tx = self.simtime()
             while self.simtime() - tx < wait:
-                self.Update()
                 self._sleep(self.tsamp)
+                self.Update()
 
             return self._last_status
         else:
-            raise NotImplementedError("Joint trajectory controller not implemented!")
+            raise NotImplementedError("Joint position ortrajectory controller not implemented!")
 
     def JMove(
         self,
@@ -2383,7 +2432,7 @@ class robot(rbs_object):
         min_joint_dist: Optional[float] = None,
         asynchronous: Optional[bool] = None,
         **kwargs: Any,
-    ) -> Thread:
+    ) -> Union[int, Thread]:
         """
         Move the robot to a specified joint position using the requested velocity and trajectory profile.
 
@@ -2422,11 +2471,10 @@ class robot(rbs_object):
         - If `asynchronous` is set to True, the movement will be executed in a separate thread.
         - The control strategy should be set to "Joint" for this function to work.
         """
-        if not self._control_strategy.startswith("Joint"):
+        if not self._control_strategy.startswith("Joint") and not self._default.AllowJointMotion:
             self.WarningMessage("Not in joint control mode - JMove not executed")
             return MotionResultCodes.WRONG_STRATEGY.value
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             self.DebugMessage("ASYNC JMove")
             _th = Thread(target=self._JMove, args=(q,), kwargs={"t": t, "vel": vel, "vel_fac": vel_fac, "wait": wait, "traj": traj, "added_trq": added_trq, "min_joint_dist": min_joint_dist, **kwargs}, daemon=True)
@@ -2482,23 +2530,17 @@ class robot(rbs_object):
         ValueError
             If the joint positions `q` are out of range.
         """
-        if traj is None:
-            traj = self._default.Traj
-        if wait is None:
-            wait = self._default.Wait
-        if added_trq is None:
-            trq = self._default.AddedTrq
-        else:
-            trq = vector(added_trq, dim=self.nj)
-        if min_joint_dist is None:
-            min_joint_dist = self._default.MinJointDist
+        traj = self._default.Traj if traj is None else traj
+        wait = self._default.Wait if wait is None else wait
+        trq = self._default.AddedTrq if added_trq is None else vector(added_trq, dim=self.nj)
+        min_joint_dist = self._default.MinJointDist if min_joint_dist is None else min_joint_dist
 
         q = self.jointvar(q)
         if self.CheckJointLimits(q):
             raise ValueError("Joint positions out of range")
 
-        dist = np.abs(q - self._command.q)
-        if np.all(np.abs(dist) < min_joint_dist):
+        _dist = np.abs(q - self._command.q)
+        if np.all(np.abs(_dist) < min_joint_dist):
             self.DebugMessage("JMove not executed - close to target")
             return MotionResultCodes.CLOSE_TO_TARGET.value
 
@@ -2523,7 +2565,7 @@ class robot(rbs_object):
                 self.DebugMessage(f"JMove started: {q} with velocity {np.max(_vel):.1f}rd/s")
             _vel = np.clip(np.abs(_vel), 0, self.qdot_max)
             _vel = np.where(_vel < 1e-3, np.inf, _vel)
-            _tdist = max(np.max(np.abs(dist) / _vel), 10 * self.tsamp)
+            _tdist = max(np.max(np.abs(_dist) / _vel), 10 * self.tsamp)
             _time = np.arange(0.0, _tdist + self.tsamp, self.tsamp)
         else:
             _time = np.arange(0.0, t + self.tsamp, self.tsamp)
@@ -2614,7 +2656,7 @@ class robot(rbs_object):
         - This function performs a joint move by adding the displacement (`dq`) to the current joint positions and then calls `JMove` to execute the movement.
         - If `asynchronous` is set to True, the movement will be executed in a separate thread.
         """
-        if not self._control_strategy.startswith("Joint"):
+        if not self._control_strategy.startswith("Joint") and not self._default.AllowJointMotion:
             self.WarningMessage("Not in joint control mode - JMoveFor not executed")
             return MotionResultCodes.WRONG_STRATEGY.value
         dq = self.jointvar(dq)
@@ -2634,7 +2676,7 @@ class robot(rbs_object):
         wait: Optional[float] = None,
         added_trq: Optional[JointTorqueType] = None,
         asynchronous: Optional[bool] = None,
-        **kwargs: Any,
+        **kwargs: Any
     ) -> int:
         """
         Perform a linear joint-space move to the specified joint positions.
@@ -2668,7 +2710,7 @@ class robot(rbs_object):
         - This function performs a joint move using a trapezoidal trajectory (`"Trap"`) to the desired joint positions (`q`).
         - If `asynchronous` is set to True, the movement will be executed in a separate thread.
         """
-        if not self._control_strategy.startswith("Joint"):
+        if not self._control_strategy.startswith("Joint") and not self._default.AllowJointMotion:
             self.WarningMessage("Not in joint control mode - JLine not executed")
             return MotionResultCodes.WRONG_STRATEGY.value
         self.DebugMessage("JLine -> JMove")
@@ -2708,11 +2750,10 @@ class robot(rbs_object):
         If ``asynchronous`` is ``True``, the movement is executed in a new
         thread.
         """
-        if not self._control_strategy.startswith("Joint"):
+        if not self._control_strategy.startswith("Joint") and not self._default.AllowJointMotion:
             self.WarningMessage("Not in joint control mode - JPath not executed")
             return MotionResultCodes.WRONG_STRATEGY.value
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             _th = Thread(
                 target=self._JPath,
@@ -2756,14 +2797,9 @@ class robot(rbs_object):
             If time `t` is not a scalar or is negative.
             If the path shape is incompatible with expected dimensions.
         """
-        if traj is None:
-            traj = self._default.Traj
-        if wait is None:
-            wait = self._default.Wait
-        if added_trq is None:
-            trq = self._default.AddedTrq
-        else:
-            trq = vector(added_trq, dim=self.nj)
+        traj = self._default.Traj if traj is None else traj
+        wait = self._default.Wait if wait is None else wait
+        trq = self._default.AddedTrq if added_trq is None else vector(added_trq, dim=self.nj)
 
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
 
@@ -2855,11 +2891,10 @@ class robot(rbs_object):
         thread. The joint trajectory is computed from the control points stored
         in ``pathRBF``.
         """
-        if not self._control_strategy.startswith("Joint"):
+        if not self._control_strategy.startswith("Joint") and not self._default.AllowJointMotion:
             self.WarningMessage("Not in joint control mode - JRBFPath not executed")
             return MotionResultCodes.WRONG_STRATEGY.value
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             _th = Thread(
                 target=self._JRBFPath,
@@ -2909,14 +2944,9 @@ class robot(rbs_object):
             - This method is executed in a blocking manner and will not return until the motion is complete.
             - The trajectory is calculated using radial basis function (RBF) interpolation.
         """
-        if traj is None:
-            traj = self._default.Traj
-        if wait is None:
-            wait = self._default.Wait
-        if added_trq is None:
-            trq = self._default.AddedTrq
-        else:
-            trq = vector(added_trq, dim=self.nj)
+        traj = self._default.Traj if traj is None else traj
+        wait = self._default.Wait if wait is None else wait
+        trq = self._default.AddedTrq if added_trq is None else vector(added_trq, dim=self.nj)
 
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
         if not isscalar(t) or t <= 0:
@@ -3019,11 +3049,10 @@ class robot(rbs_object):
         :attr:`MotionResultCodes.JOINT_LIMITS`; a joint-velocity violation or
         non-finite sample returns :attr:`MotionResultCodes.NOT_FEASIBLE`.
         """
-        if not self._control_strategy.startswith("Joint"):
+        if not self._control_strategy.startswith("Joint") and not self._default.AllowJointMotion:
             self.WarningMessage("Not in joint control mode - JDMPPath not executed")
             return MotionResultCodes.WRONG_STRATEGY.value
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             thread = Thread(
                 target=self._JDMPPath,
@@ -3138,8 +3167,7 @@ class robot(rbs_object):
         if self.CheckJointLimits(goal):
             raise ValueError("DMP goal configuration violates joint limits")
 
-        if wait is None:
-            wait = self._default.Wait
+        wait = self._default.Wait if wait is None else wait
         if isinstance(wait, (bool, np.bool_)) or not isscalar(wait):
             raise TypeError("wait must be a scalar")
         wait = float(np.asarray(wait).item())
@@ -3241,8 +3269,8 @@ class robot(rbs_object):
 
             start_wait = self.simtime()
             while self.simtime() - start_wait < wait:
-                self.Update()
                 self._sleep(self.tsamp)
+                self.Update()
             return self._last_status
         finally:
             self._joint_traj = np.asarray(trajectory)
@@ -3266,6 +3294,7 @@ class robot(rbs_object):
             The time to wait after the movement, by default the sample time (`self.tsamp`).
         **kwargs : Any
             Additional keyword arguments passed to other methods, including `task_space`.
+            If `max_path_deviations` is provided, the bounded task controller is used.
 
         Returns
         -------
@@ -3279,42 +3308,44 @@ class robot(rbs_object):
 
         Notes
         -----
-        The method first converts the input `x`, `v`, and `FT` based on the specified task space.
-        The robot will be moved using either Cartesian control or a transformation control strategy.
+        The method first converts the input `x`, `v`, and `FT` to robot-base axes.
+        For a JointWrench controller the IK target and converted wrench are sent
+        together via ``GoTo_TC`` (or ``GoTo_TC_bounded``). For other joint
+        controllers the original Jacobian-transpose torque mapping is retained.
+        Do not transform ``FT`` again in the controller interface.
         """
         x = x2x(x)
-        if v is None:
-            v = np.zeros(6)
+        v = np.zeros(6) if v is None else vector(v, dim=6)
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
+        wait = self.tsamp if wait is None else wait
+
+        task_space = kwargs.get("task_space", self._default.TaskSpace)
+        if check_option(task_space, "World"):
+            x = self.WorldToBase(x)
+            v = self.WorldToBase(v, typ="Twist")
+            FT = self.WorldToBase(FT, typ="Wrench")
+        elif check_option(task_space, "Robot"):
+            pass
+        elif check_option(task_space, "Object"):
+            x = self.ObjectToWorld(x)
+            v = self.ObjectToWorld(v)
+            FT = self.ObjectToWorld(FT)
+            x = self.WorldToBase(x)
+            v = self.WorldToBase(v, typ="Twist")
+            FT = self.WorldToBase(FT, typ="Wrench")
         else:
-            v = vector(v, dim=6)
-        if FT is None:
-            FT = np.zeros(6)
-        else:
-            FT = vector(FT, dim=6)
-        if wait is None:
-            wait = self.tsamp
+            raise ValueError(f"Task space '{task_space}' not supported")
+
+        self._command.rx = x
+        self._command.rv = v
+
         if self._control_strategy.startswith("Cartesian"):
-            task_space = kwargs.get("task_space", "World")
-            if check_option(task_space, "World"):
-                x = self.WorldToBase(x)
-                v = self.WorldToBase(v, typ="Twist")
-                FT = self.WorldToBase(FT, typ="Wrench")
-            elif check_option(task_space, "Robot"):
-                pass
-            elif check_option(task_space, "Object"):
-                x = self.ObjectToWorld(x)
-                v = self.ObjectToWorld(v)
-                FT = self.ObjectToWorld(FT)
-                x = self.WorldToBase(x)
-                v = self.WorldToBase(v, typ="Twist")
-                FT = self.WorldToBase(FT, typ="Wrench")
-            else:
-                raise ValueError(f"Task space '{task_space}' not supported")
             self._last_status = self.GoTo_X(x, v, FT, wait, **kwargs)
         else:
-            self._command.rx = x
-            self._command.rv = v
-            self._last_status = self.GoTo_TC(x, v=v, FT=FT, **kwargs)
+            if "max_path_deviations" in kwargs:
+                self._last_status = self.GoTo_TC_bounded(x, v=v, FT=FT, **kwargs)
+            else:
+                self._last_status = self.GoTo_TC(x, v=v, FT=FT, **kwargs)
         return self._last_status
 
     def GoTo_X(self, x: Union[Pose3DType, HomogeneousMatrixType], v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, impedance: Optional[ArrayLike] = None, **kwargs: Any) -> int:
@@ -3355,13 +3386,14 @@ class robot(rbs_object):
         pos_err: Optional[float] = None,
         ori_err: Optional[float] = None,
         task_space: Optional[str] = None,
-        task_DOF: Optional[ArrayLike] = None,
+        task_dof: Optional[ArrayLike] = None,
         null_space_task: Optional[str] = None,
         task_cont_space: Optional[str] = None,
         q_opt: Optional[JointConfigurationType] = None,
         v_ns: Optional[Velocity3DType] = None,
         qdot_ns: Optional[JointConfigurationType] = None,
         x_opt: Optional[Pose3DType] = None,
+        dir: Optional[Velocity3DType] = None,
         Kp: Optional[float] = None,
         Kns: Optional[float] = None,
         state: str = "Commanded",
@@ -3375,7 +3407,8 @@ class robot(rbs_object):
         x : Union[Poses3DType, HomogeneousMatricesType]
             Target end-effector poses in Cartesian space.
         t : TimesType
-            Time vector for trajectory (n,).
+            Time vector for trajectory (n,). A one-element vector specifies
+            the duration of a move to a single target pose.
         wait : float, optional
             The time to wait after movement, by default None (using `self.tsamp`).
         traj_samp_fac : float, optional
@@ -3388,7 +3421,7 @@ class robot(rbs_object):
             Orientation error tolerance, by default None (using `self._default.OriErr`).
         task_space : str, optional
             The task space for the motion, by default None (using `self._default.TaskSpace`).
-        task_DOF : ArrayLike, optional
+        task_dof : ArrayLike, optional
             Task degrees of freedom, by default None (using `self._default.TaskDOF`).
         null_space_task : str, optional
             The null space task for optimization, by default None (using `self._default.NullSpaceTask`).
@@ -3402,6 +3435,9 @@ class robot(rbs_object):
             Joint velocity for null space, by default None (using zeros).
         x_opt : Pose3DType, optional
             Optimal end-effector pose, by default None (calculated using `self.Kinmodel(q_opt)`).
+        dir : Velocity3DType, optional
+            Direction vector for directional manipulability tasks. If omitted,
+            the current task-space error is used.
         Kp : float, optional
             Position control gain, by default None (using `self._default.Kp`).
         Kns : float, optional
@@ -3427,30 +3463,15 @@ class robot(rbs_object):
         Cartesian movement is converted to joint space via `IKin` and `IKinPath` methods.
         If Cartesian movement is not feasible, a warning message is raised.
         """
-        if wait is None:
-            wait = self._default.Wait
-        if traj_samp_fac is None:
-            traj_samp_fac = self._default.TrajSampTimeFac
-        else:
-            traj_samp_fac = int(traj_samp_fac)
-        if pos_err is None:
-            pos_err = self._default.PosErr
-        if ori_err is None:
-            ori_err = self._default.OriErr
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if task_DOF is None:
-            task_DOF = self._default.TaskDOF
-        else:
-            task_DOF = vector(task_DOF, dim=6)
-        if task_cont_space is None:
-            task_cont_space = self._default.TaskContSpace
-        if null_space_task is None:
-            null_space_task = self._default.NullSpaceTask
-        if q_opt is None:
-            q_opt = self.q_home
-        else:
-            q_opt = vector(q_opt, dim=self.nj)
+        wait = self._default.Wait if wait is None else wait
+        traj_samp_fac = self._default.TrajSampTimeFac if traj_samp_fac is None else int(traj_samp_fac)
+        pos_err = self._default.PosErr if pos_err is None else pos_err
+        ori_err = self._default.OriErr if ori_err is None else ori_err
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        task_dof = self._default.TaskDOF if task_dof is None else vector(task_dof, dim=6)
+        task_cont_space = self._default.TaskContSpace if task_cont_space is None else task_cont_space
+        null_space_task = self._default.NullSpaceTask if null_space_task is None else null_space_task
+        q_opt = self.q_home if q_opt is None else vector(q_opt, dim=self.nj)
         if x_opt is None:
             x_opt = self.Kinmodel(q_opt)[0]
             if check_option(task_space, "World"):
@@ -3462,21 +3483,18 @@ class robot(rbs_object):
                 pass
             else:
                 raise ValueError(f"Task space '{task_space}' not supported")
-        if v_ns is None:
-            v_ns = np.zeros(6)
-        if qdot_ns is None:
-            qdot_ns = np.zeros(self.nj)
+        v_ns = np.zeros(6) if v_ns is None else v_ns
+        qdot_ns = np.zeros(self.nj) if qdot_ns is None else qdot_ns
 
-        if Kp is None:
-            Kp = self._default.Kp
-        if Kns is None:
-            Kns = self._default.Kns
+        Kp = self._default.Kp if Kp is None else Kp
+        Kns = self._default.Kns if Kns is None else Kns
 
         self.DebugMessage("Cartesian motion -> joint motion transformation ...")
 
         N = len(t)
         q_init = self.GetJointPos(state=state)
         if N == 1:
+            duration = float(np.asarray(t).item())
             rx = x2x(x)
             q_path, self._last_status = self.IKin(
                 rx,
@@ -3485,21 +3503,22 @@ class robot(rbs_object):
                 pos_err=pos_err,
                 ori_err=ori_err,
                 task_space=task_space,
-                task_DOF=task_DOF,
+                task_dof=task_dof,
                 null_space_task=null_space_task,
                 task_cont_space=task_cont_space,
                 q_opt=q_opt,
                 v_ns=v_ns,
                 qdot_ns=qdot_ns,
                 x_opt=x_opt,
+                dir=dir,
                 Kp=Kp,
                 Kns=Kns,
                 save_path=True,
             )
-            _time = np.arange(0.0, t + self.tsamp, self.tsamp * traj_samp_fac)
-            _time[-1] = t
-            _s = np.linspace(0, t, q_path.shape[0])
-            _s[-1] = t
+            _time = np.arange(0.0, duration + self.tsamp, self.tsamp * traj_samp_fac)
+            _time[-1] = duration
+            _s = np.linspace(0, duration, q_path.shape[0])
+            _s[-1] = duration
             qi = interpPath(_s, q_path, _time)
         else:
             if x.ndim == 3:
@@ -3513,13 +3532,14 @@ class robot(rbs_object):
                 pos_err=pos_err,
                 ori_err=ori_err,
                 task_space=task_space,
-                task_DOF=task_DOF,
+                task_dof=task_dof,
                 null_space_task=null_space_task,
                 task_cont_space=task_cont_space,
                 q_opt=q_opt,
                 v_ns=v_ns,
                 qdot_ns=qdot_ns,
                 x_opt=x_opt,
+                dir=dir,
                 Kp=Kp,
                 Kns=Kns,
             )
@@ -3576,6 +3596,10 @@ class robot(rbs_object):
         """
         Set the user callback function for the null-space task.
 
+        The user callback function will be invoked during the execution of the null-space task,
+        allowing custom null-space behavior to be implemented. The function has to return the
+        desired null-space joint velocity.
+
         Parameters
         ----------
         fun : Callable[..., Any]
@@ -3587,70 +3611,178 @@ class robot(rbs_object):
         """
         self._user_null_space_task_callback = fun
 
+    def ResetContinuousQuaternionError(self) -> None:
+        """Reset the stored branch of the complete quaternion error.
+
+        Call this once before starting a sampled Cartesian trajectory. The
+        subsequent calls to :meth:`GoTo_TC` then select equivalent rotation
+        vectors continuously across the principal branch cut at ``pi``.
+        """
+        self._previous_quaternion_error = None
+
+    @staticmethod
+    def _continuous_rotation_error(R_error: RotationMatrixType, previous_error: Optional[Vector3DType]) -> Vector3DType:
+        """Return the equivalent rotation vector nearest the previous sample."""
+        error = qerr(r2q(R_error))
+        if previous_error is None:
+            return error
+
+        angle = np.linalg.norm(error)
+        if angle < np.finfo(float).eps:
+            return error
+
+        axis = error / angle
+        candidates = np.vstack((error, error + 2 * np.pi * axis, error - 2 * np.pi * axis))
+        distances = np.linalg.norm(candidates - previous_error, axis=1)
+        return candidates[np.argmin(distances)]
+
     def GoTo_TC(
         self,
         x: Union[Pose3DType, HomogeneousMatrixType],
         v: Optional[Velocity3DType] = None,
         FT: Optional[WrenchType] = None,
-        timeout: Optional[float] = None,
+        TC_timeout: Optional[float] = None,
         pos_err: Optional[float] = None,
         ori_err: Optional[float] = None,
         task_space: Optional[str] = None,
-        task_DOF: Optional[ArrayLike] = None,
-        null_space_task: Optional[str] = None,
         task_cont_space: str = "Robot",
+        ori_cont_sel: Optional[str] = None,
+        continuous_quaternion_error: bool = True,
+        task_dof: Optional[ArrayLike] = None,
+        null_space_task: Optional[str] = None,
         q_opt: Optional[JointConfigurationType] = None,
-        v_ns: Optional[Velocity3DType] = None,
         qdot_ns: Optional[JointConfigurationType] = None,
         x_opt: Optional[Pose3DType] = None,
+        v_ns: Optional[Velocity3DType] = None,
+        dir: Optional[Velocity3DType] = None,
         Kp: Optional[float] = None,
+        Kpp: Optional[float] = None,
+        Kpo: Optional[float] = None,
         Kff: Optional[float] = None,
         Kns: Optional[float] = None,
-        vel_fac: float = 1,
+        Kns_joint_limit: Optional[float] = None,
+        joint_limit_margin: Optional[float] = None,
+        pinv_lambda: Optional[float] = None,
+        max_ns_acc: Optional[Union[float, ArrayLike]] = None,
+        ns_vel_fac: Union[float, ArrayLike] = 1,
+        ns_qd_stop: float = np.inf,
         **kwargs: Any,
     ) -> int:
         """
         Kinematic controller for controlling robot end-effector in Cartesian space.
 
-        This function uses inverse kinematics to move the robot's end-effector to a desired
-        position while managing joint-space motion through various null-space control strategies.
+        This method uses resolved-rate inverse kinematics to calculate joint
+        commands that move the end-effector toward a desired Cartesian pose.
+        It is intended for repeated calls from a sampled motion loop; setting a
+        positive ``TC_timeout`` also allows it to run its own internal loop.
+
+        The null-space task can be used to optimize the robot configuration (e.g., manipulability,
+        joint limits, etc.) while performing the Cartesian motion.
+
+        Joint-limit avoidance is added to every active null-space task and
+        becomes effective close to a joint limit. It is disabled when
+        ``null_space_task="None"``. ``joint_limit_margin`` defines the activation
+        region and ``Kns_joint_limit`` scales the avoidance velocity.
 
         Parameters
         ----------
         x : Union[Pose3DType, HomogeneousMatrixType]
-            Target end-effector pose, expressed in the specified task space.
+            Target end-effector pose, expressed in robot base space.
         v : Velocity3DType, optional
-            End-effector velocity (6,), by default None (zero velocity).
+            Desired end-effector twist with shape ``(6,)``, expressed in
+            robot base space. The default is zero.
         FT : WrenchType, optional
-            End-effector Force/Torque (6,), by default None (zero force/torque).
-        timeout : float, optional
-            Timeout for kinematic controller (by default 0).
+            Desired end-effector wrench with shape ``(6,)`` in robot-base axes,
+            about the controller's wrench reference point (the LBR uses its own
+            configured reference point). ``GoTo_TC`` does not transform this
+            input. In JointWrench mode, it is forwarded directly to ``GoTo_q``;
+            for other joint controllers it is converted to ``J.T @ FT``.
+            The default is zero.
+        TC_timeout : float, optional
+            Maximum duration of the internal control loop. The default ``0``
+            performs one sampled update.
         pos_err : float, optional
             Position error tolerance, by default None (using `self._default.PosErr`).
         ori_err : float, optional
             Orientation error tolerance, by default None (using `self._default.OriErr`).
         task_space : str, optional
-            The task space for motion, by default None (using `self._default.TaskSpace`).
-        task_DOF : ArrayLike, optional
-            Task Degrees of Freedom, by default None (using `self._default.TaskDOF`).
-        null_space_task : str, optional
-            Null-space task for optimization, by default None (using `self._default.NullSpaceTask`).
+            Space in which secondary Cartesian references such as ``x_opt``
+            and ``v_ns`` are specified. The primary references ``x``, ``v``,
+            and ``FT`` are already expressed in robot base space.
         task_cont_space : str, optional
-            Task control space, by default "Robot".
+            Task control space ("World", "Robot", "Tool", "RefTool", or "Object"), by default "Robot".
+        ori_cont_sel : str, optional
+            Orientation-error formulation. ``None`` and ``"Quaternion"`` use
+            the quaternion error expressed in ``task_cont_space``; the
+            rotational part of ``task_dof`` then selects its controlled
+            coordinate components. ``"Pointing"`` aligns the tool axis whose
+            index is the single zero in ``task_dof[3:]``.
+        continuous_quaternion_error : bool, optional
+            If ``True`` (default), select at every sample the equivalent
+            complete quaternion rotation vector nearest the value from the
+            preceding call. This removes the ``+pi``/``-pi`` branch switch.
+            Call :meth:`ResetContinuousQuaternionError` before a new sampled
+            trajectory.
+        task_dof : ArrayLike, optional
+            Six-element task mask. Positive elements select controlled
+            directions in space defined by task_cont_space. By default, uses ``self._default.TaskDOF``.
+        null_space_task : str, optional
+            Secondary task: ``"None"``, ``"Manipulability"``, ``"DirectionalManipulability"``,
+            ``"JointLimits"``, ``"ConfOptimization"``, ``"PoseOptimization"``,
+            ``"TaskVelocity"``, ``"JointVelocity"``, ``"TrackPath"``, or
+            ``"User"``. By default, uses ``self._default.NullSpaceTask``.
         q_opt : JointConfigurationType, optional
-            Optimal joint configuration for null-space, by default None (using `self.q_home`).
-        v_ns : Velocity3DType, optional
-            Task-space velocity, by default None (zero velocity).
+            Preferred joint configuration for ``ConfOptimization``. Components
+            set to ``NaN`` are excluded from the objective. If omitted while
+            ``ConfOptimization`` is selected, the null-space task is disabled.
         qdot_ns : JointConfigurationType, optional
-            Joint velocity for null-space control, by default None (zero joint velocity).
+            Desired joint velocity for ``JointVelocity``. The default is zero.
         x_opt : Pose3DType, optional
-            Optimal end-effector pose, by default None (calculated from `self.Kinmodel(q_opt)`).
+            Preferred end-effector pose for ``PoseOptimization``, expressed in
+            ``task_space``. If omitted while ``PoseOptimization`` is selected,
+            the null-space task is disabled.
+        v_ns : Velocity3DType, optional
+            Desired task-space velocity for ``TaskVelocity``, expressed in
+            ``task_space``. The default is zero.
+        dir : Velocity3DType, optional
+            Direction vector for ``DirectionalManipulability``. If omitted,
+            the current error expressed in ``task_cont_space`` is used. If its
+            norm in the active ``task_dof`` directions is below
+            ``self._default.MinDirectionNorm``, the objective gradient is zero.
         Kp : float, optional
-            Proportional gain for position control, by default None (using `self._default.Kp`).
+            Backward-compatible alias for ``Kpp``.
+        Kpp : float, optional
+            Position feedback gain. Uses ``Kp`` when supplied, otherwise
+            ``self._default.Kp``.
+        Kpo : float, optional
+            Orientation feedback gain. Defaults to ``Kpp``.
+        Kff : float, optional
+            Task-space velocity feed-forward gain. By default, uses
+            ``self._default.Kff``.
         Kns : float, optional
-            Null-space gain, by default None (using `self._default.Kns`).
-        vel_fac : float
-            Velocity scaling factor for each joint, by default 1.
+            Secondary-task gain. By default, uses ``self._default.Kns``.
+        Kns_joint_limit : float, optional
+            Joint-limit avoidance gain. By default, uses
+            ``self._default.Kns_joint_limit``.
+        joint_limit_margin : float, optional
+            Nominal margin for joint limits, strictly between 0 and 1, by default
+            None (using `self._default.JointLimitMargin`).
+        pinv_lambda : float, optional
+            Damping factor for the pseudo-inverse of the Jacobian, by default None (using `self._default.DampedPseudoInverseFactor`).
+        max_ns_acc : float or ArrayLike, optional
+            Maximum absolute rate of change of the commanded null-space joint
+            velocity. A scalar or one value per joint is accepted. Values must
+            be finite and non-negative. By default, uses
+            ``self._default.MaxNullSpaceAcceleration``. If no secondary velocity
+            satisfies the acceleration, null-space, and remaining joint-velocity
+            constraints, zero null-space velocity is used for that sample.
+        ns_vel_fac : float or ArrayLike
+            Null-space joint-velocity scaling factor, supplied as a scalar or one value per
+            joint. Values must be finite and positive; values above one are
+            clipped to one. The default is one.
+        ns_qd_stop : float
+            Threshold for the norm of the null-space velocity below which it is considered to have
+            stopped. The default is ``np.inf`` (no stopping criterion based on null-space velocity).
         **kwargs : Any
             Additional keyword arguments for flexibility.
 
@@ -3662,122 +3794,120 @@ class robot(rbs_object):
         Raises
         ------
         ValueError
-            If the task space or null-space task is not supported.
+            If a task space or null-space task is unsupported; if
+            ``ori_cont_sel`` is unsupported or ``"Pointing"`` is used without
+            exactly one free rotational direction; if ``Kp`` and ``Kpp``
+            conflict; if ``Kpp`` or ``Kpo`` is invalid; if
+            ``joint_limit_margin`` is outside ``(0, 1)``; if ``max_ns_acc`` has
+            an invalid shape or contains non-finite or negative values; or if
+            ``vel_fac`` has an invalid shape or contains non-finite or
+            non-positive values.
 
         Notes
         -----
-        The method uses inverse kinematics to convert Cartesian motion into joint-space motion.
-        Available null-space optimization tasks include manipulability and joint-limit avoidance.
+        The primary joint velocity is scaled first to satisfy the requested
+        joint-velocity limits. The secondary velocity is then selected from the
+        current task null space subject to the remaining velocity capacity and
+        ``max_ns_acc``. If those secondary constraints are infeasible, the
+        primary motion continues with zero null-space velocity.
         """
-        if v is None:
-            rv = np.zeros(6)
-        else:
-            rv = vector(v, dim=6)
-        if FT is None:
-            FT = np.zeros(6)
-        else:
-            FT = vector(FT, dim=6)
-        if timeout is None:
-            timeout = 0.0
-        if pos_err is None:
-            pos_err = self._default.PosErr
-        if ori_err is None:
-            ori_err = self._default.OriErr
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if task_DOF is None:
-            task_DOF = self._default.TaskDOF
-        else:
-            task_DOF = vector(task_DOF, dim=6)
-        if null_space_task is None:
-            null_space_task = self._default.NullSpaceTask
-        if q_opt is None:
-            q_opt = self.q_home
-        else:
-            q_opt = vector(q_opt, dim=self.nj)
+        rv = np.zeros(6) if v is None else vector(v, dim=6)
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
+        TC_timeout = self._default.TCTimeout if TC_timeout is None else TC_timeout
+        pos_err = self._default.PosErr if pos_err is None else pos_err
+        ori_err = self._default.OriErr if ori_err is None else ori_err
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        task_dof = self._default.TaskDOF if task_dof is None else vector(task_dof, dim=6)
+        null_space_task = self._default.NullSpaceTask if null_space_task is None else null_space_task
+        if Kpp is None:
+            Kpp = self._default.Kp if Kp is None else Kp
+        elif Kp is not None and not np.isclose(Kpp, Kp):
+            raise ValueError("Kp and Kpp specify different position gains")
+        Kpo = Kpp if Kpo is None else Kpo
 
-        if x_opt is None:
-            x_opt = self.Kinmodel(q_opt)[0]
-            if check_option(task_space, "World"):
-                x_opt = self.BaseToWorld(x_opt)
-            elif check_option(task_space, "Object"):
-                x_opt = self.BaseToWorld(x_opt)
-                x_opt = self.WorldToObject(x_opt)
-            elif check_option(task_space, "Robot"):
-                pass
-            else:
-                raise ValueError(f"Task space '{task_space}' not supported")
+        if not np.isfinite(Kpp) or Kpp < 0:
+            raise ValueError("Kpp must be finite and non-negative")
+        if not np.isfinite(Kpo) or Kpo < 0:
+            raise ValueError("Kpo must be finite and non-negative")
+        Kff = self._default.Kff if Kff is None else Kff
+        Kns = self._default.Kns if Kns is None else Kns
+        Kns_joint_limit = self._default.Kns_joint_limit if Kns_joint_limit is None else Kns_joint_limit
+        pinv_lambda = self._default.DampedPseudoInverseFactor if pinv_lambda is None else pinv_lambda
+        max_ns_acc = self._default.MaxNullSpaceAcceleration if max_ns_acc is None else max_ns_acc
+        max_ns_acc = np.asarray(max_ns_acc, dtype=float)
+        if max_ns_acc.ndim == 0:
+            max_ns_acc = np.full(self.nj, max_ns_acc.item())
+        elif max_ns_acc.shape != (self.nj,):
+            raise ValueError(f"max_ns_acc must be scalar or have shape ({self.nj},)")
+        if not np.all(np.isfinite(max_ns_acc)) or np.any(max_ns_acc < 0):
+            raise ValueError("max_ns_acc must contain finite, non-negative values")
+        max_NS_velocity_step = max_ns_acc * self.tsamp
+        joint_limit_margin = self._default.JointLimitMargin if joint_limit_margin is None else joint_limit_margin
+        if not 0 < joint_limit_margin < 1:
+            raise ValueError("joint_limit_margin must be greater than 0 and less than 1")
+        if ns_qd_stop < 0:
+            raise ValueError("ns_qd_stop must be non-negative")
 
-        if v_ns is None:
-            v_ns = np.zeros(6)
-        if qdot_ns is None:
-            qdot_ns = np.zeros(self.nj)
-
-        if Kp is None:
-            Kp = self._default.Kp
-        if Kff is None:
-            Kff = self._default.Kff
-        if Kns is None:
-            Kns = self._default.Kns
-
-        if vel_fac is None:
-            vel_fac = 1
-        elif not isscalar(vel_fac):
-            vel_fac = vector(vel_fac, dim=self.nj)
-        _vel = self.qdot_max * vel_fac
+        if ns_vel_fac is None:
+            ns_vel_fac = 1
+        elif not isscalar(ns_vel_fac):
+            ns_vel_fac = vector(ns_vel_fac, dim=self.nj)
+        ns_vel_fac = np.asarray(ns_vel_fac, dtype=float)
+        if not np.all(np.isfinite(ns_vel_fac)) or np.any(ns_vel_fac <= 0):
+            raise ValueError("vel_fac must contain finite, positive values")
+        ns_vel_fac = np.clip(ns_vel_fac, 0, 1)
+        _vel = self.qdot_max * ns_vel_fac
 
         tx = self.simtime()
-        rx = x2x(x)
-        Sind = np.where(np.asarray(task_DOF) > 0)[0]
-        uNS = np.zeros(self.nj)
+        rx_robot = x2x(x)
+        rv_robot = rv.copy()
+        FT_robot = FT.copy()
 
-        if check_option(task_space, "World"):
-            rx = self.WorldToBase(rx)
-            rv = self.WorldToBase(rv, typ="Twist")
-            FT = self.WorldToBase(FT, typ="Wrench")
-        elif check_option(task_space, "Robot"):
-            pass
-        elif check_option(task_space, "Object"):
-            rx = self.ObjectToWorld(rx)
-            rv = self.ObjectToWorld(rv)
-            FT = self.ObjectToWorld(FT)
-            rx = self.WorldToBase(rx)
-            rv = self.WorldToBase(rv, typ="Twist")
-            FT = self.WorldToBase(FT, typ="Wrench")
-        else:
+        if not (check_option(task_space, "World") or check_option(task_space, "Robot") or check_option(task_space, "Object")):
             raise ValueError(f"Task space '{task_space}' not supported")
-        self._command.FT = FT
 
+        def task_to_base(value: np.ndarray, typ: Optional[str] = None) -> np.ndarray:
+            if check_option(task_space, "Robot"):
+                return value.copy()
+            if check_option(task_space, "World"):
+                return self.WorldToBase(value, typ=typ)
+            if check_option(task_space, "Object"):
+                return self.WorldToBase(self.ObjectToWorld(value, typ=typ), typ=typ)
+            raise ValueError(f"Task space '{task_space}' not supported")
+        
         imode = self._command.mode
         if check_option(null_space_task, "None"):
             self._command.mode = CommandModeCodes.CARTESIAN_NONE.value
         elif check_option(null_space_task, "Manipulability"):
             self._command.mode = CommandModeCodes.CARTESIAN_MANUPULABILITY.value
+        elif check_option(null_space_task, "DirectionalManipulability"):
+            self._command.mode = CommandModeCodes.CARTESIAN_DIRECTIONAL_MANUPULABILITY.value
+            dir = None if dir is None else vector(dir, dim=6)
         elif check_option(null_space_task, "JointLimits"):
             self._command.mode = CommandModeCodes.CARTESIAN_JOINTLIMITS.value
-            q_opt = (self.q_max + self.q_min) / 2
+            q_opt = (self.q_max + self.q_min) / 2  # Optimal joint configuration is the middle of the joint limits
         elif check_option(null_space_task, "ConfOptimization"):
-            self._command.mode = CommandModeCodes.CARTESIAN_CONFIGURATION.value
-            q_opt = vector(q_opt, dim=self.nj)
+            if q_opt is None:
+                null_space_task = "None"
+                self._command.mode = CommandModeCodes.CARTESIAN_NONE.value
+            else:
+                self._command.mode = CommandModeCodes.CARTESIAN_CONFIGURATION.value
+                q_opt = vector(q_opt, dim=self.nj)
         elif check_option(null_space_task, "PoseOptimization"):
-            self._command.mode = CommandModeCodes.CARTESIAN_POSE.value
-            x_opt = x2x(x_opt)
-            if check_option(task_space, "World"):
-                x_opt = self.WorldToBase(x_opt)
-            elif check_option(task_space, "Object"):
-                x_opt = self.ObjectToWorld(x_opt)
-                x_opt = self.WorldToBase(x_opt)
+            if x_opt is None:
+                null_space_task = "None"
+                self._command.mode = CommandModeCodes.CARTESIAN_NONE.value
+            else:
+                self._command.mode = CommandModeCodes.CARTESIAN_POSE.value
+                x_opt = x2x(x_opt)
         elif check_option(null_space_task, "TaskVelocity"):
             self._command.mode = CommandModeCodes.CARTESIAN_TASKVELOCITY.value
-            rv = vector(v_ns, dim=6)
-            if check_option(task_space, "World"):
-                rv = self.WorldToBase(rv, typ="Twist")
-            elif check_option(task_space, "Object"):
-                rv = self.ObjectToWorld(rv)
-                rv = self.WorldToBase(rv, typ="Twist")
+            v_ns = np.zeros(6) if v_ns is None else vector(v_ns, dim=6)
         elif check_option(null_space_task, "JointVelocity"):
             self._command.mode = CommandModeCodes.CARTESIAN_JOINTVELOCITY.value
-            rqdn = vector(qdot_ns, dim=self.nj)
+            qdot_ns = np.zeros(self.nj) if qdot_ns is None else vector(qdot_ns, dim=self.nj)
+        elif check_option(null_space_task, "TrackPath"):
+            self._command.mode = CommandModeCodes.CARTESIAN_TRACKPATH.value
         elif check_option(null_space_task, "User"):
             if self._user_null_space_task_callback is not None:
                 self._command.mode = CommandModeCodes.CARTESIAN_USER.value
@@ -3787,80 +3917,237 @@ class robot(rbs_object):
         else:
             raise ValueError(f"Null-space task '{null_space_task}' not supported")
 
-        rp = copy.deepcopy(rx[:3])
-        rR = copy.deepcopy(q2r(rx[3:]))
-        self._command.x = rx
-        self._command.v = rv
+        # self._command.x = rx_robot
+        # self._command.v = rv_robot
+        _bounded_control = kwargs.pop("bounded_control", None)
+
+        if not (
+            check_option(task_cont_space, "World")
+            or check_option(task_cont_space, "Robot")
+            or check_option(task_cont_space, "Tool")
+            or check_option(task_cont_space, "RefTool")
+            or check_option(task_cont_space, "Object")
+        ):
+            raise ValueError(f"Task control space '{task_cont_space}' not supported")
+
+        Sind = np.where(np.asarray(task_dof) > 0)[0]
+        redundant_rotation_directions = np.where(np.asarray(task_dof[3:]) == 0)[0]
+        if ori_cont_sel is None or (isinstance(ori_cont_sel, str) and check_option(ori_cont_sel, "Quaternion")):
+            ori_cont_sel = "Quaternion"
+        elif isinstance(ori_cont_sel, str) and check_option(ori_cont_sel, "Pointing"):
+            if len(redundant_rotation_directions) != 1:
+                raise ValueError("Pointing control requires exactly one zero in task_dof[3:]")
+            ori_cont_sel = "Pointing"
+        else:
+            raise ValueError("ori_cont_sel must be None, 'Quaternion', or 'Pointing'")
+        if ori_cont_sel != "Quaternion" or not continuous_quaternion_error:
+            self.ResetContinuousQuaternionError()
+        self._command.FT = FT_robot.copy()
+        uNS_previous = np.zeros(self.nj) if self._command.uNS is None else np.asarray(self._command.uNS, dtype=float).copy()
 
         while True:
+            rp = rx_robot[:3]
+            rR = q2r(rx_robot[3:])
+
             qq = self._command.q
             p, R, J = self.Kinmodel(qq, out="pR")
-            ep = rp - p
-            eR = qerr(r2q(rR @ R.T))
-            ee = np.hstack((ep, eR))
+            # Check if control strategy supports the Cartesian wrench directly with joint commands.
+            # Otherwise, retain the existing Jacobian-transpose wrench-to-torque mapping.
+            wrench_joint_command = bool(getattr(self, "_supports_wrench_joint_command", False)) or bool(getattr(getattr(self, "controller", None), "_supports_wrench_joint_command", False))
+            trq = None if wrench_joint_command else J.T @ FT_robot
 
             if check_option(task_cont_space, "World"):
-                RC = np.block([[self.TBase[:3, :3] if i == j else np.zeros((3, 3)) for j in range(2)] for i in range(2)]).T
-            elif check_option(task_cont_space, "Robot"):
-                RC = np.eye(6)
+                R_task = self.TBase[:3, :3]
             elif check_option(task_cont_space, "Tool"):
-                RC = np.block([[R if i == j else np.zeros((3, 3)) for j in range(2)] for i in range(2)]).T
+                R_task = R.T
+            elif check_option(task_cont_space, "RefTool"):
+                R_task = rR.T
             elif check_option(task_cont_space, "Object"):
-                RC = np.block([[self.TObject[:3, :3] if i == j else np.zeros((3, 3)) for j in range(2)] for i in range(2)]).T
+                R_task = self.TObject[:3, :3].T @ self.TBase[:3, :3]
             else:
-                raise ValueError(f"Task space '{task_cont_space}' not supported")
+                R_task = np.eye(3)
+            RC_task = np.kron(np.eye(2), R_task)
 
-            ee = RC @ ee
-            J = RC @ J
-            rv = RC @ rv
-            ux = Kff * rv + Kp * ee
-            trq = J.T @ FT
-            self._command.ux = ux
-            ux = ux[Sind]
-            JJ = J[Sind, :]
-            if self._default.DampedPseudoInverseFactor > 0:
-                Jp = damped_pinv(JJ, self._default.DampedPseudoInverseFactor)
-            else:
-                Jp = np.linalg.pinv(JJ)
+            # Transform to the task control space
+            rR_t = R_task @ rR
+            R_t = R_task @ R
+            rv_t = RC_task @ rv_robot
+            J_t = RC_task @ J
+
+            # Extract the relevant rows of the task Jacobian and compute its pseudoinverse and null space projector.
+            JJ = J_t[Sind, :]
+            Jp = damped_pinv(JJ, pinv_lambda) if pinv_lambda > 0 else np.linalg.pinv(JJ)
             NS = np.eye(self.nj) - Jp @ JJ
+
+            # Position feedback uses Kpp.
+            ep = rp - p
+            ep_t = R_task @ ep
+
+            # Orientation feedback uses Kpo. Quaternion error components are
+            # expressed in task_cont_space, just like the rotational Jacobian
+            # rows selected by task_dof. Pointing control has different
+            # semantics: it aligns a selected tool axis and leaves rotation
+            # about that axis free.
+            if ori_cont_sel == "Pointing":
+                free_axis = redundant_rotation_directions[0]
+                eo_t = err4v(R_t[:, free_axis], rR_t[:, free_axis])
+            else:
+                if continuous_quaternion_error:
+                    eo_robot = self._continuous_rotation_error(rR @ R.T, self._previous_quaternion_error)
+                    self._previous_quaternion_error = eo_robot.copy()
+                    eo_t = R_task @ eo_robot
+                else:
+                    eo_t = qerr(r2q(rR_t @ R_t.T))
+
+            ee = np.hstack((ep_t, eo_t))
+
+            # Task space control law
+            if _bounded_control is None:
+                ux = Kff * rv_t + np.hstack((Kpp * ep_t, Kpo * eo_t))
+            else:
+                # Do not correct errors inside the admissible region.
+                ee_dz = np.where(ee > _bounded_control["error_upper"], ee - _bounded_control["error_upper"], np.where(ee < _bounded_control["error_lower"], ee - _bounded_control["error_lower"], 0.0))
+                ux = Kff * rv_t + np.hstack(
+                    (
+                        (Kpp - _bounded_control["Kpb"][:3]) * ee_dz[:3],
+                        (Kpo - _bounded_control["Kpb"][3:]) * ee_dz[3:],
+                    )
+                )
+
+            # Null-space control for secondary objectives
+            # Avoiding joint limits is always part of the null space velocity (use Kns0 to scale the effect)
+            normalized_q = (qq - (self.q_max + self.q_min) / 2) * 2 / (self.q_max - self.q_min)
+            qdn_limit = -Kns_joint_limit * u_shaped_gain(normalized_q, margin=joint_limit_margin) * np.sign(normalized_q)
 
             if check_option(null_space_task, "None"):
                 qdn = np.zeros(self.nj)
+                qdn_limit = np.zeros(self.nj)
+                uNS_previous = np.zeros(self.nj)
             elif check_option(null_space_task, "Manipulability"):
-                fun = lambda q: self.Manipulability(q, task_space=task_space, task_DOF=task_DOF)
-                qdotn = grad(fun, qq)
+                objective = lambda q: self.Manipulability(q, task_space=task_cont_space, task_dof=task_dof)
+                qdn = Kns * grad(objective, qq)
+            elif check_option(null_space_task, "DirectionalManipulability"):
+                direction = ee if dir is None else dir
+                if np.linalg.norm(direction[Sind]) < self._default.MinDirectionNorm:
+                    qdotn = np.zeros(self.nj)
+                else:
+                    objective = lambda q: self.DirectionalManipulability(q, dir=direction, task_space=task_cont_space, task_dof=task_dof)
+                    qdotn = grad(objective, qq)
                 qdn = Kns * qdotn
             elif check_option(null_space_task, "JointLimits"):
                 qdn = Kns * (q_opt - qq)
             elif check_option(null_space_task, "ConfOptimization"):
-                qdn = Kns * (q_opt - qq)
-            elif check_option(null_space_task, "PoseOptimization"):
-                een = xerr(x_opt, map_pose(p=p, R=R))
-                qdn = Kns * np.linalg.pinv(J) @ een
-            elif check_option(null_space_task, "TrackPath"):
-                qdn = Kns * np.linalg.pinv(J) @ ee
+                qdn = np.zeros(self.nj)
+                valid_q_opt = ~np.isnan(q_opt)
+                qdn[valid_q_opt] = Kns * (q_opt[valid_q_opt] - qq[valid_q_opt])
             elif check_option(null_space_task, "TaskVelocity"):
-                qdn = np.linalg.pinv(J) @ rv
+                qdn = np.linalg.pinv(J_t) @ RC_task @ task_to_base(v_ns, typ="Twist")
             elif check_option(null_space_task, "JointVelocity"):
-                qdn = rqdn
+                qdn = qdot_ns
+            elif check_option(null_space_task, "PoseOptimization"):
+                een = xerr(task_to_base(x_opt), map_pose(p=p, R=R))
+                qdn = Kns * np.linalg.pinv(J_t) @ RC_task @ een
+            elif check_option(null_space_task, "TrackPath"):
+                qdn = Kns * np.linalg.pinv(J_t) @ ee
             elif check_option(null_space_task, "User"):
-                qdn = self._user_null_space_task_callback(self, **kwargs)
+                qdn = self._user_null_space_task_callback(self)
 
-            uq = Jp @ ux
-            _fac = np.max(np.abs(uq) / _vel)
-            if _fac > 1:
-                uq = uq / _fac
-            uNS = NS @ qdn
-            if any(abs(_vel - uq) < 1e-3) or any(abs(-_vel - uq) < 1e-3):
-                uNS = uNS * 0
-            else:
-                _fac = max(1, np.max(uNS / (_vel - uq)), np.max(uNS / (-_vel - uq)))
-                if _fac > 1:
-                    uNS = uNS / _fac
+            if _bounded_control is not None:
+                # Use the null space of the reduced task to create bounded task-space motion,
+                # then map it through the primary task controller.
+                # This ensures that the bounded task-space motion respects the
+                # null space of the reduced task while still contributing to the
+                # overall control input.
+                JA = J_t[_bounded_control["reduced_indices"], :]
+                JAp = damped_pinv(JA, pinv_lambda) if pinv_lambda > 0 else np.linalg.pinv(JA)
+                NSA = np.eye(self.nj) - JAp @ JA
+                ux_A = J_t @ NSA @ (qdn + qdn_limit)
+                ux += np.clip(
+                    ux_A,
+                    _bounded_control["velocity_lower"],
+                    _bounded_control["velocity_upper"],
+                )
+
+            self._command.ux = ux
+            uq = Jp @ ux[Sind]
+            abs_uq = np.abs(uq)
+            uq_scale = np.min(np.divide(_vel, abs_uq, out=np.full(self.nj, np.inf), where=abs_uq > 0))
+            uq *= min(1.0, uq_scale)
+
+            uNS_target = NS @ (qdn + qdn_limit)
+
+            # Find a secondary velocity that simultaneously lies in the
+            # current null space, fits the capacity left by the primary task,
+            # and differs from the actual previous command by no more than the
+            # permitted acceleration step.
+            velocity_lower = -_vel - uq
+            velocity_upper = _vel - uq
+            acceleration_lower = uNS_previous - max_NS_velocity_step
+            acceleration_upper = uNS_previous + max_NS_velocity_step
+            feasible_lower = np.maximum(velocity_lower, acceleration_lower)
+            feasible_upper = np.minimum(velocity_upper, acceleration_upper)
+
+            uNS = np.zeros(self.nj)
+            if np.all(feasible_lower <= feasible_upper):
+                null_projector = np.eye(self.nj) - np.linalg.pinv(JJ) @ JJ
+                candidate = np.clip(uNS_target, feasible_lower, feasible_upper)
+                null_tolerance = 1e-9
+
+                def null_residual_is_small(velocity: JointVelocityType) -> bool:
+                    if JJ.shape[0] == 0:
+                        return True
+                    residual = np.linalg.norm(JJ @ velocity, ord=np.inf)
+                    scale = max(
+                        1.0,
+                        np.linalg.norm(JJ, ord=np.inf) * np.linalg.norm(velocity, ord=np.inf),
+                    )
+                    return bool(residual <= null_tolerance * scale)
+
+                if null_residual_is_small(candidate):
+                    uNS = candidate
+                else:
+                    # Locate any point in the intersection.  Variables with
+                    # equal bounds are removed because lsq_linear requires
+                    # strictly separated bounds.
+                    fixed = np.isclose(feasible_lower, feasible_upper, rtol=0.0, atol=1e-12)
+                    free = ~fixed
+                    feasible_velocity = np.zeros(self.nj)
+                    feasible_velocity[fixed] = (feasible_lower[fixed] + feasible_upper[fixed]) / 2
+
+                    if np.any(free):
+                        rhs = -JJ[:, fixed] @ feasible_velocity[fixed]
+                        feasibility_result = lsq_linear(
+                            JJ[:, free],
+                            rhs,
+                            bounds=(feasible_lower[free], feasible_upper[free]),
+                            method="bvls",
+                            tol=1e-12,
+                            max_iter=100,
+                        )
+                        feasible_velocity[free] = feasibility_result.x
+
+                    if null_residual_is_small(feasible_velocity):
+                        # Move from the feasible point toward the requested
+                        # velocity along the current null space.  A single
+                        # scale factor preserves null-space membership.
+                        direction = null_projector @ (uNS_target - feasible_velocity)
+                        abs_direction = np.abs(direction)
+                        direction_capacity = np.where(
+                            direction >= 0,
+                            feasible_upper - feasible_velocity,
+                            feasible_velocity - feasible_lower,
+                        )
+                        step_scale = np.min(
+                            np.divide(
+                                direction_capacity,
+                                abs_direction,
+                                out=np.full(self.nj, np.inf),
+                                where=abs_direction > 0,
+                            )
+                        )
+                        uNS = feasible_velocity + min(1.0, max(0.0, step_scale)) * direction
+
             u = uq + uNS
-            self._command.uq = uq
-            self._command.uNS = uNS
-            u = np.clip(u, -self.qdot_max, self.qdot_max)
             rq = qq + u * self.tsamp
             if self.CheckJointLimits(rq):
                 self._command.mode = imode
@@ -3869,12 +4156,311 @@ class robot(rbs_object):
                 self.WarningMessage(f"Joint limits reached: {self.q}")
                 return MotionResultCodes.JOINT_LIMITS.value
 
-            self._last_status = self.GoTo_q(rq, u, trq, self.tsamp, **kwargs)
-            epn = np.linalg.norm(ep[Sind[Sind < 3]])
-            eRn = np.linalg.norm(eR[Sind[Sind >= 3] - 3])
-            if self.simtime() - tx > timeout or (epn < pos_err and eRn < ori_err):
+            self._command.uq = uq
+            self._command.uNS = uNS
+            uNS_previous = uNS.copy()
+            x, _ = self.Kinmodel(rq)
+            self._command.x = x
+            self._command.v = J @ u
+            if wrench_joint_command:
+                self._last_status = self.GoTo_q(rq, u, None, self.tsamp, FT=FT_robot, **kwargs)
+            else:
+                self._last_status = self.GoTo_q(rq, u, trq, self.tsamp, **kwargs)
+
+            # if mask.size > 0:
+            #     _err = xerr(self._command.x, self.actual.x)
+            #     if np.any(_err > 1e-3):
+            #         self._command.x[mask] -= _err[mask]
+            epn = np.linalg.norm(ee[Sind[Sind < 3]])
+            eRn = np.linalg.norm(ee[Sind[Sind >= 3]])
+            if self.simtime() - tx > TC_timeout or (epn < pos_err and eRn < ori_err and np.linalg.norm(uNS_target) < ns_qd_stop):
                 self._command.mode = imode
                 return self._last_status
+
+    def parse_path_deviations(self, max_path_deviations: Optional[Union[float, ArrayLike]]) -> Tuple[np.ndarray, np.ndarray]:
+        """Normalize path-deviation bounds and identify bounded task directions.
+
+        Parameters
+        ----------
+        max_path_deviations : float or ArrayLike
+            Admissible task-space deviations. A non-negative scalar applies to
+            all six directions. Shape ``(2,)`` specifies position and
+            orientation magnitudes, shape ``(6,)`` specifies individual
+            symmetric bounds, and shape ``(2, 6)`` explicitly specifies lower
+            and upper bounds.
+
+        Returns
+        -------
+        max_path_deviations : numpy.ndarray
+            Normalized lower and upper deviation bounds with shape ``(2, 6)``.
+        bounded_task_dof : numpy.ndarray
+            Six-element integer mask whose nonzero entries identify task
+            directions with a nonzero admissible deviation.
+
+        Raises
+        ------
+        ValueError
+            If ``max_path_deviations`` is omitted, has an unsupported shape,
+            contains negative compact-form magnitudes, or contains a lower
+            bound greater than its corresponding upper bound.
+        """
+        if max_path_deviations is None:
+            raise ValueError("max_path_deviations must be specified")
+
+        max_path_deviations = np.asarray(max_path_deviations, dtype=float)
+        deviation_upper = None
+        if max_path_deviations.ndim == 0:
+            deviation_upper = np.full(6, max_path_deviations.item())
+        elif max_path_deviations.shape == (2,):
+            deviation_upper = np.repeat(max_path_deviations, 3)
+        elif max_path_deviations.shape == (6,):
+            deviation_upper = max_path_deviations
+        if deviation_upper is not None:
+            if not np.all(deviation_upper >= 0):
+                raise ValueError("max_path_deviations must be non-negative")
+            max_path_deviations = np.vstack((-deviation_upper, deviation_upper))
+        if max_path_deviations.shape != (2, 6):
+            raise ValueError("max_path_deviations must be scalar or have shape (2,), (6,), or (2, 6)")
+        if np.any(max_path_deviations[0] > max_path_deviations[1]):
+            raise ValueError("max_path_deviations lower values must not exceed upper values")
+
+        bounded_task_dof = np.logical_or(max_path_deviations[0] < 0, max_path_deviations[1] > 0).astype(int)
+        return max_path_deviations, bounded_task_dof
+
+    def GoTo_TC_bounded(
+        self,
+        x: Union[Pose3DType, HomogeneousMatrixType],
+        v: Optional[Velocity3DType] = None,
+        FT: Optional[WrenchType] = None,
+        TC_timeout: Optional[float] = None,
+        pos_err: Optional[float] = None,
+        ori_err: Optional[float] = None,
+        task_space: Optional[str] = None,
+        task_dof: Optional[ArrayLike] = None,
+        null_space_task: Optional[str] = None,
+        task_cont_space: str = "Robot",
+        ori_cont_sel: Optional[str] = None,
+        q_opt: Optional[JointConfigurationType] = None,
+        v_ns: Optional[Velocity3DType] = None,
+        qdot_ns: Optional[JointVelocityType] = None,
+        x_opt: Optional[Pose3DType] = None,
+        Kp: Optional[float] = None,
+        Kpp: Optional[float] = None,
+        Kpo: Optional[float] = None,
+        Kff: Optional[float] = None,
+        Kns: Optional[float] = None,
+        ns_vel_fac: Union[float, ArrayLike] = 1,
+        ns_qd_stop: float = np.inf,
+        max_path_deviations: Optional[Union[float, ArrayLike]] = None,
+        max_bounded_task_vel: Optional[Union[float, ArrayLike]] = None,
+        Kp_bounded: Union[float, ArrayLike] = 0,
+        **kwargs: Any,
+    ) -> int:
+        """Move in Cartesian space with bounded functional redundancy.
+
+        Parameters
+        ----------
+        x : Pose3DType or HomogeneousMatrixType
+            Desired end-effector pose expressed in robot base space.
+        v : Velocity3DType, optional
+            Desired Cartesian velocity in coordinate order
+            ``[vx, vy, vz, wx, wy, wz]``, expressed in robot base space.
+        FT : WrenchType, optional
+            Desired Cartesian wrench in robot-base axes. Delegated to
+            ``GoTo_TC`` without modification; JointWrench sends it directly
+            with the IK joint target instead of computing ``J.T @ FT``.
+        TC_timeout : float, optional
+            Maximum controller execution time. The default is ``0``.
+        pos_err : float, optional
+            Position-error tolerance. Uses ``self._default.PosErr`` when
+            omitted.
+        ori_err : float, optional
+            Orientation-error tolerance. Uses ``self._default.OriErr`` when
+            omitted.
+        task_space : str, optional
+            Space in which secondary Cartesian references such as ``x_opt``
+            and ``v_ns`` are specified. Uses ``self._default.TaskSpace`` when
+            omitted.
+        task_dof : ArrayLike, optional
+            Six-element primary-task mask in coordinate order
+            ``[x, y, z, rx, ry, rz]``. Uses ``self._default.TaskDOF`` when
+            omitted.
+        null_space_task : str, optional
+            Secondary task used to calculate ``qdn``. Uses
+            ``self._default.NullSpaceTask`` when omitted.
+        task_cont_space : str, optional
+            Coordinate frame used by the task controller, by default
+            ``"Robot"``.
+        ori_cont_sel : str, optional
+            Orientation control selection. Can be ``"Quaternion"`` or ``"Pointing"``. Uses ``self._default.OriContSel`` when omitted.
+        q_opt : JointConfigurationType, optional
+            Preferred joint configuration for applicable null-space tasks.
+        v_ns : Velocity3DType, optional
+            Desired null-space task velocity.
+        qdot_ns : JointVelocityType, optional
+            Desired null-space joint velocity.
+        x_opt : Pose3DType, optional
+            Preferred Cartesian pose for pose optimization.
+        Kp : float, optional
+            Backward-compatible alias for ``Kpp``.
+        Kpp : float, optional
+            Position feedback gain. Uses ``Kp`` when supplied, otherwise
+            ``self._default.Kp``.
+        Kpo : float, optional
+            Orientation feedback gain. Defaults to ``Kpp``.
+        Kff : float, optional
+            Cartesian velocity feed-forward gain. Uses ``self._default.Kff``
+            when omitted.
+        Kns : float, optional
+            Null-space gain. Uses ``self._default.Kns`` when omitted.
+        ns_vel_fac : float or ArrayLike, optional
+            Joint-velocity scaling factor, as a scalar or one value per joint.
+        ns_qd_stop : float, optional
+            Threshold for the norm of the null-space velocity below which it is considered to have
+            stopped. The default is ``np.inf`` (no stopping criterion based on null-space velocity).
+        max_path_deviations : float or ArrayLike
+            Admissible task-space deviations. A non-negative scalar applies to
+            all directions; shape ``(2,)`` specifies position and orientation
+            magnitudes; shape ``(6,)`` specifies individual symmetric bounds;
+            and shape ``(2, 6)`` explicitly specifies lower and upper bounds.
+        max_bounded_task_vel : float or ArrayLike, optional
+            Velocity limits generated through bounded self-motion. It accepts
+            the same compact shapes as ``max_path_deviations``; for shape
+            ``(2,)``, the values apply to linear and angular velocities. Uses
+            ``self.v_max`` when omitted.
+        Kp_bounded : float or ArrayLike
+            Bounded-task gain. A scalar, a shape ``(2,)`` position/orientation
+            gain, or a shape ``(6,)`` gain is accepted. In every active task
+            direction it must be smaller than the corresponding ``Kpp`` or
+            ``Kpo`` gain. The default value is ``0``.
+        **kwargs : Any
+            Additional arguments forwarded to :meth:`GoTo_TC` and
+            :meth:`GoTo_q`.
+
+        Returns
+        -------
+        int
+            Motion result code from :class:`MotionResultCodes`.
+
+        Raises
+        ------
+        ValueError
+            If required bounded-task parameters are missing, masks or bounds
+            have invalid shapes or values, if ``Kp`` and ``Kpp`` conflict, or
+            if ``Kp_bounded`` is not smaller than the corresponding ``Kpp`` or
+            ``Kpo`` gain in every active task direction.
+
+        Notes
+        -----
+        The controller implements the bounded functional-redundancy law from
+        Zlajpah and Petric (RAAD 2019). The calculation of the secondary joint
+        velocity ``qdn`` is unchanged from :meth:`GoTo_TC`.
+        """
+        max_path_deviations, bounded_task_dof = self.parse_path_deviations(max_path_deviations)
+
+        max_bounded_task_vel = self.v_max if max_bounded_task_vel is None else np.array(max_bounded_task_vel)
+        velocity_upper = None
+        if max_bounded_task_vel.ndim == 0:
+            velocity_upper = np.full(6, max_bounded_task_vel.item())
+        elif max_bounded_task_vel.shape == (2,):
+            velocity_upper = np.repeat(max_bounded_task_vel, 3)
+        elif max_bounded_task_vel.shape == (6,):
+            velocity_upper = max_bounded_task_vel
+        if velocity_upper is not None:
+            if not np.all(velocity_upper >= 0):
+                raise ValueError("max_bounded_task_vel must be non-negative")
+            max_bounded_task_vel = np.vstack((-velocity_upper, velocity_upper))
+        if max_bounded_task_vel.shape != (2, 6):
+            raise ValueError("max_bounded_task_vel must be scalar or have shape (2,), (6,), or (2, 6)")
+        max_bounded_task_vel = np.asarray(max_bounded_task_vel, dtype=float)
+        if np.any(max_bounded_task_vel[0] > max_bounded_task_vel[1]):
+            raise ValueError("max_bounded_task_vel lower values must not exceed upper values")
+
+        primary_DOF = self._default.TaskDOF if task_dof is None else np.asarray(task_dof, dtype=int)
+        if primary_DOF.shape != (6,):
+            raise ValueError("task_dof must have shape (6,)")
+        primary_DOF = np.asarray(primary_DOF, dtype=float)
+
+        bounded_DOF = np.asarray(bounded_task_dof, dtype=float)
+        if bounded_DOF.shape != (6,):
+            raise ValueError("bounded_task_dof must have shape (6,)")
+
+        primary_mask = primary_DOF > 0
+        bounded_mask = bounded_DOF > 0
+        if np.any(bounded_mask & ~primary_mask):
+            raise ValueError("bounded_task_dof must be a subset of task_dof")
+        if not np.any(bounded_mask):
+            raise ValueError("bounded_task_dof must select at least one direction")
+
+        Kp_bounded_vector = np.asarray(Kp_bounded, dtype=float)
+        if Kp_bounded_vector.ndim == 0:
+            Kp_bounded_vector = np.full(6, Kp_bounded_vector.item())
+        elif Kp_bounded_vector.shape == (2,):
+            Kp_bounded_vector = np.repeat(Kp_bounded_vector, 3)
+        elif Kp_bounded_vector.shape != (6,):
+            raise ValueError("Kp_bounded must be scalar or have shape (2,) or (6,)")
+
+        if Kpp is None:
+            Kpp = self._default.Kp if Kp is None else Kp
+        elif Kp is not None and not np.isclose(Kpp, Kp):
+            raise ValueError("Kp and Kpp specify different position gains")
+        Kpo = Kpp if Kpo is None else Kpo
+
+        if not np.isfinite(Kpp) or Kpp < 0:
+            raise ValueError("Kpp must be finite and non-negative")
+        if not np.isfinite(Kpo) or Kpo < 0:
+            raise ValueError("Kpo must be finite and non-negative")
+        feedback_gain = np.hstack((np.full(3, Kpp), np.full(3, Kpo)))
+
+        if np.any(Kp_bounded_vector < 0):
+            raise ValueError("Kp_bounded must be non-negative")
+        if np.any(primary_mask & (Kp_bounded_vector >= feedback_gain)):
+            raise ValueError("Kp_bounded must be smaller than the corresponding Kpp or Kpo gain in every active task direction")
+        if np.any(bounded_mask & (feedback_gain <= 0)):
+            raise ValueError("bounded task directions must have a positive effective feedback gain")
+
+        # Strict task directions retain the ordinary zero-width dead zone; limits for non-primary directions are immaterial.
+        error_lower = np.zeros(6)
+        error_upper = np.zeros(6)
+        error_lower[bounded_mask] = max_path_deviations[0, bounded_mask] - max_bounded_task_vel[0, bounded_mask] / feedback_gain[bounded_mask]
+        error_upper[bounded_mask] = max_path_deviations[1, bounded_mask] - max_bounded_task_vel[1, bounded_mask] / feedback_gain[bounded_mask]
+        error_lower = np.minimum(error_lower, 0)
+        error_upper = np.maximum(error_upper, 0)
+
+        bounded_control = {
+            "reduced_indices": np.flatnonzero(primary_mask & ~bounded_mask),
+            "error_lower": error_lower,
+            "error_upper": error_upper,
+            "velocity_lower": max_bounded_task_vel[0],
+            "velocity_upper": max_bounded_task_vel[1],
+            "Kpb": Kp_bounded_vector,
+        }
+        return self.GoTo_TC(
+            x=x,
+            v=v,
+            FT=FT,
+            TC_timeout=TC_timeout,
+            pos_err=pos_err,
+            ori_err=ori_err,
+            task_space=task_space,
+            task_dof=primary_DOF,
+            null_space_task=null_space_task,
+            task_cont_space=task_cont_space,
+            ori_cont_sel=ori_cont_sel,
+            q_opt=q_opt,
+            v_ns=v_ns,
+            qdot_ns=qdot_ns,
+            x_opt=x_opt,
+            Kp=Kp,
+            Kpp=Kpp,
+            Kpo=Kpo,
+            Kff=Kff,
+            Kns=Kns,
+            ns_vel_fac=ns_vel_fac,
+            ns_qd_stop=ns_qd_stop,
+            bounded_control=bounded_control,
+            **kwargs,
+        )
 
     def Check_CPath(
         self,
@@ -3887,13 +4473,14 @@ class robot(rbs_object):
         pos_err: Optional[float] = None,
         ori_err: Optional[float] = None,
         task_space: Optional[str] = None,
-        task_DOF: Optional[ArrayLike] = None,
+        task_dof: Optional[ArrayLike] = None,
         null_space_task: Optional[str] = None,
         task_cont_space: Optional[str] = None,
         q_opt: Optional[JointConfigurationType] = None,
         v_ns: Optional[Velocity3DType] = None,
         qdot_ns: Optional[JointVelocityType] = None,
         x_opt: Optional[Pose3DType] = None,
+        dir: Optional[Velocity3DType] = None,
         Kp: Optional[float] = None,
         Kns: Optional[float] = None,
         state: str = "Commanded",
@@ -3922,7 +4509,7 @@ class robot(rbs_object):
             Orientation error tolerance, by default None (using `self._default.OriErr`).
         task_space : str, optional
             The task space for the motion, by default None (using `self._default.TaskSpace`).
-        task_DOF : ArrayLike, optional
+        task_dof : ArrayLike, optional
             Task degrees of freedom, by default None (using `self._default.TaskDOF`).
         null_space_task : str, optional
             The null space task for optimization, by default None (using `self._default.NullSpaceTask`).
@@ -3936,6 +4523,9 @@ class robot(rbs_object):
             Joint velocity for null space, by default None (using zeros).
         x_opt : Pose3DType, optional
             Optimal end-effector pose, by default None (calculated using `self.Kinmodel(q_opt)`).
+        dir : Velocity3DType, optional
+            Direction vector for directional manipulability tasks. If omitted,
+            the current task-space error is used.
         Kp : float, optional
             Position control gain, by default None (using `self._default.Kp`).
         Kns : float, optional
@@ -3964,34 +4554,16 @@ class robot(rbs_object):
         Cartesian movement is converted to joint space via `IKin` and `IKinPath` methods.
         If Cartesian movement is not feasible, a warning message is raised.
         """
-        if q_init is None:
-            q_init = self.GetJointPos(state=state)
-        else:
-            q_init = vector(q_init, dim=self.nj)
-        if wait is None:
-            wait = self._default.Wait
-        if traj_samp_fac is None:
-            traj_samp_fac = self._default.TrajSampTimeFac
-        else:
-            traj_samp_fac = int(traj_samp_fac)
-        if pos_err is None:
-            pos_err = self._default.PosErr
-        if ori_err is None:
-            ori_err = self._default.OriErr
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if task_DOF is None:
-            task_DOF = self._default.TaskDOF
-        else:
-            task_DOF = vector(task_DOF, dim=6)
-        if task_cont_space is None:
-            task_cont_space = self._default.TaskContSpace
-        if null_space_task is None:
-            null_space_task = self._default.NullSpaceTask
-        if q_opt is None:
-            q_opt = self.q_home
-        else:
-            q_opt = vector(q_opt, dim=self.nj)
+        q_init = self.GetJointPos(state=state) if q_init is None else vector(q_init, dim=self.nj)
+        wait = self._default.Wait if wait is None else wait
+        traj_samp_fac = self._default.TrajSampTimeFac if traj_samp_fac is None else int(traj_samp_fac)
+        pos_err = self._default.PosErr if pos_err is None else pos_err
+        ori_err = self._default.OriErr if ori_err is None else ori_err
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        task_dof = self._default.TaskDOF if task_dof is None else vector(task_dof, dim=6)
+        task_cont_space = self._default.TaskContSpace if task_cont_space is None else task_cont_space
+        null_space_task = self._default.NullSpaceTask if null_space_task is None else null_space_task
+        q_opt = self.q_home if q_opt is None else vector(q_opt, dim=self.nj)
         if x_opt is None:
             x_opt = self.Kinmodel(q_opt)[0]
             if check_option(task_space, "World"):
@@ -4003,15 +4575,11 @@ class robot(rbs_object):
                 pass
             else:
                 raise ValueError(f"Task space '{task_space}' not supported")
-        if v_ns is None:
-            v_ns = np.zeros(6)
-        if qdot_ns is None:
-            qdot_ns = np.zeros(self.nj)
+        v_ns = np.zeros(6) if v_ns is None else v_ns
+        qdot_ns = np.zeros(self.nj) if qdot_ns is None else qdot_ns
 
-        if Kp is None:
-            Kp = self._default.Kp
-        if Kns is None:
-            Kns = self._default.Kns
+        Kp = self._default.Kp if Kp is None else Kp
+        Kns = self._default.Kns if Kns is None else Kns
 
         N = len(t)
         _time = t.copy()
@@ -4024,13 +4592,14 @@ class robot(rbs_object):
                 pos_err=pos_err,
                 ori_err=ori_err,
                 task_space=task_space,
-                task_DOF=task_DOF,
+                task_dof=task_dof,
                 null_space_task=null_space_task,
                 task_cont_space=task_cont_space,
                 q_opt=q_opt,
                 v_ns=v_ns,
                 qdot_ns=qdot_ns,
                 x_opt=x_opt,
+                dir=dir,
                 Kp=Kp,
                 Kns=Kns,
                 save_path=True,
@@ -4053,13 +4622,14 @@ class robot(rbs_object):
                 pos_err=pos_err,
                 ori_err=ori_err,
                 task_space=task_space,
-                task_DOF=task_DOF,
+                task_dof=task_dof,
                 null_space_task=null_space_task,
                 task_cont_space=task_cont_space,
                 q_opt=q_opt,
                 v_ns=v_ns,
                 qdot_ns=qdot_ns,
                 x_opt=x_opt,
+                dir=dir,
                 Kp=Kp,
                 Kns=Kns,
             )
@@ -4138,6 +4708,9 @@ class robot(rbs_object):
             self._last_status = self.GoTo_JT(xi, time, wait=wait, **kwargs)
         else:
             # Cartesian-space control strategy
+            self._command.uNS = np.zeros(self.nj)
+            self.ResetContinuousQuaternionError()
+            TC_timeout = kwargs.pop("TC_timeout", self._default.TCTimeout)
             for ii, (xt, vt) in enumerate(zip(xi, vi)):
                 self._cartesian_traj_index = ii
                 if self._abort_motion:
@@ -4159,12 +4732,14 @@ class robot(rbs_object):
                     return self._last_status
 
             # Last sample
-            self._last_status = self.GoTo_T(xi[-1, :], np.zeros(6), FT, wait=self.tsamp, timeout=kwargs.get("TC_timeout", self._default.TCTimeout), **kwargs)
+            # self._cartesian_traj_index = -1
+            kwargs["TC_timeout"] = TC_timeout
+            self._last_status = self.GoTo_T(xi[-1, :], np.zeros(6), FT, wait=self.tsamp, **kwargs)
 
             tx = self.simtime()
             while self.simtime() - tx < wait:
-                self.Update()
                 self._sleep(self.tsamp)
+                self.Update()
 
             # Update joint space values if not updated in GoTo_T
             if self._control_strategy.startswith("Cartesian"):
@@ -4195,7 +4770,7 @@ class robot(rbs_object):
         min_ori_dist: Optional[float] = None,
         asynchronous: Optional[bool] = None,
         **kwargs: Any,
-    ) -> int:
+    ) -> Union[int, Thread]:
         """
         Execute a Cartesian move with the specified target pose, velocity, and trajectory profile.
 
@@ -4235,8 +4810,8 @@ class robot(rbs_object):
 
         Returns
         -------
-        int
-            The status code of the move (0 if successful, non-zero if error occurred).
+        Union[int, Thread]
+            The status code of the move (0 if successful, non-zero if error occurred) or a Thread object if the motion is asynchronous.
 
         Raises
         ------
@@ -4248,8 +4823,7 @@ class robot(rbs_object):
         Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
         for additional kinematic-controller options.
         """
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             self.DebugMessage("ASYNC CMove")
             _th = Thread(
@@ -4332,28 +4906,18 @@ class robot(rbs_object):
             The status code of the move (0 if successful, non-zero if error occurred).
         """
 
-        if traj is None:
-            traj = self._default.Traj
-        if short is None:
-            short = self._default.RotDirShort
-        if wait is None:
-            wait = self._default.Wait
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if added_FT is None:
-            FT = self._default.AddedFT
-        else:
-            FT = vector(added_FT, dim=6)
-        if min_pos_dist is None:
-            min_pos_dist = self._default.MinPosDist
-        if min_ori_dist is None:
-            min_ori_dist = self._default.MinOriDist
+        traj = self._default.Traj if traj is None else traj
+        short = self._default.RotDirShort if short is None else short
+        wait = self._default.Wait if wait is None else wait
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        FT = self._default.AddedFT if added_FT is None else vector(added_FT, dim=6)
+        min_pos_dist = self._default.MinPosDist if min_pos_dist is None else min_pos_dist
+        min_ori_dist = self._default.MinOriDist if min_ori_dist is None else min_ori_dist
 
         kwargs.setdefault("kinematics", self._default.Kinematics)
 
         x = self.spatial(x)
-        if wait is None:
-            wait = self.tsamp
+        wait = self.tsamp if wait is None else wait
 
         if check_option(task_space, "Tool"):
             task_space = "World"
@@ -4390,8 +4954,10 @@ class robot(rbs_object):
         kwargs.setdefault("task_space", task_space)
         rx = np.array(t2x(rT))
 
-        dist = xerr(rx, self.GetPose(state="Commanded", task_space=task_space))
-        if np.linalg.norm(dist[:3]) < min_pos_dist and np.linalg.norm(dist[3:]) < min_ori_dist:
+        _, bounded_task_dof = self.parse_path_deviations(kwargs.get("max_path_deviations", np.zeros(6)))
+        _tmp = ((kwargs.get("task_dof", np.ones(6)) == 1) & (bounded_task_dof == 0)).astype(int)
+        _dist = xerr(rx, self.GetPose(state="Commanded", task_space=task_space)) * _tmp
+        if np.linalg.norm(_dist[:3]) < min_pos_dist and np.linalg.norm(_dist[3:]) < min_ori_dist:
             self.DebugMessage("CMove not executed - close to target")
             return MotionResultCodes.CLOSE_TO_TARGET.value
 
@@ -4422,7 +4988,7 @@ class robot(rbs_object):
                     self.DebugMessage(f"CMove started: {rx} in {task_space} space with velocity {100 * np.max(_vel / self.v_max):.1f}%")
             _vel = np.clip(np.abs(_vel), 0, self.v_max)
             _vel = np.where(_vel < 1e-3, np.inf, _vel)
-            _tdist = max(np.max(np.abs(dist) / _vel), 10 * self.tsamp)
+            _tdist = max(np.max(np.abs(_dist) / _vel), 10 * self.tsamp)
             _time = np.arange(0.0, _tdist + self.tsamp, self.tsamp)
         else:
             _time = np.arange(0.0, t + self.tsamp, self.tsamp)
@@ -4463,6 +5029,13 @@ class robot(rbs_object):
         self._loop_cartesian_traj(xi, vi, FT, _time, wait=wait, **kwargs)
 
         self.Stop()
+        task_dof = kwargs.get("task_dof", [1, 1, 1, 1, 1, 1])
+        Sind = np.where(np.asarray(task_dof) > 0)[0]
+        ee = xerr(self._command.x, self._command.rx)
+        epn = np.linalg.norm(ee[Sind[Sind < 3]])
+        eRn = np.linalg.norm(ee[Sind[Sind >= 3]])
+        if (epn > self._default.PosErr*10 or eRn > self._default.OriErr*10):
+            self.Message(f"CMove finished with position error {ee[:3]} and orientation error {ee[3:]}.", 3)
         self.DebugMessage("CMove finished")
         return self._last_status
 
@@ -4523,8 +5096,7 @@ class robot(rbs_object):
         Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
         for additional kinematic-controller options.
         """
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        task_space = self._default.TaskSpace if task_space is None else task_space
         kwargs.setdefault("kinematics", self._default.Kinematics)
         dx = self.spatial(dx)
         if check_option(task_space, "Tool"):
@@ -4613,8 +5185,7 @@ class robot(rbs_object):
         Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
         for additional kinematic-controller options.
         """
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        task_space = self._default.TaskSpace if task_space is None else task_space
         kwargs.setdefault("kinematics", self._default.Kinematics)
         _x = self.spatial(x)
         dx = vector(dx, dim=3)
@@ -4805,8 +5376,7 @@ class robot(rbs_object):
         Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
         for additional kinematic-controller options.
         """
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             self.DebugMessage("ASYNC CArc")
             _th = Thread(
@@ -4872,29 +5442,18 @@ class robot(rbs_object):
         int
             Status code of the move (0 if successful, non-zero if failed).
         """
-        if traj is None:
-            traj = self._default.Traj
-        if short is None:
-            short = self._default.RotDirShort
-        if wait is None:
-            wait = self._default.Wait
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if added_FT is None:
-            FT = self._default.AddedFT
-        else:
-            FT = vector(added_FT, dim=6)
+        traj = self._default.Traj if traj is None else traj
+        short = self._default.RotDirShort if short is None else short
+        wait = self._default.Wait if wait is None else wait
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        FT = self._default.AddedFT if added_FT is None else vector(added_FT, dim=6)
         kwargs.setdefault("kinematics", self._default.Kinematics)
         kwargs.setdefault("task_space", task_space)
 
         x = self.spatial(x)
         pC = vector(pC, dim=3)
-        if wait is None:
-            wait = self.tsamp
-        if FT is None:
-            FT = np.zeros(6)
-        else:
-            FT = vector(FT, dim=6)
+        wait = self.tsamp if wait is None else wait
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
 
         if check_option(task_space, "Tool"):
             task_space = "World"
@@ -5031,8 +5590,7 @@ class robot(rbs_object):
         Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
         for additional kinematic-controller options.
         """
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             self.DebugMessage("ASYNC CPath")
             _th = Thread(
@@ -5081,14 +5639,9 @@ class robot(rbs_object):
         else:
             path = uniqueCartesianPath(path)
 
-        if wait is None:
-            wait = self._default.Wait
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if added_FT is None:
-            FT = self._default.AddedFT
-        else:
-            FT = vector(added_FT, dim=6)
+        wait = self._default.Wait if wait is None else wait
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        FT = self._default.AddedFT if added_FT is None else vector(added_FT, dim=6)
 
         kwargs.setdefault("kinematics", self._default.Kinematics)
         kwargs.setdefault("task_space", task_space)
@@ -5119,7 +5672,9 @@ class robot(rbs_object):
         N = _time.size
 
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
-        _dist = xerr(path[0, :], rx_init)
+        _, bounded_task_dof = self.parse_path_deviations(kwargs.get("max_path_deviations", np.zeros(6)))
+        _tmp = ((kwargs.get("task_dof", np.ones(6)) == 1) & (bounded_task_dof == 0)).astype(int)
+        _dist = xerr(path[0, :], rx_init) * _tmp
         xe = np.amax(np.abs(_dist) / self.v_max) * 2
         if xe > 0.02:
             self.DebugMessage(f"Move to path -> CMove ({_dist})")
@@ -5191,8 +5746,7 @@ class robot(rbs_object):
         Redundant robots: When the joint-space control strategy is active, see ``GoTo_TC``
         for additional kinematic-controller options.
         """
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             self.DebugMessage("ASYNC CRBFPath")
             _th = Thread(
@@ -5244,14 +5798,9 @@ class robot(rbs_object):
         int
             Status code of the move (0 if successful, non-zero if failed).
         """
-        if wait is None:
-            wait = self._default.Wait
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if added_FT is None:
-            FT = self._default.AddedFT
-        else:
-            FT = vector(added_FT, dim=6)
+        wait = self._default.Wait if wait is None else wait
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        FT = self._default.AddedFT if added_FT is None else vector(added_FT, dim=6)
 
         kwargs.setdefault("kinematics", self._default.Kinematics)
         kwargs.setdefault("task_space", task_space)
@@ -5260,6 +5809,7 @@ class robot(rbs_object):
         if not isscalar(t) or t <= 0:
             raise ValueError("Time must be non-negative scalar")
 
+        rx_init = self.GetPose(task_space=task_space, state="Commanded", out="x")
         _time = np.arange(0.0, t + self.tsamp, self.tsamp)
         _n = len(_time)
         _s = np.linspace(pathRBF["c"][0], pathRBF["c"][-1], _n)
@@ -5272,9 +5822,10 @@ class robot(rbs_object):
                 self.DebugMessage(f"Execution time will be prolonged due to bounded task velocities form {t:.1f}s to {_time[-1]:.1f}s.")
                 _n = len(_time)
                 _s = np.linspace(pathRBF["c"][0], pathRBF["c"][-1], _n)
-                xi = decodeRBF(_s, pathRBF)
-                xdi = np.hstack((gradientPath(xi, _time), np.zeros((_n, 3))))
-            vi = np.hstack((xdi, np.zeros((_n, 3))))
+                pi = decodeRBF(_s, pathRBF)
+                pdi = gradientPath(pi, _time)
+            xi = np.hstack((pi, np.tile(rx_init[3:], (_n, 1))))
+            vi = np.hstack((pdi, np.zeros((_n, 3))))
         elif pathRBF["w"].shape[1] == 7:
             xi = decodeCartesianRBF(_s, pathRBF)
             vi = gradientCartesianPath(xi, _time)
@@ -5295,7 +5846,10 @@ class robot(rbs_object):
             _initial_x = xi[0, :]
 
         self._last_status = MotionResultCodes.MOTION_SUCCESS.value
-        xe = np.amax(np.abs(self.TaskDistance(_initial_x)) / self.v_max) * 2
+        _, bounded_task_dof = self.parse_path_deviations(kwargs.get("max_path_deviations", np.zeros(6)))
+        _tmp = ((kwargs.get("task_dof", np.ones(6)) == 1) & (bounded_task_dof == 0)).astype(int)
+        _dist = xerr(_initial_x, rx_init) * _tmp
+        xe = np.amax(np.abs(_dist) / self.v_max) * 2
         if xe > 0.02:
             self.DebugMessage("Move to path -> CMove")
             self._last_status = self._CMove(_initial_x, vel_fac=self._default.PathApproachVelocityFactor, traj="Poly", short=True, wait=0, added_FT=FT, **kwargs)
@@ -5386,8 +5940,7 @@ class robot(rbs_object):
         invalid/non-finite Cartesian sample returns
         :attr:`MotionResultCodes.NOT_FEASIBLE`.
         """
-        if asynchronous is None:
-            asynchronous = False
+        asynchronous = False if asynchronous is None else asynchronous
         if asynchronous:
             self.DebugMessage("ASYNC CDMPPath")
             _th = Thread(
@@ -5523,16 +6076,14 @@ class robot(rbs_object):
         duration = float(np.asarray(duration).item())
         if not np.isfinite(duration) or duration <= 0:
             raise ValueError("Execution time must be finite and greater than zero")
-        if wait is None:
-            wait = self._default.Wait
+        wait = self._default.Wait if wait is None else wait
         if isinstance(wait, (bool, np.bool_)) or not isscalar(wait):
             raise TypeError("wait must be a scalar")
         wait = float(np.asarray(wait).item())
         if not np.isfinite(wait) or wait < 0:
             raise ValueError("wait must be finite and non-negative")
 
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        task_space = self._default.TaskSpace if task_space is None else task_space
         if not isinstance(task_space, str):
             raise TypeError("task_space must be a string")
         if not isinstance(state, str):
@@ -5598,6 +6149,8 @@ class robot(rbs_object):
         self._cartesian_traj_index = 0
 
         try:
+            self._command.uNS = np.zeros(self.nj)
+            self.ResetContinuousQuaternionError()
             while self.DMP_state["x"] >= self.DMP["xf"]:
                 integrateStepCartesianDMP(self.DMP, self.DMP_state, self.DMP["ps"])
                 xt = np.asarray(self.DMP_state["y"], dtype=float)
@@ -5631,8 +6184,8 @@ class robot(rbs_object):
 
                 command_wait_start = self.simtime()
                 while self.simtime() - command_wait_start < wait:
-                    self.Update()
                     self._sleep(self.tsamp)
+                    self.Update()
 
                 # Update joint-space values if they were not updated in GoTo_T.
                 if self._control_strategy.startswith("Cartesian"):
@@ -5783,8 +6336,7 @@ class robot(rbs_object):
             scale = vector(scale, dim=6)
         vel_fac = np.clip(scale, 0, self.v_max / 2)
 
-        if null_space_task is None:
-            null_space_task = self._default.NullSpaceTask
+        null_space_task = self._default.NullSpaceTask if null_space_task is None else null_space_task
 
         _pos = [1, 1, 0]
         _ori = [1, 0, 1]
@@ -5797,6 +6349,8 @@ class robot(rbs_object):
         if not self.Start():
             return MotionResultCodes.NOT_READY.value
         self._command.mode = CommandModeCodes.JOGGING.value
+        self._command.uNS = np.zeros(self.nj)
+        self.ResetContinuousQuaternionError()
         while True:
             if _last_buttons[0] == 1 and ginp.buttons[0] == 0:
                 _im = (_im + 1) % 3
@@ -6353,6 +6907,64 @@ class robot(rbs_object):
         self._last_status = self.CRBFPath(pathRBF, t, direction=direction, wait=wait, task_space="Object", added_FT=added_FT, state=state, asynchronous=asynchronous, **kwargs)
         return self._last_status
 
+    # External FT
+    def ApplyFT(self, FT: WrenchType, task_space: Optional[str] = None, duration: Optional[float] = None, **kwargs: Any) -> int:
+        """Apply a wrench at the current TCP pose with zero commanded velocity.
+
+        Parameters
+        ----------
+        FT : WrenchType
+            The force/torque to apply at the end-effector (shape: (6,)).
+        task_space : str, optional
+            The task space frame for the wrench ("World", "Robot", "TCP", or "Tool"), by default None.
+        duration : float, optional
+            Duration for which the wrench should be applied, by default None.
+        **kwargs : Any
+            Additional arguments passed to internal methods.
+
+        Returns
+        -------
+        int
+            Status code of the operation (0 if successful, non-zero if failed).
+        """
+        FT = np.asarray(vector(FT, dim=6), dtype=float)
+        if not np.all(np.isfinite(FT)):
+            raise ValueError("FT must contain 6 finite values")
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        if not any(check_option(task_space, frame) for frame in ("World", "Robot", "TCP", "Tool")):
+            raise ValueError("task_space must be 'World', 'Robot', or 'TCP'/'Tool'")
+        x = self.GetPose(out="x", task_space="Robot", kinematics="Robot", state="Command", refresh=True)
+        if check_option(task_space, "World"):
+            FT = self.WorldToBase(FT, typ="Wrench")
+        elif check_option(task_space, "TCP") or check_option(task_space, "Tool"):
+            FT = frame2world(FT, map_pose(x=x, out="R"), typ="Wrench")
+
+        _dur = self.tsamp if duration is None else max(duration, self.tsamp)
+
+        self.DebugMessage(f"ApplyFT started: {FT} for {_dur:.1f}s")
+        if not self._semaphore.acquire(blocking=False):
+            self.WarningMessage("ApplyFT not executed due to active threads!")
+            return MotionResultCodes.ACTIVE_THREADS.value
+        if not self.Start():
+            self._semaphore.release()
+            return MotionResultCodes.NOT_READY.value
+        self._command.mode = CommandModeCodes.CARTESIAN_TORQUE.value
+
+        t0 = self.simtime()
+        while self.simtime() - t0 < _dur:
+            if self._control_strategy.startswith("Cartesian"):
+                self._last_status = self.GoTo_X(x, v=np.zeros(6), FT=FT, **kwargs)
+            else:
+                self._last_status = self.GoTo_q(self.q_ref, FT=FT, **kwargs)
+
+        self.Stop()
+        self.DebugMessage("ApplyFT finished")
+        return self._last_status
+
+
+        return self._last_status
+
+    
     # Control strategy
     def AvailableStrategies(self) -> list[str]:
         """
@@ -6365,16 +6977,16 @@ class robot(rbs_object):
         """
         return [self._control_strategy]
 
-    def SetStrategy(self, strategy: str) -> None:
+    def SetStrategy(self, new_strategy: str, **kwargs) -> None:
         """
         Set the control strategy for the robot.
 
         Parameters
         ----------
-        strategy : str
+        new_strategy : str
             The control strategy to set for the robot.
         """
-        raise NotImplementedError("Setting control strategy is not supported")
+        self.WarningMessage("Setting control strategy is not supported")
 
     def GetStrategy(self) -> str:
         """
@@ -6482,19 +7094,19 @@ class robot(rbs_object):
         """
         self.SetJointSoft(0.0)
 
-    def GetCartesianStiffness(self) -> Velocity3DType:
+    def GetCartesianStiffness(self) -> np.array:
         """
         Get the Cartesian stiffness of the robot.
 
         Returns
         -------
-        Velocity3DType
+        np.array
             An array representing the Cartesian stiffness, defaulting to a high stiffness value.
         """
         self.WarningMessage("Compliance not supported")
         return np.ones(6) * 100000
 
-    def SetCartesianStiffness(self, stiffness: Velocity3DType, **kwargs: Any) -> None:
+    def SetCartesianStiffness(self, stiffness: np.array, **kwargs: Any) -> None:
         """
         Set the Cartesian stiffness for the robot.
 
@@ -6583,7 +7195,7 @@ class robot(rbs_object):
             stiffness_now = stiffness_now + d_stiff
             self.SetCartesianStiffness(stiffness_now, **kwargs)
             if i < N - 1 and t > 0:
-                sleep(dt)
+                self._sleep(dt)
 
     def SetCartesianStiff(self) -> None:
         """
@@ -7015,10 +7627,8 @@ class robot(rbs_object):
         else:
             _q = self._actual.q
 
-        if out is None:
-            out = self._default.TaskPoseForm
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        out = self._default.TaskPoseForm if out is None else out
+        task_space = self._default.TaskSpace if task_space is None else task_space
 
         _x = self.Kinmodel(_q)[0]
 
@@ -7050,8 +7660,7 @@ class robot(rbs_object):
         Poses3DType or HomogeneousMatrixArrayType
             Task positions at target pose (n, 7) or (4, 4, n), depending on the output format.
         """
-        if out is None:
-            out = self._default.TaskPoseForm
+        out = self._default.TaskPoseForm if out is None else out
 
         _path = rbs_type(path)
         _n = np.shape(_path)[0]
@@ -7072,15 +7681,22 @@ class robot(rbs_object):
         pos_err: Optional[float] = None,
         ori_err: Optional[float] = None,
         task_space: Optional[str] = None,
-        task_DOF: Optional[ArrayLike] = None,
+        task_dof: Optional[ArrayLike] = None,
         null_space_task: Optional[str] = None,
         task_cont_space: str = "Robot",
         q_opt: Optional[JointConfigurationType] = None,
         v_ns: Optional[Velocity3DType] = None,
         qdot_ns: Optional[JointVelocityType] = None,
         x_opt: Optional[Pose3DType] = None,
+        dir: Optional[Velocity3DType] = None,
         Kp: Optional[float] = None,
         Kns: Optional[float] = None,
+        Kns_joint_limit: Optional[float] = None,
+        joint_limit_margin: Optional[float] = None,
+        pinv_lambda: Optional[float] = None,
+        max_ns_acc: Optional[Union[float, ArrayLike]] = None,
+        ns_vel_fac: Union[float, ArrayLike] = 1,
+        ns_qd_stop: float = np.inf,
         save_path: bool = False,
         **kwargs: Any,
     ) -> Union[Tuple[JointConfigurationType, int], Tuple[JointPathType, int]]:
@@ -7103,7 +7719,7 @@ class robot(rbs_object):
             Orientation error tolerance, by default None (uses default value).
         task_space : str, optional
             Task space in which to perform the inverse kinematics, by default "Robot".
-        task_DOF : ArrayLike, optional
+        task_dof : ArrayLike, optional
             Degrees of freedom of the task, by default None.
         null_space_task : str, optional
             Type of null-space task, by default None.
@@ -7112,15 +7728,34 @@ class robot(rbs_object):
         q_opt : JointConfigurationType, optional
             Optimal joint positions for null space tasks, by default None.
         v_ns : Velocity3DType, optional
-            Null-space velocity for task-space velocity, by default None.
+            Null-space velocity for task-space velocity specified in the task space, by default None.
         qdot_ns : JointVelocityType, optional
             Null-space joint velocities, by default None.
         x_opt : Pose3DType, optional
-            Optimal Cartesian pose for null-space tasks, by default None.
+            Optimal Cartesian pose for null-space tasks specified in the task space, by default None.
+        dir : Velocity3DType, optional
+            Direction vector for ``DirectionalManipulability``. If omitted,
+            the current error expressed in ``task_cont_space`` is used. If its
+            norm in the active ``task_dof`` directions is below
+            ``self._default.MinDirectionNorm``, the objective gradient is zero.
         Kp : float, optional
             Proportional gain for the controller, by default None.
         Kns : float, optional
             Gain for the null-space task, by default None.
+        Kns_joint_limit : float, optional
+            Joint-limit avoidance gain. Uses the same default as
+            :meth:`GoTo_TC`.
+        joint_limit_margin : float, optional
+            Joint-limit activation margin, strictly between zero and one.
+        pinv_lambda : float, optional
+            Damping factor for the task Jacobian pseudo-inverse.
+        max_ns_acc : float or ArrayLike, optional
+            Maximum change of null-space joint velocity per second.
+        ns_vel_fac : float or ArrayLike, optional
+            Joint-velocity scaling factor, as a scalar or one value per joint.
+        ns_qd_stop : float, optional
+            Required null-space velocity norm at convergence. The default
+            ``np.inf`` disables this additional stopping condition.
         save_path : bool, optional
             Whether to save the joint positions for the path, by default False.
 
@@ -7129,121 +7764,112 @@ class robot(rbs_object):
         tuple
             Joint positions at target pose (nj,) or joint path when `save_path` is True, and a status code.
         """
-        if q0 is None:
-            q0 = self._actual.q
-        if tcp is None:
-            tcp = self.TCP
-        if pos_err is None:
-            pos_err = self._default.PosErr
-        if ori_err is None:
-            ori_err = self._default.OriErr
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if task_DOF is None:
-            task_DOF = self._default.TaskDOF
-        else:
-            task_DOF = vector(task_DOF, dim=6)
-        if null_space_task is None:
-            null_space_task = self._default.NullSpaceTask
-        if q_opt is None:
-            q_opt = self.q_home
-        if x_opt is None:
-            x_opt = self.Kinmodel(q_opt)[0]
-            if check_option(task_space, "World"):
-                x_opt = self.BaseToWorld(x_opt)
-            elif check_option(task_space, "Object"):
-                x_opt = self.BaseToWorld(x_opt)
-                x_opt = self.WorldToObject(x_opt)
-            elif check_option(task_space, "Robot"):
-                pass
-            else:
-                raise ValueError(f"Task space '{task_space}' not supported")
-        if v_ns is None:
-            v_ns = np.zeros(6)
-        if qdot_ns is None:
-            qdot_ns = np.zeros(self.nj)
+        q0 = self._actual.q if q0 is None else q0
+        tcp = self.TCP if tcp is None else tcp
+        pos_err = self._default.PosErr if pos_err is None else pos_err
+        ori_err = self._default.OriErr if ori_err is None else ori_err
+        task_space = self._default.TaskSpace if task_space is None else task_space
+        task_dof = self._default.TaskDOF if task_dof is None else vector(task_dof, dim=6)
+        null_space_task = self._default.NullSpaceTask if null_space_task is None else null_space_task
+        Kp = self._default.Kp if Kp is None else Kp
+        Kns = self._default.Kns if Kns is None else Kns
+        Kns_joint_limit = self._default.Kns_joint_limit if Kns_joint_limit is None else Kns_joint_limit
+        pinv_lambda = self._default.DampedPseudoInverseFactor if pinv_lambda is None else pinv_lambda
+        joint_limit_margin = self._default.JointLimitMargin if joint_limit_margin is None else joint_limit_margin
+        max_ns_acc = self._default.MaxNullSpaceAcceleration if max_ns_acc is None else max_ns_acc
 
-        if Kp is None:
-            Kp = self._default.Kp
-        if Kns is None:
-            Kns = self._default.Kns
+        if not 0 < joint_limit_margin < 1:
+            raise ValueError("joint_limit_margin must be greater than 0 and less than 1")
+        if ns_qd_stop < 0:
+            raise ValueError("ns_qd_stop must be non-negative")
 
-        _max_err = np.ones(6)
-        _max_err[:3] = pos_err
-        _max_err[3:] = ori_err
+        max_ns_acc = np.asarray(max_ns_acc, dtype=float)
+        if max_ns_acc.ndim == 0:
+            max_ns_acc = np.full(self.nj, max_ns_acc.item())
+        elif max_ns_acc.shape != (self.nj,):
+            raise ValueError(f"max_ns_acc must be scalar or have shape ({self.nj},)")
+        if not np.all(np.isfinite(max_ns_acc)) or np.any(max_ns_acc < 0):
+            raise ValueError("max_ns_acc must contain finite, non-negative values")
+        max_NS_velocity_step = max_ns_acc * self.tsamp
 
-        rx = x2x(x)
-        q0 = self.jointvar(q0)
+        if ns_vel_fac is None:
+            ns_vel_fac = 1
+        elif not isscalar(ns_vel_fac):
+            ns_vel_fac = vector(ns_vel_fac, dim=self.nj)
+        ns_vel_fac = np.asarray(ns_vel_fac, dtype=float)
+        if not np.all(np.isfinite(ns_vel_fac)) or np.any(ns_vel_fac <= 0):
+            raise ValueError("ns_vel_fac must contain finite, positive values")
+        ns_vel_fac = np.clip(ns_vel_fac, 0, 1)
+        velocity_limits = self.qdot_max * ns_vel_fac
 
-        Sind = np.where(np.asarray(task_DOF) > 0)[0]
-        uNS = np.zeros(self.nj)
+        rx_task = x2x(x)
+        qq = self.jointvar(q0)
 
-        if check_option(task_space, "World"):
-            rx = self.WorldToBase(rx)
-        elif check_option(task_space, "Robot"):
-            pass
-        elif check_option(task_space, "Object"):
-            rx = self.ObjectToWorld(rx)
-            rx = self.WorldToBase(rx)
-        else:
+        Sind = np.where(np.asarray(task_dof) > 0)[0]
+        if not (check_option(task_space, "World") or check_option(task_space, "Robot") or check_option(task_space, "Object")):
             raise ValueError(f"Task space '{task_space}' not supported")
+
+        def task_to_base(value: np.ndarray, typ: Optional[str] = None) -> np.ndarray:
+            if check_option(task_space, "World"):
+                return self.WorldToBase(value, typ=typ)
+            if check_option(task_space, "Object"):
+                return self.WorldToBase(self.ObjectToWorld(value, typ=typ), typ=typ)
+            return np.asarray(value).copy()
 
         if check_option(null_space_task, "None"):
             pass
         elif check_option(null_space_task, "Manipulability"):
             pass
+        elif check_option(null_space_task, "DirectionalManipulability"):
+            dir = None if dir is None else vector(dir, dim=6)
         elif check_option(null_space_task, "JointLimits"):
             q_opt = (self.q_max + self.q_min) / 2
         elif check_option(null_space_task, "ConfOptimization"):
-            q_opt = vector(q_opt, dim=self.nj)
+            if q_opt is None:
+                null_space_task = "None"
+            else:
+                q_opt = vector(q_opt, dim=self.nj)
         elif check_option(null_space_task, "PoseOptimization"):
-            x_opt = self.Kinmodel(self.q_home)
-            x_opt = x2x(x_opt)
-            if check_option(task_space, "World"):
-                x_opt = self.WorldToBase(x_opt)
-            elif check_option(task_space, "Object"):
-                x_opt = self.ObjectToWorld(x_opt)
-                x_opt = self.WorldToBase(x_opt)
+            if x_opt is None:
+                null_space_task = "None"
+            else:
+                x_opt = x2x(x_opt)
         elif check_option(null_space_task, "TaskVelocity"):
-            rv = vector(v_ns, dim=6)
-            if check_option(task_space, "World"):
-                rv = self.WorldToBase(rv)
-            elif check_option(task_space, "Object"):
-                rv = self.ObjectToWorld(rv)
-                rv = self.WorldToBase(rv)
+            v_ns = np.zeros(6) if v_ns is None else vector(v_ns, dim=6)
         elif check_option(null_space_task, "JointVelocity"):
-            rqdn = vector(qdot_ns, dim=self.nj)
+            qdot_ns = np.zeros(self.nj) if qdot_ns is None else vector(qdot_ns, dim=self.nj)
+        elif check_option(null_space_task, "TrackPath"):
+            pass
+        elif check_option(null_space_task, "User"):
+            if self._user_null_space_task_callback is None:
+                null_space_task = "None"
         else:
             raise ValueError(f"Null-space task '{null_space_task}' not supported")
 
-        rp = copy.deepcopy(rx[:3])
-        rR = copy.deepcopy(q2r(rx[3:]))
         _iterations = 0
-        qq = q0
+        uNS_previous = np.zeros(self.nj)
         if save_path:
-            q_path = q0.reshape((1, self.nj))
-            u_path = q0.reshape((1, self.nj))
+            q_path = qq.reshape((1, self.nj))
+            u_path = np.zeros((1, self.nj))
             ee_path = np.zeros((1, 6))
 
         while True:
+            rx = task_to_base(rx_task)
+            rp = rx[:3]
+            rR = q2r(rx[3:])
             p, R, J = self.Kinmodel(qq, tcp=tcp, out="pR")
             ep = rp - p
             eR = qerr(r2q(rR @ R.T))
             ee = np.hstack((ep, eR))
-            if np.all(np.abs(ee[Sind]) < _max_err[Sind]):
-                if save_path:
-                    return q_path, 0
-                else:
-                    return qq, 0
 
             if check_option(task_cont_space, "World"):
-                RC = np.kron(np.eye(2), self.TBase[:3, :3]).T
+                RC = np.kron(np.eye(2), self.TBase[:3, :3])
             elif check_option(task_cont_space, "Robot"):
                 RC = np.eye(6)
             elif check_option(task_cont_space, "Tool"):
                 RC = np.kron(np.eye(2), R).T
             elif check_option(task_cont_space, "Object"):
-                RC = np.kron(np.eye(2), self.TObject[:3, :3]).T
+                RC = np.kron(np.eye(2), self.TObject[:3, :3].T @ self.TBase[:3, :3])
             else:
                 raise ValueError(f"Task space '{task_cont_space}' not supported")
 
@@ -7252,66 +7878,141 @@ class robot(rbs_object):
             ux = Kp * ee
             ux = ux[Sind]
             JJ = J[Sind, :]
-            Jp = np.linalg.pinv(JJ)
+            Jp = damped_pinv(JJ, pinv_lambda) if pinv_lambda > 0 else np.linalg.pinv(JJ)
             NS = np.eye(self.nj) - Jp @ JJ
+
+            normalized_q = (qq - (self.q_max + self.q_min) / 2) * 2 / (self.q_max - self.q_min)
+            qdn_limit = -Kns_joint_limit * u_shaped_gain(normalized_q, margin=joint_limit_margin) * np.sign(normalized_q)
 
             if check_option(null_space_task, "None"):
                 qdn = np.zeros(self.nj)
+                qdn_limit = np.zeros(self.nj)
+                uNS_previous = np.zeros(self.nj)
             elif check_option(null_space_task, "Manipulability"):
-                fun = lambda q: self.Manipulability(q, task_space=task_space, task_DOF=task_DOF)
-                qdotn = grad(fun, qq)
+                objective = lambda q: self.Manipulability(q, task_space=task_cont_space, task_dof=task_dof)
+                qdn = Kns * grad(objective, qq)
+            elif check_option(null_space_task, "DirectionalManipulability"):
+                direction = ee if dir is None else dir
+                if np.linalg.norm(direction[Sind]) < self._default.MinDirectionNorm:
+                    qdotn = np.zeros(self.nj)
+                else:
+                    objective = lambda q: self.DirectionalManipulability(q, dir=direction, task_space=task_cont_space, task_dof=task_dof)
+                    qdotn = grad(objective, qq)
                 qdn = Kns * qdotn
             elif check_option(null_space_task, "JointLimits"):
                 qdn = Kns * (q_opt - qq)
             elif check_option(null_space_task, "ConfOptimization"):
-                qdn = Kns * (q_opt - qq)
+                qdn = np.zeros(self.nj)
+                valid_q_opt = ~np.isnan(q_opt)
+                qdn[valid_q_opt] = Kns * (q_opt[valid_q_opt] - qq[valid_q_opt])
             elif check_option(null_space_task, "PoseOptimization"):
-                een = xerr(x_opt, map_pose(p=p, R=R))
-                qdn = Kns * np.linalg.pinv(J) @ een
+                een = xerr(task_to_base(x_opt), map_pose(p=p, R=R))
+                qdn = Kns * np.linalg.pinv(J) @ RC @ een
             elif check_option(null_space_task, "TaskVelocity"):
-                qdn = np.linalg.pinv(J) @ rv
+                qdn = np.linalg.pinv(J) @ RC @ task_to_base(v_ns, typ="Twist")
             elif check_option(null_space_task, "JointVelocity"):
-                qdn = rqdn
-
-            uNS = NS @ qdn
+                qdn = qdot_ns
+            elif check_option(null_space_task, "TrackPath"):
+                qdn = Kns * np.linalg.pinv(J) @ ee
+            elif check_option(null_space_task, "User"):
+                qdn = self._user_null_space_task_callback(self)
 
             uq = Jp @ ux
-            _fac = np.max(np.abs(uq) / self.qdot_max)
-            if _fac > 1:
-                uq = uq / _fac
-            uNS = NS @ qdn
-            if any(abs(self.qdot_max - uq) < 1e-3) or any(abs(-self.qdot_max - uq) < 1e-3):
-                uNS = uNS * 0
-            else:
-                _fac = max(1, np.max(uNS / (self.qdot_max - uq)), np.max(uNS / (-self.qdot_max - uq)))
-            if _fac > 1:
-                uNS = uNS / _fac
-            u = uq + uNS
+            abs_uq = np.abs(uq)
+            uq_scale = np.min(np.divide(velocity_limits, abs_uq, out=np.full(self.nj, np.inf), where=abs_uq > 0))
+            uq *= min(1.0, uq_scale)
+
+            uNS_target = NS @ (qdn + qdn_limit)
+            velocity_lower = -velocity_limits - uq
+            velocity_upper = velocity_limits - uq
+            acceleration_lower = uNS_previous - max_NS_velocity_step
+            acceleration_upper = uNS_previous + max_NS_velocity_step
+            feasible_lower = np.maximum(velocity_lower, acceleration_lower)
+            feasible_upper = np.minimum(velocity_upper, acceleration_upper)
+
+            uNS = np.zeros(self.nj)
+            if np.all(feasible_lower <= feasible_upper):
+                null_projector = np.eye(self.nj) - np.linalg.pinv(JJ) @ JJ
+                candidate = np.clip(uNS_target, feasible_lower, feasible_upper)
+                null_tolerance = 1e-9
+
+                def null_residual_is_small(velocity: JointVelocityType) -> bool:
+                    if JJ.shape[0] == 0:
+                        return True
+                    residual = np.linalg.norm(JJ @ velocity, ord=np.inf)
+                    scale = max(1.0, np.linalg.norm(JJ, ord=np.inf) * np.linalg.norm(velocity, ord=np.inf))
+                    return bool(residual <= null_tolerance * scale)
+
+                if null_residual_is_small(candidate):
+                    uNS = candidate
+                else:
+                    fixed = np.isclose(feasible_lower, feasible_upper, rtol=0.0, atol=1e-12)
+                    free = ~fixed
+                    feasible_velocity = np.zeros(self.nj)
+                    feasible_velocity[fixed] = (feasible_lower[fixed] + feasible_upper[fixed]) / 2
+
+                    if np.any(free):
+                        rhs = -JJ[:, fixed] @ feasible_velocity[fixed]
+                        feasibility_result = lsq_linear(
+                            JJ[:, free],
+                            rhs,
+                            bounds=(feasible_lower[free], feasible_upper[free]),
+                            method="bvls",
+                            tol=1e-12,
+                            max_iter=100,
+                        )
+                        feasible_velocity[free] = feasibility_result.x
+
+                    if null_residual_is_small(feasible_velocity):
+                        direction = null_projector @ (uNS_target - feasible_velocity)
+                        abs_direction = np.abs(direction)
+                        direction_capacity = np.where(
+                            direction >= 0,
+                            feasible_upper - feasible_velocity,
+                            feasible_velocity - feasible_lower,
+                        )
+                        step_scale = np.min(
+                            np.divide(
+                                direction_capacity,
+                                abs_direction,
+                                out=np.full(self.nj, np.inf),
+                                where=abs_direction > 0,
+                            )
+                        )
+                        uNS = feasible_velocity + min(1.0, max(0.0, step_scale)) * direction
 
             u = uq + uNS
-            qq = qq + u * self.tsamp
+            rq = qq + u * self.tsamp
 
+            if self.CheckJointLimits(rq):
+                self.WarningMessage(f"Joint limits reached: {rq}")
+                failed_q = np.full(self.nj, np.nan)
+                if save_path:
+                    return q_path, MotionResultCodes.JOINT_LIMITS.value
+                return failed_q, MotionResultCodes.JOINT_LIMITS.value
+
+            qq = rq
+            uNS_previous = uNS.copy()
             if save_path:
                 q_path = np.vstack((q_path, qq))
                 u_path = np.vstack((u_path, u))
                 ee_path = np.vstack((ee_path, ee))
 
-            if self.CheckJointLimits(qq):
-                self.WarningMessage(f"Joint limits reached: {qq}")
-                qq = np.nan * qq
+            position_indices = Sind[Sind < 3]
+            orientation_indices = Sind[Sind >= 3]
+            epn = np.linalg.norm(ee[position_indices])
+            eRn = np.linalg.norm(ee[orientation_indices])
+            if epn < pos_err and eRn < ori_err and np.linalg.norm(uNS_target) < ns_qd_stop:
                 if save_path:
-                    return q_path, MotionResultCodes.JOINT_LIMITS.value
-                else:
-                    return qq, MotionResultCodes.JOINT_LIMITS.value
+                    return q_path, MotionResultCodes.MOTION_SUCCESS.value
+                return qq, MotionResultCodes.MOTION_SUCCESS.value
 
             _iterations += 1
             if _iterations > max_iterations:
                 self.WarningMessage(f"No close solution found in {_iterations} iterations, err: {ee}")
-                # qq = np.nan * qq
                 if save_path:
                     return q_path, MotionResultCodes.NOT_FEASIBLE.value
-                else:
-                    return qq, MotionResultCodes.NOT_FEASIBLE.value
+                return qq, MotionResultCodes.NOT_FEASIBLE.value
 
     def IKinPath(
         self,
@@ -7322,15 +8023,22 @@ class robot(rbs_object):
         pos_err: Optional[float] = None,
         ori_err: Optional[float] = None,
         task_space: Optional[str] = None,
-        task_DOF: Optional[ArrayLike] = None,
+        task_dof: Optional[ArrayLike] = None,
         null_space_task: Optional[str] = None,
         task_cont_space: str = "Robot",
         q_opt: Optional[JointConfigurationType] = None,
         v_ns: Optional[Velocity3DType] = None,
         qdot_ns: Optional[JointVelocityType] = None,
         x_opt: Optional[Pose3DType] = None,
+        dir: Optional[Velocity3DType] = None,
         Kp: Optional[float] = None,
         Kns: Optional[float] = None,
+        Kns_joint_limit: Optional[float] = None,
+        joint_limit_margin: Optional[float] = None,
+        pinv_lambda: Optional[float] = None,
+        max_ns_acc: Optional[Union[float, ArrayLike]] = None,
+        ns_vel_fac: Union[float, ArrayLike] = 1,
+        ns_qd_stop: float = np.inf,
         **kwargs: Any,
     ) -> Tuple[JointPathType, int]:
         """
@@ -7352,7 +8060,7 @@ class robot(rbs_object):
             Orientation error tolerance, by default None (uses default).
         task_space : str, optional
             Task space in which to compute the inverse kinematics, by default "Robot".
-        task_DOF : ArrayLike, optional
+        task_dof : ArrayLike, optional
             Degrees of freedom for the task, by default None.
         null_space_task : str, optional
             Type of null-space task, by default None.
@@ -7366,6 +8074,9 @@ class robot(rbs_object):
             Null-space joint velocities, by default None.
         x_opt : Pose3DType, optional
             Optimal Cartesian pose for null-space tasks, by default None.
+        dir : Velocity3DType, optional
+            Direction vector for directional manipulability tasks. If omitted,
+            the current task-space error is used.
         Kp : float, optional
             Proportional gain, by default None.
         Kns : float, optional
@@ -7398,15 +8109,23 @@ class robot(rbs_object):
                     pos_err=pos_err,
                     ori_err=ori_err,
                     task_space=task_space,
-                    task_DOF=task_DOF,
+                    task_dof=task_dof,
                     null_space_task=null_space_task,
                     task_cont_space=task_cont_space,
                     q_opt=q_opt,
                     v_ns=v_ns,
                     qdot_ns=qdot_ns,
                     x_opt=x_opt,
+                    dir=dir,
                     Kp=Kp,
                     Kns=Kns,
+                    Kns_joint_limit=Kns_joint_limit,
+                    joint_limit_margin=joint_limit_margin,
+                    pinv_lambda=pinv_lambda,
+                    max_ns_acc=max_ns_acc,
+                    ns_vel_fac=ns_vel_fac,
+                    ns_qd_stop=ns_qd_stop,
+                    **kwargs,
                 )
                 _qpath[i, :] = _q
                 if self._last_status != 0:
@@ -7429,7 +8148,8 @@ class robot(rbs_object):
         tcp : TCPType, optional
             by default the value of `self.TCP` is used.
         task_space : str, optional
-            The task space in which to compute the Jacobian, by default "Robot".
+            The task space in which to compute the Jacobian (e.g., "World", "Object",
+            "Tool", "Robot"), by default "Robot".
 
         Returns
         -------
@@ -7440,20 +8160,25 @@ class robot(rbs_object):
             qq = self.jointvar(q)
         else:
             qq = self._actual.q
-        if tcp is None:
-            tcp = self.TCP
-        J = self.Kinmodel(qq, tcp=tcp)[-1]
+        tcp = self.TCP if tcp is None else tcp
+        _, R, J = self.Kinmodel(qq, tcp=tcp, out="pR")
 
         # Transform Jacobian to the correct task space
         if check_option(task_space, "World"):
-            J = self.WorldToBase(J)
+            J = self.BaseToWorld(J)
+        elif check_option(task_space, "Object"):
+            J = self.BaseToWorld(J)
+            J = self.WorldToObject(J)
+        elif check_option(task_space, "Tool"):
+            RC = np.block([[R if i == j else np.zeros((3, 3)) for j in range(2)] for i in range(2)]).T
+            J = RC @ J
         elif check_option(task_space, "Robot"):
             pass
         else:
             raise ValueError(f"Task space '{task_space}' not supported")
         return J
 
-    def Manipulability(self, q: Optional[JointConfigurationType] = None, task_space: Optional[str] = "Robot", task_DOF: Optional[ArrayLike] = None) -> float:
+    def Manipulability(self, q: Optional[JointConfigurationType] = None, task_space: str = "Robot", task_dof: ArrayLike = np.ones(6)) -> float:
         """
         Compute the manipulability measure of the robot at a given joint configuration.
 
@@ -7462,35 +8187,55 @@ class robot(rbs_object):
         q : JointConfigurationType, optional
             Joint positions (nj,).
         task_space : str, optional
-            The task space frame to use for the Jacobian, by default "Robot".
-        task_DOF : ArrayLike, optional
-            Task Degrees of Freedom (DOF) for the manipulability calculation, by default all 6 DOF are considered.
-
+            Task space used for a reduced task. It is ignored when ``task_dof``
+            equals ``[1, 1, 1, 1, 1, 1]``. Default is ``"Robot"``.
+        task_dof : ArrayLike, optional
+            Six-element task mask. Default is all task dimensions.
         Returns
         -------
         float
-            Manipulability measure, which is the square root of the determinant of the Jacobian matrix.
+            Yoshikawa measure of the Jacobian rows selected by ``task_dof``.
         """
         if q is not None:
             qq = self.jointvar(q)
         else:
             qq = self._actual.q
-        if task_space is None:
-            task_space = self._default.TaskSpace
-        if task_DOF is None:
-            task_DOF = self._default.TaskDOF
+        task_dof = vector(task_dof, dim=6)
+        jacobian_space = "Robot" if np.array_equal(task_dof, np.ones(6)) else task_space
+        J = self.Jacobi(qq, task_space=jacobian_space)
+        return manipulability(J, task_space=jacobian_space, task_dof=task_dof)
+
+    def DirectionalManipulability(self, q: Optional[JointConfigurationType] = None, dir: Optional[Velocity3DType] = None, task_space: str = "Robot", task_dof: ArrayLike = np.ones(6)) -> float:
+        """
+        Compute the directional manipulability measure of the robot at a given
+        joint configuration along a specified direction.
+
+        Parameters
+        ----------
+        q : JointConfigurationType, optional
+            Joint positions (nj,).
+        dir : Velocity3DType, optional
+            Six-dimensional direction along which to compute directional
+            manipulability. The default is ``np.ones(6)``.
+        task_space : str, optional
+            Task space used for a reduced task. It is ignored when ``task_dof``
+            equals ``[1, 1, 1, 1, 1, 1]``. Default is ``"Robot"``.
+        task_dof : ArrayLike, optional
+            Six-element task mask. Default is all task dimensions.
+        Returns
+        -------
+        float
+            Norm of the selected Jacobian projected along the normalized
+            active components of ``dir``.
+        """
+        if q is not None:
+            qq = self.jointvar(q)
         else:
-            task_DOF = vector(task_DOF, dim=6)
-
-        # Get the Jacobian matrix for the given joint positions
-        J = self.Jacobi(qq, task_space=task_space)
-
-        # Extract the active DOF from the Jacobian
-        Sind = np.where(np.asarray(task_DOF) > 0)[0]
-        JJ = J[Sind, :]
-
-        # Compute the manipulability as the square root of the determinant of JJ * JJ^T
-        return np.sqrt(np.linalg.det(JJ @ JJ.T))
+            qq = self._actual.q
+        task_dof = vector(task_dof, dim=6)
+        jacobian_space = "Robot" if np.array_equal(task_dof, np.ones(6)) else task_space
+        J = self.Jacobi(qq, task_space=jacobian_space)
+        return directional_manipulability(J, dir=dir, task_space=jacobian_space, task_dof=task_dof)
 
     def JointDistance(self, q: JointConfigurationType, state: str = "Actual") -> JointConfigurationType:
         """
@@ -7604,10 +8349,7 @@ class robot(rbs_object):
             - Distance to lower joint limits (nj,).
             - Distance to upper joint limits (nj,).
         """
-        if q is None:
-            q = self._actual.q
-        else:
-            q = self.jointvar(q)
+        q = self._actual.q if q is None else self.jointvar(q)
         dqUp = self.q_max - q
         dqLow = q - self.q_min
         dq = np.fmin(dqLow, dqUp)
@@ -7714,8 +8456,7 @@ class robot(rbs_object):
         """
         if self.CameraFrame is None:
             return None
-        if out is None:
-            out = self._default.TaskPoseForm
+        out = self._default.TaskPoseForm if out is None else out
         return map_pose(T=self.CameraFrame, out=out)
 
     # F/T sensor
@@ -7772,10 +8513,8 @@ class robot(rbs_object):
         Pose3DType or HomogeneousMatrixType or Vector3DType or QuaternionType or RotationMatrixType
             The current FT sensor pose in the specified task space and output form.
         """
-        if out is None:
-            out = self._default.TaskPoseForm
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        out = self._default.TaskPoseForm if out is None else out
+        task_space = self._default.TaskSpace if task_space is None else task_space
         _T = self.GetPose(state="Actual", task_space="World", out="T") @ np.linalg.inv(self.TCP) @ self.FTFrame
         if check_option(task_space, "World"):
             pass
@@ -7859,8 +8598,7 @@ class robot(rbs_object):
         """
         if self.FTSensorFrame is None:
             return None
-        if out is None:
-            out = self._default.TaskPoseForm
+        out = self._default.TaskPoseForm if out is None else out
         return map_pose(T=self.FTSensorFrame, out=out)
 
     def GetFTSensorPose(self, out: Optional[str] = None, task_space: Optional[str] = None) -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]:
@@ -7883,10 +8621,8 @@ class robot(rbs_object):
             _frame = self.TCP
         else:
             _frame = self.FTSensorFrame
-        if out is None:
-            out = self._default.TaskPoseForm
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        out = self._default.TaskPoseForm if out is None else out
+        task_space = self._default.TaskSpace if task_space is None else task_space
         _T = self.GetPose(state="Actual", out="T") @ np.linalg.inv(self.TCP) @ _frame
         if check_option(task_space, "World"):
             pass
@@ -8014,8 +8750,7 @@ class robot(rbs_object):
         """
         tools, default_tool_name = load_tools_from_yaml(tool_yaml_file)
 
-        if tool_name is None:
-            tool_name = default_tool_name
+        tool_name = default_tool_name if tool_name is None else tool_name
         if tool_name not in tools.keys():
             self.Message(f"Tool not available!\n Available tools: {list(tools.keys())}")
             return
@@ -8110,7 +8845,7 @@ class robot(rbs_object):
         return map_pose(T=self.TCPGripper, out=out)
 
     # Object
-    def SetObject(self, x: Optional[Union[Pose3DType, HomogeneousMatrixType]] = None) -> None:
+    def SetObjectFrame(self, x: Optional[Union[Pose3DType, HomogeneousMatrixType]] = None) -> None:
         """
         Set the object pose in the robot's coordinate system.
 
@@ -8123,10 +8858,7 @@ class robot(rbs_object):
         -------
         None
         """
-        if x is None:
-            _x = self.BaseToWorld(self._actual.x)
-        else:
-            _x = self.spatial(x)
+        _x = self.BaseToWorld(self._actual.x) if x is None else self.spatial(x)
 
         if _x.shape == (4, 4):
             _T = _x
@@ -8137,7 +8869,7 @@ class robot(rbs_object):
 
         self.TObject = _T
 
-    def GetObject(self, out: str = "T", task_space: Optional[str] = None) -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]:
+    def GetObjectFrame(self, out: str = "T", task_space: Optional[str] = None) -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, QuaternionType, RotationMatrixType]:
         """
         Get the object pose in the specified task space.
 
@@ -8158,8 +8890,7 @@ class robot(rbs_object):
         ValueError
             If the task space is not recognized or the output format is not supported.
         """
-        if task_space is None:
-            task_space = self._default.TaskSpace
+        task_space = self._default.TaskSpace if task_space is None else task_space
 
         _T = self.TObject
 
@@ -8391,7 +9122,8 @@ class robot(rbs_object):
         """
         self.GetState()
         while np.linalg.norm(self._actual.qdot) > eps:
-            self.GetState()
+            self._sleep(self.tsamp)
+            self.Update()
 
     def WaitUntilDone(self, timeout: Optional[float] = None) -> int:
         """
@@ -8447,8 +9179,7 @@ class robot(rbs_object):
             return MotionResultCodes.ACTIVE_THREADS.value
 
         self.DebugMessage(f"Wait for {wait:.3f}s")
-        if dt is None:
-            dt = self.tsamp
+        dt = self.tsamp if dt is None else dt
         tx = self.simtime()
         imode = self._command.mode
         self._command.mode = CommandModeCodes.WAIT.value
@@ -8629,7 +9360,7 @@ def isrobot(obj: object) -> bool:
     return isinstance(obj, robot)
 
 
-def manipulability(J: JacobianType) -> float:
+def manipulability(J: JacobianType, task_space: str = "Robot", task_dof: ArrayLike = np.ones(6)) -> float:
     """
     Calculate the manipulability of a robot based on its Jacobian matrix.
 
@@ -8639,9 +9370,14 @@ def manipulability(J: JacobianType) -> float:
     Parameters
     ----------
     J : JacobianType
-        The Jacobian matrix of the robot. It is expected to have shape (m, n),
-        where m is the number of task space dimensions and n is the number of
-        degrees of freedom.
+        Full geometric Jacobian with shape ``(6, n)``. For a reduced task it
+        must already be expressed in ``task_space``.
+    task_space : str, optional
+        Declared frame of ``J`` for a reduced task. This function does not
+        transform the supplied matrix. The argument is ignored when all task
+        dimensions are enabled. Default is ``"Robot"``.
+    task_dof : ArrayLike, optional
+        Six-element task mask. Default is all task dimensions.
 
     Returns
     -------
@@ -8649,7 +9385,63 @@ def manipulability(J: JacobianType) -> float:
         The manipulability measure, which is a scalar value representing the
         robot's ability to move in all directions within the task space.
     """
-    return np.sqrt(np.linalg.det(J @ J.T))
+    J = np.asarray(J)
+    if J.ndim != 2 or J.shape[0] != 6:
+        raise ValueError(f"J must have shape (6, n), but has shape {J.shape}")
+    task_dof = vector(task_dof, dim=6)
+    active = np.asarray(task_dof) > 0
+    if not np.any(active):
+        raise ValueError("task_dof must enable at least one task dimension")
+    if not np.array_equal(task_dof, np.ones(6)) and not any(check_option(task_space, space) for space in ("Robot", "World", "Object", "Tool")):
+        raise ValueError(f"Task space '{task_space}' not supported")
+    JJ = J[active, :]
+    return float(np.sqrt(max(0.0, np.linalg.det(JJ @ JJ.T))))
+
+
+def directional_manipulability(J: JacobianType, dir: Optional[Velocity3DType] = None, task_space: str = "Robot", task_dof: ArrayLike = np.ones(6)) -> float:
+    """
+    Calculate the directional manipulability of a robot based on its Jacobian matrix and a specified direction.
+
+    The direction is normalized after applying ``task_dof``. The returned
+    measure is the norm of the selected Jacobian projected along that direction.
+
+    Parameters
+    ----------
+    J : JacobianType
+        Full geometric Jacobian with shape ``(6, n)``. For a reduced task it
+        must already be expressed in ``task_space``.
+    dir : Velocity3DType, optional
+        The six-dimensional direction along which manipulability is evaluated.
+        The default is ``np.ones(6)``.
+    task_space : str, optional
+        Declared frame of ``J`` and ``dir`` for a reduced task. This function
+        does not transform the supplied values. The argument is ignored when
+        all task dimensions are enabled. Default is ``"Robot"``.
+    task_dof : ArrayLike, optional
+        Six-element task mask. Default is all task dimensions.
+
+    Returns
+    -------
+    float
+        The manipulability measure, which is a scalar value representing the
+        robot's ability to move in all directions within the task space.
+    """
+    J = np.asarray(J)
+    if J.ndim != 2 or J.shape[0] != 6:
+        raise ValueError(f"J must have shape (6, n), but has shape {J.shape}")
+    task_dof = vector(task_dof, dim=6)
+    active = np.asarray(task_dof) > 0
+    if not np.any(active):
+        raise ValueError("task_dof must enable at least one task dimension")
+    if not np.array_equal(task_dof, np.ones(6)) and not any(check_option(task_space, space) for space in ("Robot", "World", "Object", "Tool")):
+        raise ValueError(f"Task space '{task_space}' not supported")
+    direction = np.ones(6) if dir is None else vector(dir, dim=6)
+    direction = direction[active]
+    direction_norm = np.linalg.norm(direction)
+    if not np.isfinite(direction_norm) or direction_norm == 0:
+        raise ValueError("dir must be finite and non-zero in the active task dimensions")
+    Jdir = (direction / direction_norm) @ J[active, :]
+    return float(np.linalg.norm(Jdir))
 
 
 def dkin(
@@ -8729,7 +9521,7 @@ def ikin(
     max_iterations: int = 1000,
     pos_err: float = 0.0001,
     ori_err: float = 0.001,
-    task_DOF: ArrayLike = np.array([1, 1, 1, 1, 1, 1]),
+    task_dof: ArrayLike = np.array([1, 1, 1, 1, 1, 1]),
     null_space_task: str = "None",
     q_min: Optional[JointConfigurationType] = None,
     q_max: Optional[JointConfigurationType] = None,
@@ -8737,8 +9529,13 @@ def ikin(
     v_ns: Optional[JointConfigurationType] = None,
     qdot_ns: Optional[JointConfigurationType] = None,
     x_opt: Optional[Pose3DType] = None,
+    dir: Optional[Velocity3DType] = None,
     Kp: float = 10,
     Kns: float = 1,
+    Kns_joint_limit: float = 10,
+    joint_limit_margin: float = 0.1,
+    pinv_lambda: float = 0,
+    ns_qd_stop: float = np.inf,
     save_path: bool = False,
 ) -> Union[Tuple[JointConfigurationType, int], Tuple[JointPathType, int]]:
     """
@@ -8765,7 +9562,7 @@ def ikin(
         Position error tolerance. Default is 0.0001.
     ori_err : float, optional
         Orientation error tolerance. Default is 0.001.
-    task_DOF : ArrayLike, optional
+    task_dof : ArrayLike, optional
         Degrees of freedom for the task (6,). Default is all 6 DOFs.
     null_space_task : str, optional
         Type of null-space task. Default is "None". Other options include "Manipulability", "JointLimits", etc.
@@ -8781,10 +9578,24 @@ def ikin(
         Joint velocity for the null-space task (nj,). Default is None.
     x_opt : Pose3DType, optional
         Optimal task pose for pose optimization tasks. Default is None.
+    dir : Velocity3DType, optional
+        Direction vector for directional manipulability tasks. If omitted,
+        the current Robot-frame task error is used. If its norm in the active
+        ``task_dof`` directions is below ``_default.MinDirectionNorm``, the
+        objective gradient is zero.
     Kp : float, optional
         Proportional gain for task-space control. Default is 10.
     Kns : float, optional
         Proportional gain for null-space task. Default is 1.
+    Kns_joint_limit : float, optional
+        Joint-limit avoidance gain. Default is 10.
+    joint_limit_margin : float, optional
+        Joint-limit activation margin in normalized joint coordinates. Default is 0.1.
+    pinv_lambda : float, optional
+        Damping factor for the task Jacobian pseudo-inverse. Default is 0.
+    ns_qd_stop : float, optional
+        Required null-space velocity norm at convergence. The default ``np.inf``
+        disables this additional stopping condition.
     save_path : bool, optional
         Flag to save the joint path during the iterations. Default is False.
 
@@ -8795,123 +9606,137 @@ def ikin(
         when `save_path=True`.
     """
     rx = x2x(x)
-    q0 = rbs_type(q0)
-    nj = q0.shape[0]
+    qq = rbs_type(q0)
+    nj = qq.shape[0]
 
-    # Initialize null-space task values if not provided
-    if v_ns is None:
-        v_ns = np.zeros(6)
-    if qdot_ns is None:
-        qdot_ns = np.zeros(nj)
-
-    # Ensure joint limits are provided
     if q_min is None or q_max is None:
         raise ValueError("Joint limits q_min and q_max have to be defined")
+    q_min = vector(q_min, dim=nj)
+    q_max = vector(q_max, dim=nj)
+    if np.any(q_max <= q_min):
+        raise ValueError("q_max must be greater than q_min for every joint")
+    if not 0 < joint_limit_margin < 1:
+        raise ValueError("joint_limit_margin must be greater than 0 and less than 1")
+    if pinv_lambda < 0:
+        raise ValueError("pinv_lambda must be non-negative")
+    if ns_qd_stop < 0:
+        raise ValueError("ns_qd_stop must be non-negative")
 
-    task_DOF = vector(task_DOF, dim=6)
+    task_dof = vector(task_dof, dim=6)
 
     # Handle different null-space tasks
     if check_option(null_space_task, "None"):
         pass
     elif check_option(null_space_task, "Manipulability"):
         pass
+    elif check_option(null_space_task, "DirectionalManipulability"):
+        dir = None if dir is None else vector(dir, dim=6)
+        min_direction_norm = _default().MinDirectionNorm
     elif check_option(null_space_task, "JointLimits"):
         q_opt = (q_max + q_min) / 2
     elif check_option(null_space_task, "ConfOptimization"):
         if q_opt is None:
-            raise ValueError("Optimal joint configuration q_opt has to be defined")
-        q_opt = vector(q_opt, dim=nj)
+            null_space_task = "None"
+        else:
+            q_opt = vector(q_opt, dim=nj)
     elif check_option(null_space_task, "PoseOptimization"):
         if x_opt is None:
-            raise ValueError("Optimal task pose x_opt has to be defined")
-        x_opt = x2x(x_opt)
+            null_space_task = "None"
+        else:
+            x_opt = x2x(x_opt)
     elif check_option(null_space_task, "TaskVelocity"):
-        rv = vector(v_ns, dim=6)
+        v_ns = np.zeros(6) if v_ns is None else vector(v_ns, dim=6)
     elif check_option(null_space_task, "JointVelocity"):
-        rqdn = vector(qdot_ns, dim=nj)
+        qdot_ns = np.zeros(nj) if qdot_ns is None else vector(qdot_ns, dim=nj)
+    elif check_option(null_space_task, "TrackPath"):
+        pass
     else:
         raise ValueError(f"Null-space task '{null_space_task}' not supported")
-
-    # Initialize error tolerances
-    _max_err = np.ones(6)
-    _max_err[:3] = pos_err
-    _max_err[3:] = ori_err
 
     rp = copy.deepcopy(rx[:3])
     rR = copy.deepcopy(q2r(rx[3:]))
     _iterations = 0
-    qq = q0
 
-    # Optionally save joint path
     if save_path:
-        q_path = q0.reshape((1, nj))
+        q_path = qq.reshape((1, nj))
 
-    Sind = np.where(np.asarray(task_DOF) > 0)[0]
-    uNS = np.zeros(nj)
-
+    Sind = np.where(np.asarray(task_dof) > 0)[0]
     while True:
         p, R, J = kinmodel(qq, tcp=tcp, out="pR")
         ep = rp - p
         eR = qerr(r2q(rR @ R.T))
         ee = np.hstack((ep, eR))
 
-        # Check for convergence
-        if np.all(np.abs(ee) < _max_err):
-            if save_path:
-                return q_path, 0
-            else:
-                return qq, 0
-
         ux = Kp * ee
         ux = ux[Sind]
         JJ = J[Sind, :]
-        Jp = np.linalg.pinv(JJ)
+        Jp = damped_pinv(JJ, pinv_lambda) if pinv_lambda > 0 else np.linalg.pinv(JJ)
         NS = np.eye(nj) - Jp @ JJ
+
+        normalized_q = (qq - (q_max + q_min) / 2) * 2 / (q_max - q_min)
+        qdn_limit = -Kns_joint_limit * u_shaped_gain(normalized_q, margin=joint_limit_margin) * np.sign(normalized_q)
 
         # Compute null-space velocity based on selected task
         if check_option(null_space_task, "None"):
             qdn = np.zeros(nj)
+            qdn_limit = np.zeros(nj)
         elif check_option(null_space_task, "Manipulability"):
-            fun = lambda q: manipulability(kinmodel(q, tcp=tcp)[1])
+            fun = lambda q: manipulability(kinmodel(q, tcp=tcp)[1], task_space="Robot", task_dof=task_dof)
             qdotn = grad(fun, qq)
+            qdn = Kns * qdotn
+        elif check_option(null_space_task, "DirectionalManipulability"):
+            direction = ee if dir is None else dir
+            if np.linalg.norm(direction[Sind]) < min_direction_norm:
+                qdotn = np.zeros(nj)
+            else:
+                fun = lambda q: directional_manipulability(kinmodel(q, tcp=tcp)[1], dir=direction, task_space="Robot", task_dof=task_dof)
+                qdotn = grad(fun, qq)
             qdn = Kns * qdotn
         elif check_option(null_space_task, "JointLimits"):
             qdn = Kns * (q_opt - qq)
         elif check_option(null_space_task, "ConfOptimization"):
-            qdn = Kns * (q_opt - qq)
+            qdn = np.zeros(nj)
+            valid_q_opt = ~np.isnan(q_opt)
+            qdn[valid_q_opt] = Kns * (q_opt[valid_q_opt] - qq[valid_q_opt])
         elif check_option(null_space_task, "PoseOptimization"):
             een = xerr(x_opt, map_pose(p=p, R=R))
             qdn = Kns * np.linalg.pinv(J) @ een
         elif check_option(null_space_task, "TaskVelocity"):
-            qdn = np.linalg.pinv(J) @ rv
+            qdn = np.linalg.pinv(J) @ v_ns
         elif check_option(null_space_task, "JointVelocity"):
-            qdn = rqdn
+            qdn = qdot_ns
+        elif check_option(null_space_task, "TrackPath"):
+            qdn = Kns * np.linalg.pinv(J) @ ee
 
-        # Update joint velocities and positions
-        uNS = NS @ qdn
-        u = Jp @ ux + uNS
-        qq = qq + u * tsamp
+        uNS_target = NS @ (qdn + qdn_limit)
+        u = Jp @ ux + uNS_target
+        rq = qq + u * tsamp
 
+        if np.any(rq > q_max) or np.any(rq < q_min):
+            print(f"Joint limits reached: {rq}")
+            if save_path:
+                return q_path, MotionResultCodes.JOINT_LIMITS.value
+            return np.full(nj, np.nan), MotionResultCodes.JOINT_LIMITS.value
+
+        qq = rq
         if save_path:
             q_path = np.vstack((q_path, qq))
 
-        # Check for joint limits
-        if np.any(q_max - qq < 0) or np.any(qq - q_min < 0):
-            print(f"Joint limits reached: {qq}")
-            qq = np.nan * qq
+        position_indices = Sind[Sind < 3]
+        orientation_indices = Sind[Sind >= 3]
+        epn = np.linalg.norm(ee[position_indices])
+        eRn = np.linalg.norm(ee[orientation_indices])
+        if epn < pos_err and eRn < ori_err and np.linalg.norm(uNS_target) < ns_qd_stop:
             if save_path:
-                return q_path, MotionResultCodes.JOINT_LIMITS.value
-            else:
-                return qq, MotionResultCodes.JOINT_LIMITS.value
+                return q_path, MotionResultCodes.MOTION_SUCCESS.value
+            return qq, MotionResultCodes.MOTION_SUCCESS.value
 
         _iterations += 1
         if _iterations > max_iterations:
             print(f"No solution found in {_iterations} iterations")
-            qq = np.nan * qq
             if save_path:
                 return q_path, MotionResultCodes.NOT_FEASIBLE.value
-            else:
-                return qq, MotionResultCodes.NOT_FEASIBLE.value
+            return qq, MotionResultCodes.NOT_FEASIBLE.value
 
 
 def ikinpath(
@@ -8923,7 +9748,7 @@ def ikinpath(
     max_iterations: int = 1000,
     pos_err: float = 0.001,
     ori_err: float = 0.001,
-    task_DOF: ArrayLike = np.array([1, 1, 1, 1, 1, 1]),
+    task_dof: ArrayLike = np.array([1, 1, 1, 1, 1, 1]),
     null_space_task: str = "None",
     q_min: Optional[JointConfigurationType] = None,
     q_max: Optional[JointConfigurationType] = None,
@@ -8931,8 +9756,13 @@ def ikinpath(
     v_ns: Optional[JointConfigurationType] = None,
     qdot_ns: Optional[JointConfigurationType] = None,
     x_opt: Optional[Pose3DType] = None,
+    dir: Optional[Velocity3DType] = None,
     Kp: float = 10,
     Kns: float = 1,
+    Kns_joint_limit: float = 10,
+    joint_limit_margin: float = 0.1,
+    pinv_lambda: float = 0,
+    ns_qd_stop: float = np.inf,
 ) -> Tuple[JointPathType, int]:
     """
     Inverse kinematics for a path.
@@ -8957,7 +9787,7 @@ def ikinpath(
         Position error tolerance. Default is 0.001.
     ori_err : float, optional
         Orientation error tolerance. Default is 0.001.
-    task_DOF : ArrayLike, optional
+    task_dof : ArrayLike, optional
         Degrees of freedom for the task (6,). Default is all 6 DOFs.
     null_space_task : str, optional
         Type of null-space task. Default is "None". Other options include "Manipulability", "JointLimits", etc.
@@ -8973,10 +9803,21 @@ def ikinpath(
         Joint velocity for the null-space task (nj,). Default is None.
     x_opt : Pose3DType, optional
         Optimal task pose for pose optimization tasks. Default is None.
+    dir : Velocity3DType, optional
+        Direction vector for directional manipulability tasks. If omitted,
+        the current task-space error is used.
     Kp : float, optional
         Proportional gain for task-space control. Default is 10.
     Kns : float, optional
         Proportional gain for null-space task. Default is 1.
+    Kns_joint_limit : float, optional
+        Joint-limit avoidance gain. Default is 10.
+    joint_limit_margin : float, optional
+        Joint-limit activation margin in normalized coordinates. Default is 0.1.
+    pinv_lambda : float, optional
+        Damping factor for the task Jacobian pseudo-inverse. Default is 0.
+    ns_qd_stop : float, optional
+        Required null-space velocity norm at convergence.
 
     Returns
     -------
@@ -9007,19 +9848,25 @@ def ikinpath(
                 _q,
                 kinmodel,
                 tcp=tcp,
+                tsamp=tsamp,
                 q_min=q_min,
                 q_max=q_max,
                 max_iterations=max_iterations,
                 pos_err=pos_err,
                 ori_err=ori_err,
-                task_DOF=task_DOF,
+                task_dof=task_dof,
                 null_space_task=null_space_task,
                 q_opt=q_opt,
                 v_ns=v_ns,
                 qdot_ns=qdot_ns,
                 x_opt=x_opt,
+                dir=dir,
                 Kp=Kp,
                 Kns=Kns,
+                Kns_joint_limit=Kns_joint_limit,
+                joint_limit_margin=joint_limit_margin,
+                pinv_lambda=pinv_lambda,
+                ns_qd_stop=ns_qd_stop,
             )
             # If error occurs, return the current path and error code
             if _tmperr != 0:

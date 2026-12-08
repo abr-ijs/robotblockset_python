@@ -3,7 +3,7 @@
 This module defines Denavit-Hartenberg (DH) parameter dictionaries for a set of common
 industrial robot arms, including:
 
-- Franka Emika Panda
+- Franka Emika Panda and Franka Research 3 (FR3)
 - KUKA LBR iiwa and LWR
 - Universal Robots UR5, UR10, UR5e, UR10e
 - Mitsubishi PA10

@@ -1850,7 +1850,7 @@ def gen_gravmodel_mjcf(robot_name: str, xml_path: str, description: Optional[str
     print(f"Gravity model for '{robot_name}' from MJCF has been generated in {filename}.")
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover  
     from robotblockset.robot_dh_parameters import panda, iiwa, lwr, ur10, ur5, ur10e, ur5e, pa10, jaco2
 
     models_filename = "test_robot_models.py"

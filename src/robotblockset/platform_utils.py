@@ -226,7 +226,7 @@ def reconfigure_base_from_tcp(
     platform: platform,
     base_goal_mode: str = "reconfigure",
     yaw_axis: float = 0.0,
-    task_DOF: ArrayLike = np.array([0, 0, 1, 1, 1, 0]),
+    task_dof: ArrayLike = np.array([0, 0, 1, 1, 1, 0]),
     null_space_task: str = "JointLimit",
     Kns: float = 100,
     pos_err: float = -1,
@@ -257,7 +257,7 @@ def reconfigure_base_from_tcp(
     yaw_axis : float, optional
         Direction angle in the TCP ``xy`` plane, in radians, used when
         ``base_goal_mode`` is ``"tcp_direction"``.
-    task_DOF : ArrayLike, optional
+    task_dof : ArrayLike, optional
         solver.
     null_space_task : str, optional
         solver.
@@ -296,7 +296,7 @@ def reconfigure_base_from_tcp(
 
     x0 = robot.GetPose(task_space="Robot")
     q0: JointConfigurationType = robot.q_ref.copy()
-    qq = robot.IKin(x0, q0=robot.q_ref, task_space="Robot", task_DOF=task_DOF, null_space_task=null_space_task, Kns=Kns, pos_err=pos_err)[0]
+    qq = robot.IKin(x0, q0=robot.q_ref, task_space="Robot", task_dof=task_dof, null_space_task=null_space_task, Kns=Kns, pos_err=pos_err)[0]
 
     x1 = robot.Kinmodel(qq)[0]
 

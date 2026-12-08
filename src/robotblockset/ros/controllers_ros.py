@@ -645,7 +645,7 @@ class cartesian_impedance_controller(ros_controller_interface, cartesian_control
         msg.data = True
         self.cart_activate_publisher.publish(msg)
 
-    def GoTo_X(self, x: Pose3DType, xdot: Velocity3DType, trq: WrenchType, wait: float, **kwargs: Any) -> None:
+    def GoTo_X(self, x: Pose3DType, v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, **kwargs: Any) -> None:
         """
         Publish a Cartesian command to the impedance controller.
 
@@ -653,12 +653,13 @@ class cartesian_impedance_controller(ros_controller_interface, cartesian_control
         ----------
         x : Pose3DType
             Cartesian pose target expressed as position and quaternion.
-        xdot : Velocity3DType
-            Cartesian twist command.
-        trq : WrenchType
-            End-effector wrench command.
-        wait : float
-            Wait time associated with the command.
+        v : Velocity3DType, optional
+            Cartesian twist (6,). Defaults to a zero velocity vector.
+        FT : WrenchType, optional
+            Cartesian force/torque (6,). Defaults to a zero wrench vector.
+        wait : float, optional
+            Accepted for API compatibility; this publisher does not wait.
+            Defaults to the attached robot sample time when available.
         **kwargs : Any
             Optional Cartesian compliance overrides:
             ``Kp``, ``Kr``, ``R``, and ``D``.
@@ -667,6 +668,10 @@ class cartesian_impedance_controller(ros_controller_interface, cartesian_control
         -------
         None
         """
+        v = np.zeros(6) if v is None else vector(v, dim=6)
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
+        wait = self._robot.tsamp if wait is None and self._robot is not None else wait
+
 
         kwargs.setdefault("R", self._robot.cartesian_compliance.R)
         kwargs.setdefault("D", self._robot.cartesian_compliance.D)
@@ -692,20 +697,20 @@ class cartesian_impedance_controller(ros_controller_interface, cartesian_control
         cmd_msg.pose.orientation.z = x[6]
 
         # TODO: moznost izklopa, npr. robot.User.SEND_VELOCITY = 1
-        cmd_msg.vel.linear.x = xdot[0]
-        cmd_msg.vel.linear.y = xdot[1]
-        cmd_msg.vel.linear.z = xdot[2]
-        cmd_msg.vel.angular.x = xdot[3]
-        cmd_msg.vel.angular.y = xdot[4]
-        cmd_msg.vel.angular.z = xdot[5]
+        cmd_msg.vel.linear.x = v[0]
+        cmd_msg.vel.linear.y = v[1]
+        cmd_msg.vel.linear.z = v[2]
+        cmd_msg.vel.angular.x = v[3]
+        cmd_msg.vel.angular.y = v[4]
+        cmd_msg.vel.angular.z = v[5]
 
-        cmd_msg.ft.force.x = trq[0]
-        cmd_msg.ft.force.y = trq[1]
-        cmd_msg.ft.force.z = trq[2]
+        cmd_msg.ft.force.x = FT[0]
+        cmd_msg.ft.force.y = FT[1]
+        cmd_msg.ft.force.z = FT[2]
 
-        cmd_msg.ft.torque.x = trq[3]
-        cmd_msg.ft.torque.y = trq[4]
-        cmd_msg.ft.torque.z = trq[5]
+        cmd_msg.ft.torque.x = FT[3]
+        cmd_msg.ft.torque.y = FT[4]
+        cmd_msg.ft.torque.z = FT[5]
 
         # Calculate stiffness matrix
         trM = np.diag(Kp)

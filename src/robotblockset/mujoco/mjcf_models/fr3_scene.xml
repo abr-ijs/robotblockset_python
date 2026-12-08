@@ -7,7 +7,7 @@
 	Copyright 2025 IJS 
 
 ====================================================== -->
-<mujoco model="scene">
+<mujoco model="fr3_scene">
   <compiler angle="radian" meshdir="assets/"/>
 
   <size nkey="1"/>

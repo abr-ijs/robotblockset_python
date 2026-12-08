@@ -19,8 +19,19 @@ from typing import Callable, Optional, Sequence, Tuple, Union
 
 from robotblockset.rbs_typing import ArrayLike
 from robotblockset.trajectories import pathlen, interpPath, interpCartesianPath
-from robotblockset.transformations import qmtimes, qtranspose, xerrnorm
-from robotblockset.tools import vector, gradientPath, gradientCartesianPath
+from robotblockset.transformations import parse_norm_scale, qmtimes, qtranspose, xerrnorm
+from robotblockset.tools import vector, gradientPath, gradientCartesianPath, execution_environment
+
+import itertools
+
+try:
+    import toppra as ta
+    import toppra.constraint as ta_constraint
+    import toppra.algorithm as ta_algorithm
+except ImportError:
+    ta = None
+    ta_constraint = None
+    ta_algorithm = None
 
 
 class path_constraints:
@@ -28,26 +39,27 @@ class path_constraints:
     A class to define constraints on the path motion, including:
     - Maximum velocity and acceleration in Cartesian and joint spaces.
 
-    Attributes
-    ----------
-    xdnmax : float, optional
-        Maximum path velocity in Cartesian space.
-    xddnmax : float, optional
-        Maximum path acceleration in Cartesian space.
-    xdmax : np.ndarray, optional
-        Maximum velocity in Cartesian space.
-    xddmax : np.ndarray, optional
-        Maximum acceleration in Cartesian space.
-    qdmax : np.ndarray, optional
-        Maximum joint velocity.
-    qddmax : np.ndarray, optional
-        Maximum joint acceleration.
     """
 
     def __init__(self) -> None:
         """
         Initialize an empty set of path velocity and acceleration constraints.
 
+        Attributes
+        ----------
+        xdnmax : float, optional
+            Maximum path velocity in Cartesian space.
+        xddnmax : float, optional
+            Maximum path acceleration in Cartesian space.
+        xdmax : np.ndarray, optional
+            Maximum velocity in Cartesian space.
+        xddmax : np.ndarray, optional
+            Maximum acceleration in Cartesian space.
+        qdmax : np.ndarray, optional
+            Maximum joint velocity.
+        qddmax : np.ndarray, optional
+            Maximum joint acceleration.
+            
         Returns
         -------
         None
@@ -113,7 +125,7 @@ class path_kinematics:
     velocities, and accelerations, along with their corresponding Jacobians.
     """
 
-    def __init__(self, path: ArrayLike, path_s: Optional[ArrayLike] = None, path_q: Optional[ArrayLike] = None, Cartesian: bool = False, dkin: Optional[Callable[..., Tuple[np.ndarray, np.ndarray]]] = None, ds: float = 0.001, scale: Union[float, Sequence[float]] = (1.0, 1.0)) -> None:
+    def __init__(self, path: ArrayLike, path_s: Optional[ArrayLike] = None, path_q: Optional[ArrayLike] = None, Cartesian: bool = False, dkin: Optional[Callable[..., Tuple[np.ndarray, np.ndarray]]] = None, ds: float = 0.001, norm_scale: Union[float, ArrayLike] = 1.0) -> None:
         """
         Initialize the path kinematics model used for trajectory optimization.
 
@@ -131,8 +143,10 @@ class path_kinematics:
             Direct kinematics function used to map joint states to task space and Jacobians.
         ds : float, optional
             Step size used for numerical differentiation along the path.
-        scale : float or sequence of float, optional
-            Scale factors used in SE(3) path-length and error computations.
+        norm_scale : float or list of float or numpy.ndarray, optional
+            Finite, nonnegative factors ``[position, orientation]``. A scalar
+            means ``[1.0, norm_scale]``. Default is 1.0; zero excludes a part.
+            The combined norm is ``sqrt((sp * ||ep||)**2 + (sr * ||er||)**2)``.
 
         Returns
         -------
@@ -140,6 +154,7 @@ class path_kinematics:
             This constructor initializes the path kinematics object in place.
         """ """Kinematic quantities along a parameterized path."""
 
+        norm_scale_array = parse_norm_scale(norm_scale)
         path = np.asarray(path, dtype=float)
 
         if path.ndim != 2:
@@ -155,7 +170,7 @@ class path_kinematics:
             raise ValueError("A Cartesian path must have shape (n, 7)")
 
         if path_s is None:
-            path_s_array = pathlen(path, Cartesian=Cartesian, scale=scale if Cartesian else None)
+            path_s_array = pathlen(path, Cartesian=Cartesian, norm_scale=norm_scale_array)
         else:
             path_s_array = np.asarray(path_s, dtype=float)
             if path_s_array.ndim != 1:
@@ -178,21 +193,13 @@ class path_kinematics:
             if path_q.shape[0] != path.shape[0]:
                 raise ValueError(f"path and path_q are inconsistent: " f"path={path.shape}, path_q={path_q.shape}")
 
-        if np.isscalar(scale):
-            scale_array = np.array([1.0, float(scale)])
-        else:
-            scale_array = np.asarray(scale, dtype=float)
-
-            if scale_array.shape != (2,):
-                raise ValueError(f"scale must be scalar or have shape (2,), " f"got {scale_array.shape}")
-
         self.path_s = path_s_array
         self.path = path
         self.path_q = path_q
         self.Cartesian = Cartesian
         self.dkin = dkin
         self.ds = float(ds)
-        self.scale = scale_array
+        self.norm_scale = norm_scale_array
 
         self.x: Optional[np.ndarray] = None
         self.sJ: Optional[np.ndarray] = None
@@ -369,11 +376,11 @@ def accbounds(sd: float, path_kin: path_kinematics, path_con: path_constraints, 
     sdd_xddnmin = -np.inf
     if path_con.xddnmax is not None and calc_option & (1 << 0):
         if path_kin.Cartesian:
-            fxddn = lambda sdd: xerrnorm(sJ * sdd + sJd * sd**2, path_kin.scale)
-            fxddn1 = lambda sdd: np.abs(xerrnorm(sJ * sdd + sJd * sd**2, path_kin.scale) - path_con.xddnmax)
+            fxddn = lambda sdd: xerrnorm(sJ * sdd + sJd * sd**2, path_kin.norm_scale)
+            fxddn1 = lambda sdd: np.abs(xerrnorm(sJ * sdd + sJd * sd**2, path_kin.norm_scale) - path_con.xddnmax)
         else:
-            fxddn = lambda sdd: xerrnorm(J @ sJ * sdd + (J @ sJd + Jd @ sJ) * sd**2, path_kin.scale)
-            fxddn1 = lambda sdd: np.abs(xerrnorm(J @ sJ * sdd + (J @ sJd + Jd @ sJ) * sd**2, path_kin.scale) - path_con.xddnmax)
+            fxddn = lambda sdd: xerrnorm(J @ sJ * sdd + (J @ sJd + Jd @ sJ) * sd**2, path_kin.norm_scale)
+            fxddn1 = lambda sdd: np.abs(xerrnorm(J @ sJ * sdd + (J @ sJd + Jd @ sJ) * sd**2, path_kin.norm_scale) - path_con.xddnmax)
 
         sdd_xddn0 = fmin(fxddn, 0, disp=0)[0]
         sdd_xddn1 = fminbound(fxddn1, sdd_xddn0 - 10, sdd_xddn0 + 20)
@@ -492,19 +499,21 @@ def velbounds(path_kin: path_kinematics, path_con: path_constraints) -> np.ndarr
         sd_xdn = np.inf
     else:
         if path_kin.Cartesian:
-            fxdn = lambda sd: np.abs(xerrnorm(sJ * sd, path_kin.scale) - path_con.xdnmax)
+            fxdn = lambda sd: np.abs(xerrnorm(sJ * sd, path_kin.norm_scale) - path_con.xdnmax)
         else:
-            fxdn = lambda sd: np.abs(xerrnorm(JsJ * sd, path_kin.scale) - path_con.xdnmax)
+            fxdn = lambda sd: np.abs(xerrnorm(JsJ * sd, path_kin.norm_scale) - path_con.xdnmax)
         sd_xdn = fmin(fxdn, 0, disp=0)[0]
 
     # Bounds on sd due to xdmax
     if path_con.xdmax is None or J is None:
         sd_xd = np.inf
     else:
-        if path_kin.Cartesian:
-            sd_xd = np.min(np.abs(path_con.xdmax / sJ))
-        else:
-            sd_xd = np.min(np.abs(path_con.xdmax / JsJ))
+        derivative = sJ if path_kin.Cartesian else JsJ
+        # A stationary component imposes no path-speed bound, even for a zero limit.
+        bounds = np.divide(path_con.xdmax, derivative,
+                           out=np.full_like(derivative, np.inf, dtype=float),
+                           where=derivative != 0)
+        sd_xd = np.min(np.abs(bounds))
 
     # Bounds on sd due to xddmax
     if path_con.xddmax is None or sJd is None or J is None:
@@ -540,10 +549,11 @@ def velbounds(path_kin: path_kinematics, path_con: path_constraints) -> np.ndarr
     if path_con.qdmax is None or (path_kin.Cartesian and J is None):
         sd_qd = np.inf
     else:
-        if path_kin.Cartesian:
-            sd_qd = np.min(np.abs(path_con.qdmax / JisJ))
-        else:
-            sd_qd = np.min(np.abs(path_con.qdmax / sJ))
+        derivative = JisJ if path_kin.Cartesian else sJ
+        bounds = np.divide(path_con.qdmax, derivative,
+                           out=np.full_like(derivative, np.inf, dtype=float),
+                           where=derivative != 0)
+        sd_qd = np.min(np.abs(bounds))
 
     # Bounds on sd due to qddmax
     if path_con.qddmax is None or sJd is None or (path_kin.Cartesian and (J is None or Jd is None)):
@@ -651,6 +661,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
         If no feasible time-optimal trajectory can be found.
     """
 
+    in_notebook = execution_environment() == "jupyter"
     path_s = vector(path_kin.path_s)
     if s0 is None:
         s0 = path_s[0]
@@ -658,7 +669,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
         send = path_s[-1]
 
     # Plot (s,sd) plane
-    if plot:
+    if plot and not in_notebook:
         if sd_bounds is None:
             n = len(path_kin.path_s)
             sd_bounds = np.zeros((n, 5))
@@ -725,7 +736,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
             # make current state last valid point on forward point (s0, sd0)
             s0 = s
             sd0 = sd
-            if plot:
+            if plot and not in_notebook:
                 ln_f[0].remove()
                 ln_f = ax1.plot(sp, sv, "-", color="#00FF00")
                 mr_f[0].remove()
@@ -764,7 +775,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
                     if sd1 < sd / 100:
                         raise RuntimeError("Trajectory time optimization: no solution found because path velocity is almost zero")
 
-                    if plot:
+                    if plot and not in_notebook:
                         mr_f[0].remove()
                         mr_f = ax1.plot(s, sd, "kx")
                         plt.pause(0.01)
@@ -832,7 +843,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
                     sab = np.insert(sab, 0, sdd)
                     tsb = np.insert(tsb, 0, tsamp_back)
 
-                    if plot:
+                    if plot and not in_notebook:
                         ln_b[0].remove()
                         ln_b = ax1.plot(spb, svb, "b")
                         plt.pause(0.01)
@@ -932,7 +943,7 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
                     s = s0
                     sd = sd0
 
-                    if plot:
+                    if plot and not in_notebook:
                         ln_f[0].remove()
                         ln_f = ax1.plot(sp, sv, "-", color="#00FF00")
                         ln_b[0].remove()
@@ -1047,13 +1058,43 @@ def timeopttraj(path_kin: path_kinematics, path_con: path_constraints, s0: float
     sv = interpPath(tt, sv, t)
     sa = interpPath(tt, sa, t)
 
+    # if plot:
+    #     ln_f[0].remove()
+    #     ln_f = ax1.plot(sp, sv, "-", color="#00FF00")
+    #     ln_b[0].remove()
+    #     mr_f[0].remove()
+    #     mr_f0[0].remove()
+    #     plt.pause(0.01)
+
     if plot:
-        ln_f[0].remove()
-        ln_f = ax1.plot(sp, sv, "-", color="#00FF00")
-        ln_b[0].remove()
-        mr_f[0].remove()
-        mr_f0[0].remove()
-        plt.pause(0.01)
+        if in_notebook:
+            if sd_bounds is None:
+                n = len(path_kin.path_s)
+                sd_bounds = np.zeros((n, 5))
+                for i in range(n):
+                    path_kin.calc(path_kin.path_s[i])
+                    sdb2 = velbounds(path_kin, path_con)
+                    sd_bounds[i, :] = sdb2
+
+            sdx = np.max(np.min(sd_bounds, axis=1))
+
+            fig_gt = plt.figure("Generate path trajectory")
+            ax1 = fig_gt.add_subplot(1, 1, 1)
+            ax1.plot(path_kin.path_s, sd_bounds, "-")
+            ax1.plot(sp, sv, "-", color="#00FF00")
+            plt.grid(True)
+            plt.xlabel("$s$", fontsize=14, fontweight="bold", style="italic")
+            plt.ylabel("$\\dot s$", fontsize=14, fontweight="bold", style="italic")
+            plt.xlim([path_kin.path_s[0], path_kin.path_s[-1]])
+            plt.ylim([0, 1.2 * sdx])
+            plt.show(block=False)
+        else:
+            ln_f[0].remove()
+            ln_f = ax1.plot(sp, sv, "-", color="#00FF00")
+            ln_b[0].remove()
+            mr_f[0].remove()
+            mr_f0[0].remove()
+            plt.pause(0.01)
 
     return t, sp, sv, sa
 
@@ -1147,14 +1188,14 @@ def timeopt_joint_traj(
     path_q: ArrayLike,
     path_con: path_constraints,
     dkin: Optional[Callable[..., Tuple[np.ndarray, np.ndarray]]] = None,
-    scale: Union[float, Sequence[float]] = (1.0, 1.0),
+    norm_scale: Union[float, ArrayLike] = 1.0,
     s0: float = 0,
     send: Optional[float] = None,
     sd0: float = 0,
     sdend: float = 0,
     tsamp: float = 0.01,
     plot: bool = False,
-    sd_bounds: Optional[np.ndarray] = None,
+    sd_bounds: Optional[np.ndarray] = None
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Time optimal joint trajectory generation for bounded position, acceleration, and velocity.
@@ -1167,8 +1208,10 @@ def timeopt_joint_traj(
         Velocity and acceleration constraints in Cartesian and joint space.
     dkin : Callable[..., Tuple[np.ndarray, np.ndarray]], optional
         Direct kinematic function, by default None.
-    scale : Union[float, Sequence[float]], optional
-        SE3 norm scale factors, by default [1.0, 1.0].
+    norm_scale : float or list of float or numpy.ndarray, optional
+        Finite, nonnegative factors ``[position, orientation]``. A scalar
+        means ``[1.0, norm_scale]``. Default is 1.0; zero excludes a part.
+        The combined norm is ``sqrt((sp * ||ep||)**2 + (sr * ||er||)**2)``.
     s0 : float, optional
         Path start position, by default 0.
     send : float, optional
@@ -1193,7 +1236,7 @@ def timeopt_joint_traj(
     RuntimeError
         If no feasible time-optimal trajectory can be found.
     """
-    path_kin = path_kinematics(path_q, dkin=dkin, Cartesian=False, scale=scale)
+    path_kin = path_kinematics(path_q, dkin=dkin, Cartesian=False, norm_scale=norm_scale)
     try:
         T, sp, sv, sa = timeopttraj(path_kin, path_con, s0=s0, send=send, sd0=sd0, sdend=sdend, tsamp=tsamp, plot=plot, sd_bounds=sd_bounds)
     except RuntimeError as exc:
@@ -1202,7 +1245,7 @@ def timeopt_joint_traj(
     return T, path_rq, path_rqd, path_rqdd
 
 
-def smooth_traj_start_end(xi: ArrayLike, tend: float, path_con: path_constraints, tsamp: Optional[float] = None, Cartesian: bool = True, scale: Union[float, Sequence[float]] = (1.0, 1.0)) -> Tuple[np.ndarray, np.ndarray]:
+def smooth_traj_start_end(xi: ArrayLike, tend: float, path_con: path_constraints, tsamp: Optional[float] = None, Cartesian: bool = True, norm_scale: Union[float, ArrayLike] = 1.0) -> Tuple[np.ndarray, np.ndarray]:
     """Add acceleration-limited transitions to the start and end of a trajectory.
 
     The input path is initially parameterized to run for ``tend`` seconds at its
@@ -1225,10 +1268,10 @@ def smooth_traj_start_end(xi: ArrayLike, tend: float, path_con: path_constraints
         spacing of the nominal trajectory time samples is used.
     Cartesian : bool, optional
         Interpret ``xi`` as Cartesian poses when ``True``, by default ``True``.
-    scale : float or sequence of float, optional
-        Position and orientation scale factors used for Cartesian path length,
-        by default ``(1.0, 1.0)``. A scalar specifies the orientation scale while
-        retaining a position scale of one.
+    norm_scale : float or list of float or numpy.ndarray, optional
+        Finite, nonnegative factors ``[position, orientation]``. A scalar
+        means ``[1.0, norm_scale]``. Default is 1.0; zero excludes a part.
+        The combined norm is ``sqrt((sp * ||ep||)**2 + (sr * ||er||)**2)``.
 
     Returns
     -------
@@ -1240,7 +1283,7 @@ def smooth_traj_start_end(xi: ArrayLike, tend: float, path_con: path_constraints
     Raises
     ------
     ValueError
-        If the input path, scale, or a path coordinate generated during
+        If the input path, norm_scale, or a path coordinate generated during
         integration is invalid.
     RuntimeError
         If the requested nominal trajectory velocity cannot be reached within
@@ -1248,7 +1291,7 @@ def smooth_traj_start_end(xi: ArrayLike, tend: float, path_con: path_constraints
         deceleration transitions overlap so that no feasible middle segment
         remains.
     """
-    path_kin = path_kinematics(xi, Cartesian=Cartesian, scale=scale)
+    path_kin = path_kinematics(xi, Cartesian=Cartesian, norm_scale=norm_scale)
     ti = path_kin.path_s / path_kin.path_s[-1] * tend
     if Cartesian:
         vi = gradientCartesianPath(xi, ti)
@@ -1342,3 +1385,680 @@ def smooth_traj_start_end(xi: ArrayLike, tend: float, path_con: path_constraints
     xti = interpCartesianPath(tt, xt, tti)
 
     return tti, xti
+
+
+class _ToppraTaskSpaceConstraint(ta_constraint.LinearConstraint):
+    """
+    TOPPRA task-space velocity and acceleration constraints for a
+    joint-space geometric path q(s).
+
+    For a joint path q(s):
+
+        qd  = q_s * sd
+        qdd = q_s * sdd + q_ss * sd**2
+
+    and task-space motion:
+
+        xd  = J(q) @ q_s * sd
+
+        xdd = A(s) * sdd + B(s) * sd**2
+
+    where
+
+        A(s) = J(q) @ q_s
+
+        B(s) = J(q) @ q_ss + dJ/ds @ q_s
+
+    TOPPRA variables are
+
+        u = sdd
+        x = sd**2
+
+    therefore:
+
+        xdd = A(s) * u + B(s) * x
+
+    is a linear second-order constraint.
+
+    Parameters
+    ----------
+    dkin : callable
+        Robot forward/differential kinematics function:
+
+            x, J = dkin(q)
+
+        Only J is used.
+
+    path_con : path_constraints
+        RBS path constraints.
+
+    norm_scale : float or array-like, optional
+        RBS SE(3) norm scaling. Scalar means [1, norm_scale].
+        Default is (1, 1).
+
+    jacobian_ds : float, optional
+        Increment used for numerical calculation of dJ/ds.
+        Default is 1e-3.
+
+    discretization_scheme : toppra.constraint.DiscretizationType
+        Constraint discretization scheme.
+    """
+
+    def __init__(self, dkin, path_con, norm_scale=(1.0, 1.0), jacobian_ds=1e-3, discretization_scheme=None):
+
+        super().__init__()
+
+        if dkin is None:
+            raise ValueError("dkin must be provided when task-space constraints are used")
+
+        if jacobian_ds <= 0:
+            raise ValueError("jacobian_ds must be positive")
+
+        self.dkin = dkin
+        self.path_con = path_con
+        self.jacobian_ds = float(jacobian_ds)
+
+        # ------------------------------------------------------
+        # SE(3) norm_scale
+        #
+        # RBS xerrnorm:
+        #
+        # sqrt(
+        #     norm_scale[0]**2 * ||v_linear||^2 +
+        #     norm_scale[1]**2 * ||v_angular||^2
+        # )
+        # ------------------------------------------------------
+        if np.isscalar(norm_scale):
+            self.norm_scale = np.array([1.0, float(norm_scale)])
+        else:
+            self.norm_scale = np.asarray(norm_scale, dtype=float)
+        if self.norm_scale.shape != (2,):
+            raise ValueError(f"norm_scale must be scalar or have shape (2,), " f"got {self.norm_scale.shape}")
+        if np.any(self.norm_scale < 0):
+            raise ValueError("norm_scale factors must be non-negative")
+        if discretization_scheme is None:
+            discretization_scheme = ta_constraint.DiscretizationType.Interpolation
+        self.set_discretization_type(discretization_scheme)
+        # F and g do not depend on path position.
+        self.identical = True
+
+    def _jacobian(self, q):
+        """
+        Evaluate robot Jacobian.
+        """
+        _, J = self.dkin(q)
+        J = np.asarray(J, dtype=float)
+        if J.ndim != 2:
+            raise ValueError(f"dkin must return a 2D Jacobian, got {J.shape}")
+        return J
+
+    def _jacobian_derivative(self, path, s):
+        """
+        Numerically calculate dJ/ds.
+
+        Central differences are used whenever possible,
+        otherwise forward/backward differences.
+        """
+        s_start = float(path.path_interval[0])
+        s_end = float(path.path_interval[1])
+        h = self.jacobian_ds
+        if s - h >= s_start and s + h <= s_end:
+            qm = path(s - h)
+            qp = path(s + h)
+            Jm = self._jacobian(qm)
+            Jp = self._jacobian(qp)
+            return (Jp - Jm) / (2.0 * h)
+        elif s + h <= s_end:
+            q = path(s)
+            qp = path(s + h)
+            J = self._jacobian(q)
+            Jp = self._jacobian(qp)
+            return (Jp - J) / h
+        elif s - h >= s_start:
+            qm = path(s - h)
+            q = path(s)
+            Jm = self._jacobian(qm)
+            J = self._jacobian(q)
+            return (J - Jm) / h
+        else:
+            q = path(s)
+            J = self._jacobian(q)
+            return np.zeros_like(J)
+
+    def _validate_task_dimension(self, nx):
+        """
+        Validate dimensions of task-space constraints.
+        """
+        if self.path_con.xdmax is not None:
+            xdmax = np.asarray(self.path_con.xdmax, dtype=float)
+            if xdmax.shape != (nx,):
+                raise ValueError(f"xdmax must have shape ({nx},), " f"got {xdmax.shape}")
+            if np.any(xdmax <= 0):
+                raise ValueError("All xdmax values must be positive")
+        if self.path_con.xddmax is not None:
+            xddmax = np.asarray(self.path_con.xddmax, dtype=float)
+            if xddmax.shape != (nx,):
+                raise ValueError(f"xddmax must have shape ({nx},), " f"got {xddmax.shape}")
+            if np.any(xddmax <= 0):
+                raise ValueError("All xddmax values must be positive")
+        if self.path_con.xdnmax is not None:
+            if self.path_con.xdnmax <= 0:
+                raise ValueError("xdnmax must be positive")
+            if nx != 6:
+                raise ValueError("xdnmax currently requires a 6D task-space " "Jacobian")
+        if self.path_con.xddnmax is not None:
+            if self.path_con.xddnmax <= 0:
+                raise ValueError("xddnmax must be positive")
+            if nx != 6:
+                raise ValueError("xddnmax currently requires a 6D task-space " "Jacobian")
+
+    def _task_norm(self, x):
+        """
+        RBS-compatible weighted task-space norm.
+
+        Equivalent to xerrnorm(x, self.scale), but implemented
+        locally to avoid dependency from the TOPPRA constraint.
+        """
+        x = np.asarray(x, dtype=float)
+        if x.shape != (6,):
+            raise ValueError(f"Task-space vector must have shape (6,), " f"got {x.shape}")
+        return np.sqrt(self.norm_scale[0] ** 2 * np.dot(x[:3], x[:3]) + self.norm_scale[1] ** 2 * np.dot(x[3:], x[3:]))
+
+    def _acceleration_polytope(self, nx):
+        """
+        Construct
+
+            F @ xdd <= g
+
+        for component-wise and norm task acceleration constraints.
+
+        Component constraint:
+
+            |xdd_i| <= xddmax_i
+
+        is represented exactly.
+
+        Norm constraint:
+
+            xerrnorm(xdd, scale) <= xddnmax
+
+        is represented conservatively by
+
+            ||D @ xdd||_1 <= xddnmax
+
+        where
+
+            D = diag(
+                scale[0],
+                scale[0],
+                scale[0],
+                scale[1],
+                scale[1],
+                scale[1]
+            ).
+
+        Since
+
+            ||z||_2 <= ||z||_1,
+
+        this guarantees that the original weighted L2 limit is
+        satisfied.
+        """
+        F_list = []
+        g_list = []
+
+        # ------------------------------------------------------
+        # Component-wise acceleration
+        # ------------------------------------------------------
+        if self.path_con.xddmax is not None:
+
+            xddmax = np.asarray(self.path_con.xddmax, dtype=float)
+            F_list.append(np.eye(nx))
+            g_list.append(xddmax)
+            F_list.append(-np.eye(nx))
+            g_list.append(xddmax)
+
+        # ------------------------------------------------------
+        # Acceleration norm
+        # ------------------------------------------------------
+        if self.path_con.xddnmax is not None:
+            if nx != 6:
+                raise ValueError("xddnmax requires a 6D task-space Jacobian")
+
+            # Weighted Euclidean norm:
+            #
+            # ||D xdd||_2
+            D = np.diag(np.array([self.norm_scale[0], self.norm_scale[0], self.norm_scale[0], self.norm_scale[1], self.norm_scale[1], self.norm_scale[1]]))
+
+            # ||z||_1 <= r can be written as
+            #
+            # sign.T @ z <= r
+            #
+            # for every combination of signs.
+            #
+            # For 6 dimensions -> 2^6 = 64 constraints.
+            signs = np.asarray(list(itertools.product([-1.0, 1.0], repeat=6)), dtype=float)
+            F_norm = signs @ D
+            g_norm = np.full(F_norm.shape[0], float(self.path_con.xddnmax))
+            F_list.append(F_norm)
+            g_list.append(g_norm)
+
+        if len(F_list) == 0:
+            return None, None
+
+        F = np.vstack(F_list)
+        g = np.concatenate(g_list)
+        return F, g
+
+    def compute_constraint_params(self, path, gridpoints, *args, **kwargs):
+        """
+        Calculate TOPPRA linear constraint parameters.
+        """
+        gridpoints = np.asarray(gridpoints, dtype=float)
+        n = len(gridpoints)
+
+        # ------------------------------------------------------
+        # Joint path derivatives
+        # ------------------------------------------------------
+        q = np.asarray(path(gridpoints), dtype=float).reshape((n, path.dof))
+        qs = np.asarray(path(gridpoints, order=1), dtype=float).reshape((n, path.dof))
+        qss = np.asarray(path(gridpoints, order=2), dtype=float).reshape((n, path.dof))
+
+        # ------------------------------------------------------
+        # Determine task dimension
+        # ------------------------------------------------------
+        J0 = self._jacobian(q[0])
+        if J0.shape[1] != path.dof:
+            raise ValueError("Jacobian dimension is incompatible with path: " f"J={J0.shape}, path dof={path.dof}")
+        nx = J0.shape[0]
+        self._validate_task_dimension(nx)
+
+        # ------------------------------------------------------
+        # a, b in:
+        #
+        # xdd = a * sdd + b * sd^2
+        # ------------------------------------------------------
+        a = np.zeros((n, nx))
+        b = np.zeros((n, nx))
+
+        # Velocity bound on
+        #
+        # x = sd^2
+        xbound = np.zeros((n, 2))
+        xbound[:, 0] = 0.0
+        xbound[:, 1] = np.inf
+        eps = 1e-12
+
+        # ------------------------------------------------------
+        # Evaluate along path
+        # ------------------------------------------------------
+        for i, s in enumerate(gridpoints):
+            J = self._jacobian(q[i])
+            if J.shape != J0.shape:
+                raise ValueError("Jacobian shape changes along path: " f"{J.shape} != {J0.shape}")
+            dJds = self._jacobian_derivative(path, float(s))
+
+            # Task velocity:
+            #
+            # xd = As * sd
+            As = J @ qs[i]
+
+            # Task acceleration:
+            #
+            # xdd =
+            #
+            #   As * sdd
+            #   +
+            #   (J qss + J_s qs) sd^2
+            Bs = J @ qss[i] + dJds @ qs[i]
+            a[i] = As
+            b[i] = Bs
+
+            # ==================================================
+            # Component task velocity
+            # ==================================================
+            if self.path_con.xdmax is not None:
+                xdmax = np.asarray(self.path_con.xdmax, dtype=float)
+                mask = np.abs(As) > eps
+
+                if np.any(mask):
+                    sdmax = np.min(xdmax[mask] / np.abs(As[mask]))
+                    xbound[i, 1] = min(xbound[i, 1], sdmax**2)
+
+            # ==================================================
+            # Task velocity norm
+            # ==================================================
+            if self.path_con.xdnmax is not None:
+                An = self._task_norm(As)
+                if An > eps:
+                    sdmax = float(self.path_con.xdnmax) / An
+                    xbound[i, 1] = min(xbound[i, 1], sdmax**2)
+
+        # ------------------------------------------------------
+        # Task acceleration polytope
+        # ------------------------------------------------------
+        F, g = self._acceleration_polytope(nx)
+        if F is None:
+            # Only task velocity constraints are present.
+            a_out = None
+            b_out = None
+            c_out = None
+        else:
+            a_out = a
+            b_out = b
+            c_out = np.zeros_like(a)
+
+        # ------------------------------------------------------
+        # Collocation / interpolation
+        # ------------------------------------------------------
+        if self.discretization_type == ta_constraint.DiscretizationType.Collocation:
+            return (a_out, b_out, c_out, F, g, None, xbound)  # ubound
+
+        elif self.discretization_type == ta_constraint.DiscretizationType.Interpolation:
+            a_intp, b_intp, c_intp, F_intp, g_intp, xbound_intp, ubound_intp = ta_constraint.canlinear_colloc_to_interpolate(a_out, b_out, c_out, F, g, xbound, None, gridpoints, identical=True)
+            return a_intp, b_intp, c_intp, F_intp, g_intp, ubound_intp, xbound_intp
+        else:
+            raise NotImplementedError("Unsupported TOPPRA discretization scheme")
+
+
+def timeopt_joint_traj_toppra(
+    path_q: ArrayLike,
+    path_con: path_constraints,
+    dkin: Optional[Callable[..., Tuple[np.ndarray, np.ndarray]]] = None,
+    norm_scale: Union[float, Sequence[float]] = (1.0, 1.0),
+    s0: float = 0,
+    send: Optional[float] = None,
+    sd0: float = 0,
+    sdend: float = 0,
+    tsamp: float = 0.01,
+    gridpoints: Optional[ArrayLike] = None,
+    solver_wrapper: Optional[str] = None,
+    jacobian_ds: float = 0.001,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Generate a time-optimal joint-space trajectory using TOPP-RA.
+
+    Both joint-space and task-space velocity and acceleration
+    constraints can be imposed.
+
+    Supported constraints
+    ---------------------
+    path_con.qdmax
+        Maximum joint velocity.
+
+    path_con.qddmax
+        Maximum joint acceleration.
+
+    path_con.xdmax
+        Maximum component-wise task-space velocity.
+
+    path_con.xddmax
+        Maximum component-wise task-space acceleration.
+
+    path_con.xdnmax
+        Maximum weighted task-space velocity norm.
+
+    path_con.xddnmax
+        Maximum weighted task-space acceleration norm.
+
+        This constraint is implemented using a conservative
+        polyhedral L1 approximation of the weighted Euclidean norm.
+
+    Parameters
+    ----------
+    path_q : ArrayLike
+        Joint-space geometric path with shape (n, nj).
+
+    path_con : path_constraints
+        RBS path constraints.
+
+    dkin : callable, optional
+        Robot direct/differential kinematics function:
+
+            x, J = dkin(q)
+
+        Required if any task-space constraint is used.
+
+    norm_scale : float or sequence of float, optional
+        Position/orientation scale factors used for xdnmax and
+        xddnmax.
+
+        Scalar value means:
+
+            norm_scale = [1, norm_scale]
+
+        Default is (1, 1).
+
+    s0 : float, optional
+        Initial path coordinate. Default is 0.
+
+    send : float, optional
+        Final path coordinate. Default is the end of the path.
+
+    sd0 : float, optional
+        Initial path velocity ds/dt. Default is 0.
+
+    sdend : float, optional
+        Final path velocity ds/dt. Default is 0.
+
+    tsamp : float, optional
+        Sampling period of returned trajectory. Default is 0.01 s.
+
+    gridpoints : ArrayLike, optional
+        TOPPRA discretization grid.  If None, TOPPRA automatically creates the grid.
+        Values are relative to the selected path segment, i.e. range from 0 to send-s0.
+
+    solver_wrapper : str, optional
+        TOPPRA solver wrapper. None lets TOPPRA select the default solver.
+
+    jacobian_ds : float, optional
+        Path-coordinate step used for numerical calculation of dJ/ds. Default is 0.001.
+
+    Returns
+    -------
+    T : np.ndarray
+        Time samples with shape (nt,).
+
+    q : np.ndarray
+        Joint positions with shape (nt, nj).
+
+    qd : np.ndarray
+        Joint velocities with shape (nt, nj).
+
+    qdd : np.ndarray
+        Joint accelerations with shape (nt, nj).
+
+    Raises
+    ------
+    ValueError
+        Invalid path or constraints.
+
+    RuntimeError
+        TOPPRA cannot find a feasible trajectory.
+
+    ImportError
+        TOPPRA is not installed.
+    """
+
+    # ==========================================================
+    # TOPPRA availability
+    # ==========================================================
+    if ta is None:
+        raise ImportError("TOPPRA is required for " "timeopt_joint_traj_toppra(). " "Install it with:\n\n" "    pip install toppra")
+
+    # ==========================================================
+    # Check path
+    # ==========================================================
+    path_q = np.asarray(path_q, dtype=float)
+    if path_q.ndim != 2:
+        raise ValueError(f"path_q must have shape (n, nj), " f"got {path_q.shape}")
+    if path_q.shape[0] < 2:
+        raise ValueError("path_q must contain at least two samples")
+    if not np.all(np.isfinite(path_q)):
+        raise ValueError("path_q must contain only finite values")
+    nj = path_q.shape[1]
+    if tsamp <= 0:
+        raise ValueError("tsamp must be positive")
+    if jacobian_ds <= 0:
+        raise ValueError("jacobian_ds must be positive")
+
+    # ==========================================================
+    # Path parametrization
+    #
+    # Keep the same parametrization convention as RBS:
+    # joint-space cumulative path length.
+    # ==========================================================
+    path_s = pathlen(path_q, Cartesian=False)
+    path_s = np.asarray(path_s, dtype=float)
+    if np.any(np.diff(path_s) <= 0):
+        raise ValueError("Consecutive path points must be different")
+
+    # ==========================================================
+    # Requested path interval
+    # ==========================================================
+    if s0 is None:
+        s0 = path_s[0]
+    if send is None:
+        send = path_s[-1]
+    s0 = float(s0)
+    send = float(send)
+    if s0 < path_s[0]:
+        raise ValueError(f"s0={s0} is below path start " f"{path_s[0]}")
+    if send > path_s[-1]:
+        raise ValueError(f"send={send} is above path end " f"{path_s[-1]}")
+    if send <= s0:
+        raise ValueError("send must be greater than s0")
+    if sd0 < 0:
+        raise ValueError("sd0 must be non-negative")
+    if sdend < 0:
+        raise ValueError("sdend must be non-negative")
+
+    # ==========================================================
+    # Extract selected path segment
+    # ==========================================================
+    q_spline = CubicSpline(path_s, path_q, axis=0)
+    mask = (path_s > s0) & (path_s < send)
+    segment_s = np.concatenate((np.array([s0]), path_s[mask], np.array([send])))
+    segment_q = q_spline(segment_s)
+
+    # Shift TOPPRA parameter so that it starts at zero.
+    #
+    # Derivatives are unchanged because this is only translation
+    # of the path coordinate.
+    segment_s = segment_s - s0
+    path_length = segment_s[-1]
+    if path_length <= 0:
+        raise ValueError("Selected path segment has zero length")
+
+    # ==========================================================
+    # TOPPRA geometric path
+    # ==========================================================
+    toppra_path = ta.SplineInterpolator(segment_s, segment_q)
+    constraints = []
+
+    # ==========================================================
+    # Joint velocity limits
+    # ==========================================================
+    if path_con.qdmax is not None:
+        qdmax = np.asarray(path_con.qdmax, dtype=float)
+        if qdmax.shape != (nj,):
+            raise ValueError(f"qdmax must have shape ({nj},), " f"got {qdmax.shape}")
+        if np.any(qdmax <= 0):
+            raise ValueError("All qdmax values must be positive")
+        if not np.all(np.isfinite(qdmax)):
+            raise ValueError("qdmax must contain finite values")
+        qd_lim = np.column_stack((-qdmax, qdmax))
+        constraints.append(ta_constraint.JointVelocityConstraint(qd_lim))
+
+    # ==========================================================
+    # Joint acceleration limits
+    # ==========================================================
+    if path_con.qddmax is not None:
+        qddmax = np.asarray(path_con.qddmax, dtype=float)
+        if qddmax.shape != (nj,):
+            raise ValueError(f"qddmax must have shape ({nj},), " f"got {qddmax.shape}")
+        if np.any(qddmax <= 0):
+            raise ValueError("All qddmax values must be positive")
+        if not np.all(np.isfinite(qddmax)):
+            raise ValueError("qddmax must contain finite values")
+        qdd_lim = np.column_stack((-qddmax, qddmax))
+        constraints.append(ta_constraint.JointAccelerationConstraint(qdd_lim, discretization_scheme=(ta_constraint.DiscretizationType.Interpolation)))
+
+    # ==========================================================
+    # Task-space constraints
+    # ==========================================================
+    use_task_constraints = any(value is not None for value in (path_con.xdmax, path_con.xddmax, path_con.xdnmax, path_con.xddnmax))
+
+    if use_task_constraints:
+        if dkin is None:
+            raise ValueError("dkin must be provided when using " "task-space constraints")
+        task_constraint = _ToppraTaskSpaceConstraint(dkin=dkin, path_con=path_con, norm_scale=norm_scale, jacobian_ds=jacobian_ds, discretization_scheme=(ta_constraint.DiscretizationType.Interpolation))
+        constraints.append(task_constraint)
+
+    # ==========================================================
+    # At least one constraint is required
+    # ==========================================================
+    if len(constraints) == 0:
+        raise ValueError("No trajectory constraints are defined")
+
+    # ==========================================================
+    # TOPPRA grid
+    # ==========================================================
+    if gridpoints is not None:
+        gridpoints = np.asarray(gridpoints, dtype=float)
+        if gridpoints.ndim != 1:
+            raise ValueError("gridpoints must be a 1D array")
+        if len(gridpoints) < 2:
+            raise ValueError("gridpoints must contain at least two points")
+        if not np.all(np.isfinite(gridpoints)):
+            raise ValueError("gridpoints must contain finite values")
+        if np.any(np.diff(gridpoints) <= 0):
+            raise ValueError("gridpoints must be strictly increasing")
+        if not np.isclose(gridpoints[0], 0.0):
+            raise ValueError("gridpoints must start at 0")
+        if not np.isclose(gridpoints[-1], path_length):
+            raise ValueError("gridpoints must end at " f"{path_length}")
+
+    # ==========================================================
+    # Create TOPPRA problem
+    # ==========================================================
+
+    toppra_instance = ta_algorithm.TOPPRA(constraints, toppra_path, gridpoints=gridpoints, solver_wrapper=solver_wrapper)
+
+    # ==========================================================
+    # Calculate trajectory
+    # ==========================================================
+
+    traj = toppra_instance.compute_trajectory(sd_start=float(sd0), sd_end=float(sdend))
+    if traj is None:
+        try:
+            code = toppra_instance.problem_data.return_code
+        except Exception:
+            code = None
+        if code is None:
+            raise RuntimeError("TOPPRA failed to generate a feasible " "trajectory")
+        raise RuntimeError("TOPPRA failed to generate a feasible " f"trajectory: {code}")
+
+    # ==========================================================
+    # Sample result
+    # ==========================================================
+    duration = float(traj.duration)
+    if not np.isfinite(duration):
+        raise RuntimeError("TOPPRA returned an invalid trajectory duration")
+    if duration <= 0:
+        raise RuntimeError(f"Invalid TOPPRA trajectory duration: {duration}")
+    T = np.arange(0.0, duration, tsamp)
+    # Always include exact final sample.
+    if T.size == 0 or not np.isclose(T[-1], duration):
+        T = np.append(T, duration)
+
+    # ==========================================================
+    # TOPPRA trajectory directly evaluates
+    #
+    # q(t), qd(t), qdd(t)
+    # ==========================================================
+
+    q = np.asarray(traj(T), dtype=float)
+    qd = np.asarray(traj(T, order=1), dtype=float)
+    qdd = np.asarray(traj(T, order=2), dtype=float)
+    return T, q, qd, qdd

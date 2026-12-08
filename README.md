@@ -1,6 +1,14 @@
 # RobotBlockset for Python (RBS)
 
-[TOC]
+## Contents
+
+- [RBS overview](#rbs)
+- [Installation](#installation)
+- [Development](#development)
+- [Documentation and tutorials](#documentation)
+- [API documentation](#api-documentation)
+- [Troubleshooting](#troubleshooting)
+- [Citation](#citation)
 
 
 
@@ -102,18 +110,10 @@ Recommended Python version: **Python 3.10+**.
 
 ### Base installation
 
-From a downloaded release wheel from the GitHub repository:
-
-https://github.com/abr-ijs/robotblockset_python/releases
+From a downloaded release wheel from [repo.ijs.si](https://repo.ijs.si/leon/robotblockset_python/-/releases):
 
 ```bash
 pip install <downloaded-wheel>.whl
-```
-
-From PyPI:
-
-```bash
-pip install robotblockset
 ```
 
 From this repository:
@@ -201,7 +201,13 @@ RBS uses the official `mujoco` Python package and also supports `simmujoco`, an 
 
 ##### MJCF models
 
-RBS provides a set of ready-to-use MJCF robot and scene models. The MJCF model assets are distributed separately as `robotblockset-mjcf` to keep the main `robotblockset` distribution small. Install with `pip install robotblockset[mjcf]`; this pulls `robotblockset-mjcf` and places files under `robotblockset/mujoco/mjcf_models`, with related meshes and textures under `robotblockset/mujoco/mjcf_models/assets`.
+RBS provides a set of ready-to-use MJCF robot and scene models. The MJCF model assets are distributed separately as `robotblockset-mjcf` to keep the main `robotblockset` distribution small. Install with 
+
+```bash
+pip install robotblockset[mjcf]
+```
+
+This  pulls `robotblockset-mjcf` and places files under `robotblockset/mujoco/mjcf_models`, with related meshes and textures under `robotblockset/mujoco/mjcf_models/assets`.
 
 
 Included models cover several robots and scenes such as Panda, FR3, iiwa14, UR10e, HC20, MiR100, TiagoBase, Unitree B2, grippers, camera models, calibration scenes, and example workcells.
@@ -239,6 +245,27 @@ This backend is intended for direct connection to Franka Panda / FR3 robots. In 
 - a robot with FCI enabled
 - network access to the controller
 - a `panda_py` / `libfranka` version compatible with your robot software
+
+#### KUKA iiwa via `rbs-fri-bridge`
+
+This backend uses the standalone C++ [rbs-fri-bridge](https://github.com/abr-ijs/rbs-fri-bridge) service for cyclic KUKA FRI communication. The Python interface is included in RBS and does not require `pyfri`.
+
+1. Build and configure `rbs-fri-bridge` following the instructions in its repository, using an FRI SDK compatible with the controller.
+2. Configure and start the matching Sunrise `FlexibleFriServer` application and the bridge. Ensure network access between Python and the bridge (RBU2 UDP), and between the bridge and the robot controller (FRI and configuration TCP).
+3. Connect through `robotblockset.kuka.robots_fribridge`. `FRI_hostname` is the bridge host; the default bridge UDP port is `30100`.
+
+For a read-only connection:
+
+```python
+from robotblockset.kuka.robots_fribridge import iiwa14
+
+with iiwa14(FRI_hostname="127.0.0.1", FRI_port=30100, read_only=True) as r:
+    r.StartFRIClient(wait_for_state=True)
+    r.GetState()
+    print(r.q)
+```
+
+Use the bridge host's address when it runs on another machine. For motion, use `read_only=False` (the default), which acquires exclusive control ownership. See [tutorial_iiwa_fribridge](src/robotblockset/tutorials/tutorial_iiwa_fribridge.ipynb) for strategy selection and motion examples.
 
 #### Universal Robots via RTDE
 
@@ -331,6 +358,8 @@ The reason is that `cv_bridge` builds distributed through ROS packages are often
 
 For Franka ROS2 support, RBS expects packages such as `franka_ros2` and `franka_msgs` to be available in the ROS workspace.
 
+For KUKA iiwa ROS2 support, RBS expects `lbr-stack` to be avialable in the ROS workspace.
+
 If you work with custom message packages or a preconfigured environment, using the institute Docker/workspace setup may be easier:
 
 - https://repo.ijs.si/hcr/rbs-docker
@@ -391,6 +420,7 @@ RBS provides tutorial notebooks in [`src/robotblockset/tutorials`](src/robotbloc
 
 ### Advanced
 
+- [`tutorial_redundancy`](src/robotblockset/tutorials/tutorial_redundancy.ipynb) — redundancy resolution for robots
 - [`tutorial_custom_controller_pymujoco`](src/robotblockset/tutorials/tutorial_custom_controller_pymujoco.ipynb) — implementing custom PyMuJoCo controllers
 - [`tutorial_generation_collision-free_trajectories`](src/robotblockset/tutorials/tutorial_generation_collision-free_trajectories.ipynb) — generating collision-free trajectories
 - [`tutorial_moving_obstacle_trajectories`](src/robotblockset/tutorials/tutorial_moving_obstacle_trajectories.ipynb) — repairing collision-free trajectories after obstacles move
@@ -452,28 +482,63 @@ the solution is to  set the environment variable manually:
 
 Please cite the following article(s) in your publications if it helps your research :
 
-```latex
-@InProceedings{10.1007/978-3-031-59257-7_44,
-author="{\v{Z}}lajpah, Leon and Petri{\v{c}}, Tadej",
-editor="Pisla, Doina and Carbone, Giuseppe and Condurache, Daniel and Vaida, Calin",
-title="RobotBlockSet (RBS)---A Comprehensive Robotics Framework",
-booktitle="Advances in Service and Industrial Robotics",
-year="2024",
-publisher="Springer Nature Switzerland",
-address="Cham",
-pages="439--450",
-isbn="978-3-031-59257-7"
+```bibtex
+@incollection{10.1007/978-3-031-59257-7_44,
+  author       = {Leon {\v{Z}}lajpah and Tadej Petri{\v{c}}},
+  title        = {RobotBlockSet (RBS)---A Comprehensive Robotics Framework},
+  booktitle    = {Advances in Service and Industrial Robotics},
+  editor       = {Doina Pisla and Giuseppe Carbone and Daniel Condurache and Calin Vaida},
+  publisher    = {Springer Nature Switzerland},
+  address      = {Cham},
+  year         = {2024},
+  pages        = {439--450},
+  isbn         = {978-3-031-59257-7}
 }
-@InProceedings{10.1007/978-3-032-02106-9_25,
-author="Simoni{\v{c}}, Mihael and Kuster, Boris and Mavsar, Matija and Nimac, Peter and {\v{Z}}lajpah, Leon",
-editor="Jovanovi{\'{c}}, Kosta and Rodi{\'{c}}, Aleksandar and Rakovi{\'{c}}, Mirko",
-title="robotblockset{\_}python: Python Version of the RobotBlockSet",
-booktitle="Advances in Service and Industrial Robotics",
-year="2025",
-publisher="Springer Nature Switzerland",
-address="Cham",
-pages="221--229",
-isbn="978-3-032-02106-9"
+
+@incollection{Zlajpah2025RBSPath,
+  author       = {Leon {\v{Z}}lajpah and Tadej Petri{\v{c}}},
+  title        = {RobotBlockSet (RBS) -- Path and Trajectory Generation},
+  booktitle    = {Advances in Service and Industrial Robotics: RAAD 2025},
+  editor       = {Kosta Jovanovi{\'c} and Aleksandar D. Rodi{\'c} and Mirko Rakovi{\'c}},
+  publisher    = {Springer},
+  address      = {Cham},
+  year         = {2025},
+  pages        = {121--129},
+  series       = {Mechanisms and Machine Science},
+  volume       = {190},
+  isbn         = {978-3-032-02106-9},
+  issn         = {2211-0992},
+  doi          = {10.1007/978-3-032-02106-9_14},
+  url          = {https://link.springer.com/chapter/10.1007/978-3-032-02106-9_14}
+}
+
+@incollection{10.1007/978-3-032-02106-9_25,
+  author       = {Mihael Simoni{\v{c}} and Boris Kuster and Matija Mavsar and Peter Nimac and Leon {\v{Z}}lajpah},
+  title        = {robotblockset{\_}python: Python Version of the RobotBlockSet},
+  booktitle    = {Advances in Service and Industrial Robotics},
+  editor       = {Kosta Jovanovi{\'c} and Aleksandar Rodi{\'c} and Mirko Rakovi{\'c}},
+  publisher    = {Springer Nature Switzerland},
+  address      = {Cham},
+  year         = {2025},
+  pages        = {221--229},
+  isbn         = {978-3-032-02106-9}
+}
+
+@incollection{Zlajpah2026MotionPlanning,
+  author       = {Leon {\v{Z}}lajpah and Miha Deni{\v{s}}a and Tadej Petri{\v{c}}},
+  title        = {Physics-Based Collision-Free Motion Planning in RobotBlockSet Using {OMPL} and {MuJoCo}},
+  booktitle    = {Advances in Service and Industrial Robotics: RAAD 2026},
+  editor       = {{\v{S}}tefan Havl{\'i}k},
+  publisher    = {Springer},
+  address      = {Cham},
+  year         = {2026},
+  pages        = {240--248},
+  series       = {Mechanisms and Machine Science},
+  volume       = {212},
+  isbn         = {978-3-032-29127-1},
+  issn         = {2211-0992},
+  doi          = {10.1007/978-3-032-29127-1_26},
+  url          = {https://link.springer.com/chapter/10.1007/978-3-032-29127-1_26}
 }
 ```
 

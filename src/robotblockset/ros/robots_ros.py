@@ -10,10 +10,11 @@ Authors: Mihael Simonic, Leon Zlajpah.
 """
 
 from typing import Any, Dict, List, Optional, Type
+import numpy as np
 
 from robotblockset.robots import robot, MotionResultCodes
 from robotblockset.ros.controllers_ros import joint_impedance_controller, controller_manager_proxy
-from robotblockset.tools import isvector, ismatrix, check_option
+from robotblockset.tools import isvector, ismatrix, check_option, vector
 from roscpp.srv import SetLoggerLevel, SetLoggerLevelRequest
 from robotblockset.rbs_typing import JointConfigurationType, JointTorqueType, JointVelocityType, Pose3DType, Velocity3DType, WrenchType
 
@@ -184,7 +185,7 @@ class robot_ros(robot):
         """
         return list(self._strategy_to_controller_mapping.keys())
 
-    def SetStrategy(self, new_strategy: str) -> Optional[bool]:
+    def SetStrategy(self, new_strategy: str, **kwargs) -> Optional[bool]:
         """
         Switch the active ROS controller to match a RobotBlockSet strategy.
 
@@ -302,7 +303,7 @@ class robot_ros(robot):
         self._last_control_time = self.simtime()
         return MotionResultCodes.MOTION_SUCCESS.value
 
-    def GoTo_X(self, x: Pose3DType, xdot: Velocity3DType, trq: WrenchType, wait: float, do_not_publish_msg: bool = False, **kwargs: Any) -> int:
+    def GoTo_X(self, x: Pose3DType, v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, do_not_publish_msg: bool = False, **kwargs: Any) -> int:
         """
         Command the robot in Cartesian space through the active ROS controller.
 
@@ -310,12 +311,12 @@ class robot_ros(robot):
         ----------
         x : Pose3DType
             Desired Cartesian pose.
-        xdot : Velocity3DType
-            Desired Cartesian twist.
-        trq : WrenchType
-            Desired end-effector wrench.
-        wait : float
-            Synchronization time after the command is sent.
+        v : Velocity3DType, optional
+            Cartesian twist (6,). Defaults to a zero velocity vector.
+        FT : WrenchType, optional
+            Cartesian force/torque (6,). Defaults to a zero wrench vector.
+        wait : float, optional
+            Synchronization interval; defaults to self.tsamp.
         do_not_publish_msg : bool, optional
             Legacy flag kept for compatibility.
         **kwargs : Any
@@ -326,22 +327,21 @@ class robot_ros(robot):
         int
             Motion result code.
         """
+        v = np.zeros(6) if v is None else vector(v, dim=6)
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
+        wait = self.tsamp if wait is None else wait
 
         if not isvector(x, dim=7):
             raise Exception("%s: GoTo_x: NAN x value" % self.Name)
-        if not isvector(xdot, dim=6):
-            raise Exception("%s: GoTo_x: NAN xdot value" % self.Name)
-        if not isvector(trq, dim=6):
-            raise Exception("%s: GoTo_x: NAN trq value" % self.Name)
 
         if do_not_publish_msg:
             raise Exception("Not supported anymore. Use GoTo_Xtraj instead.")
 
-        self.WarningMessage(f"pose: {x}, vel: {xdot}, trq: {trq}")
-        self.controller.GoTo_X(x, xdot, trq, wait, **kwargs)
+        self.WarningMessage(f"pose: {x}, vel: {v}, FT: {FT}")
+        self.controller.GoTo_X(x, v, FT, wait, **kwargs)
         self._command.x = x
-        self._command.v = xdot
-        self._command.FT = trq
+        self._command.v = v
+        self._command.FT = FT
         self.Update()
         self._synchro_control(wait)
         self._last_control_time = self.simtime()

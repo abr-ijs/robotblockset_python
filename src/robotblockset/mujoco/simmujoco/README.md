@@ -2,11 +2,11 @@
 
 ## Introduction
 
-RBS **simmujoco** is an extended version of the MuJoCo `simulate` application with an added socket server for communication with external user programs. The socket interface is based on the MuJoCo [HAPTIX](https://roboti.us/book/haptix.html) API and extends its communication protocol for RobotBlockSet use.
+RBS **simmujoco** is an extended version of the MuJoCO `simulate` application with an added socket server for communication with external user programs. The socket interface is based on the MuJoCO [HAPTIX](https://roboti.us/book/haptix.html) API and extends its communication protocol for RobotBlockSet use.
 
 ## Building From Source
 
-To build MuJoCo from source, you need CMake and a working C++17 compiler. First download the MuJoCo sources from the [MuJoCo releases page](https://github.com/deepmind/mujoco/releases), for example [version 3.3.5](https://github.com/google-deepmind/mujoco/archive/refs/tags/3.3.5.zip). The general MuJoCo build flow is documented in the [official MuJoCo documentation](https://mujoco.readthedocs.io/en/stable/programming/index.html#building-from-source).
+To build MuJoCO from source, you need CMake and a working C++17 compiler. First download the MuJoCO sources from the [MuJoCO releases page](https://github.com/google-deepmind/mujoco/releases), for example [version 4.0.1](https://github.com/google-deepmind/mujoco/archive/refs/tags/4.0.1.zip). The general MuJoCO build flow is documented in the [official MuJoCO documentation](https://mujoco.readthedocs.io/en/stable/programming/index.html#building-from-source).
 
 The general build steps are:
 
@@ -20,9 +20,9 @@ The general build steps are:
 
 ## Preparing the Sources
 
-To build the **simmujoco** the steps are similar. After cloning  the `mujoco` repository from GitHub, it is necessary to patch the original MuJoCo sources to add the socket server and build the modified binaries. 
+To build **simmujoco**, the steps are similar. After cloning the `mujoco` repository from GitHub, it is necessary to patch the original MuJoCO sources to add the socket server and build the modified binaries.
 
-The current `simmujoco` sources are prepared for [MuJoCo 3.6.0](https://github.com/google-deepmind/mujoco/archive/refs/tags/3.6.0.zip). If you build exactly this version, copy the following files from `<simmujoco>/simulate/` into `<mujoco-3.6.0>/simulate/`:
+The current `simmujoco` sources are prepared for [MuJoCO 4.0.1](https://github.com/google-deepmind/mujoco/archive/refs/tags/4.0.1.zip). If you build exactly this version, copy the following files from `<simmujoco>/simulate/` into `<mujoco-4.0.1>/simulate/`:
 
 ```text
 CMakeLists.txt
@@ -36,7 +36,7 @@ socket.cpp
 socket.h
 ```
 
-For other nearby MuJoCo versions, copy only the socket-related sources from `<simmujoco>/simulate/` into `<mujoco-3.6.0>/simulate/`:
+For other nearby MuJoCO versions, copy only the socket-related sources from `<simmujoco>/simulate/` into `<mujoco-version>/simulate/`:
 
 ```text
 crossplatform.cpp
@@ -56,7 +56,7 @@ After the sources are prepared, build the binaries.
 ### Windows
 
 1. Open a Microsoft Visual Studio native command prompt for x64.
-2. `cd` into the `<mujoco-3.6.8>` folder.
+2. `cd` into the `<mujoco-4.0.1>` folder.
 3. Create a new `build` directory and `cd` into it.
 4. Run:
 
@@ -66,8 +66,8 @@ cmake --build . --config Release
 cmake --install .
 ```
 
-The resulting binaries are placed in `<mujoco-3.6.0>\simmujoco\bin` and
-`<mujoco-3.6.0>\simmujoco\lib`.
+The resulting binaries are placed in `<mujoco-4.0.1>\simmujoco\bin` and
+`<mujoco-4.0.1>\simmujoco\lib`.
 
 ### Linux
 
@@ -81,7 +81,7 @@ cmake --build . --config Release
 cmake --install .
 ```
 
-The resulting binaries are placed in `<mujoco-3.6.0>/simmujoco/bin` and `<mujoco-3.6.0>/simmujoco/lib`.
+The resulting binaries are placed in `<mujoco-4.0.1>/simmujoco/bin` and `<mujoco-4.0.1>/simmujoco/lib`.
 
 ## Quick Start
 
@@ -106,17 +106,17 @@ Because **simmujoco** opens a listening socket, Windows will usually display a f
 Set execute permissions for `simmujoco`:
 
 ```text
-chmod +x <mujoco-3.6.0>/simmujoco/bin/simmujoco
+chmod +x <mujoco-4.0.1>/simmujoco/bin/simmujoco
 ```
 
 Then start it with:
 
 ```text
-<mujoco-3.6.0>/simmujoco/bin/simmujoco
+<mujoco-4.0.1>/simmujoco/bin/simmujoco
 ```
 
 Or specify the socket host, port, and model to load:
 
 ```text
-<mujoco-3.6.0>/simmujoco/bin/simmujoco localhost 50000 my_model.xml
+<mujoco-4.0.1>/simmujoco/bin/simmujoco localhost 50000 my_model.xml
 ```

@@ -20,7 +20,7 @@ except Exception as e:
 
 from robotblockset.tools import isvector, vector
 from robotblockset.transformations import map_pose
-from robotblockset.robot_spec import panda_spec, fr3_spec, lwr_spec, iiwa_spec, ur10_spec, ur10e_spec, ur5_spec, ur5e_spec, crx20_spec, hc20_spec
+from robotblockset.robot_spec import panda_spec, fr3_spec, lwr_spec, iiwa14_spec, ur10_spec, ur10e_spec, ur5_spec, ur5e_spec, crx20_spec, hc20_spec
 from robotblockset.robots import robot, MotionResultCodes
 from robotblockset.rbs_typing import ArrayLike, JointConfigurationType, JointTorqueType, JointVelocityType, Pose3DType, HomogeneousMatrixType
 
@@ -173,10 +173,10 @@ class robot_genesis(robot):
         self._command.q = q
         self._command.qdot = qdot
         self._command.trq = trq
-        if np.floor(self._command.mode) == 1:
-            x, J = self.Kinmodel(q)
-            self._command.x = x
-            self._command.v = J @ qdot
+        x, J = self.Kinmodel(q)
+        self._command.x = x
+        self._command.v = J @ qdot
+        self.Update()
         _nsamp = round(wait / self.tsamp)
         self.GetState()
         self.Update()
@@ -240,10 +240,10 @@ class lwr(robot_genesis, lwr_spec):
         robot_genesis.__init__(self, scene, robot_entity, robot_name, **kwargs)
 
 
-class iiwa(robot_genesis, iiwa_spec):
+class iiwa(robot_genesis, iiwa14_spec):
     def __init__(self, scene: gs.Scene, robot_entity: RBC, robot_name: str = "iiwa", **kwargs: Any) -> None:
         """Create a KUKA iiwa robot in Genesis."""
-        iiwa_spec.__init__(self)
+        iiwa14_spec.__init__(self)
         robot_genesis.__init__(self, scene, robot_entity, robot_name, **kwargs)
 
 

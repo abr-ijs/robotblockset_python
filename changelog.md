@@ -1,5 +1,49 @@
 # Changelog
 
+## v1.4.0
+
+Major changes since v1.3.1:
+
+### Cartesian control, redundancy resolution, and multi-robot systems
+
+- Reworked single- and multi-robot Cartesian control with configurable task directions, damped pseudo-inverses, joint-limit avoidance, and limits on null-space acceleration and joint velocity. Added `TrackPath` and `DirectionalManipulability` secondary tasks and extended inverse kinematics with the same redundancy-resolution options.
+- Added `GoTo_TC_bounded`, selected through `max_path_deviations`, for Cartesian motion with admissible position and orientation deviations.
+- Added separate position/orientation gains (`Kpp`, `Kpo`), pointing control that leaves rotation about a selected tool axis free, reference-tool-frame control, and continuous quaternion-error selection for smoother orientation tracking.
+- Reworked multi-robot spatial transformations and World/Object/Tool Jacobians, added bimanual `ReverseTask` conversions, and unified Cartesian velocity limits and simulation timing.
+- Added `ApplyTrq` and `ApplyFT` helpers and direct wrench forwarding for compatible joint controllers. Actual torque and wrench application depends on backend support.
+
+### KUKA, ROS 2, and real-robot interfaces
+
+- Added `kuka.robots_fribridge.iiwa14` and the standard-library-only `FriUdpClient` for controlling KUKA iiwa through the standalone C++ `rbs-fri-bridge`. The bridge handles cyclic FRI communication; Python supports control ownership, monitoring, fault recovery, strategy synchronization, and joint-position, joint-impedance, and Cartesian-impedance configuration. The bridge and matching Sunrise application must be configured separately.
+- Added `ros2.iiwa_ros2` support for LBR-Stack, including joint-position, torque, joint-position-plus-wrench, and Cartesian-twist interfaces, with strategy checks against fresh FRI feedback.
+- Improved ROS 2 controller switching, rollback, and cleanup. Franka Cartesian impedance now separates reference and target frames, tracks the configured TCP, and supports controller-side payload compensation through `SetPayload`. Error recovery waits for valid measured state before resetting command targets.
+- Reworked UR RTDE state handling, configurable command frequency, asynchronous motion monitoring, abort/stop handling, and connection lifecycle. Improved TCP wrench conversion and controller-side inverse-kinematics validation.
+- Unified PandaPy Cartesian dispatch and non-internal motion execution with the base robot API, and revised Franka dynamics access and end-effector configuration handling.
+
+### Trajectories, transformations, and graphics
+
+- Added `timeopt_joint_traj_toppra` for TOPPRA-based joint-path timing with joint and task-space velocity/acceleration constraints, weighted task norms, endpoint velocities, and configurable solvers. Improved path-speed visualization in notebooks and interactive sessions.
+- Unified Cartesian distance and path-length scaling under `norm_scale`. Improved quaternion normalization, sign continuity, spline endpoints, and Cartesian path interpolation; added extrinsic ZXZ Euler conversions and more robust RPY conversion near singularities.
+- Fixed one-dimensional DMP encoding, position-only Cartesian RBF execution, single-target trajectory timing, stationary-component velocity bounds, and the reduced Panda position Jacobian.
+- Added geometric plotting helpers, line/tube path rendering with coordinate frames, and mathematical-text rendering. Added JSON helpers for saving and restoring object attributes.
+
+### MuJoCo, models, and tutorials
+
+- Updated bundled `simmujoco` sources and build instructions to MuJoCo 4.0.1. Synchronized TCP requests with physics/rendering and improved startup, shutdown, and shared model/data handling.
+- Added scene replacement through `mj_load`, simulator availability/startup checks, and scene locking for stepping, resets, recompilation, and camera capture. Corrected free-body pose updates and simulation waits.
+- Added KUKA LWR assets, FR3 tool and geometry scenes, Panda wire scenes, and three-Panda scenes; updated iiwa14 actuator configuration.
+- Added redundancy-resolution, KUKA FRI bridge, and iiwa ROS 2 tutorials. Expanded motion-generation, multi-robot, DMP/RBF, optimal-trajectory, spatial-transformation, graphics, and MuJoCo examples.
+
+### API migration
+
+- RPY values now use `[roll, pitch, yaw]`, with `Rz(yaw) @ Ry(pitch) @ Rx(roll)`. Update callers using the previous angle order.
+- Renamed `SetObject`/`GetObject` to `SetObjectFrame`/`GetObjectFrame`, and Cartesian scaling keywords `scale`/`normscale` to `norm_scale`.
+- Cartesian-controller options now use `task_dof`, `null_space_task`, `Kns_joint_limit`, `TC_timeout`, and `ns_vel_fac`; the default timeout performs one controller update. Direct `GoTo_TC` and `GoTo_TC_bounded` calls now require primary pose, twist, and wrench inputs in robot-base coordinates; use `GoTo_T` for task-frame conversion. Numeric null-space command-mode mappings have changed.
+- ROS/ROS 2 Cartesian commands use `GoTo_X(x, v=None, FT=None, wait=None)` instead of the former `xdot`/`trq` keywords. Custom wrench-capable joint backends must use `_supports_wrench_joint_command`.
+- Franka ROS 2 replaces `command_frame` with `reference_frame` and `target_frame`. PandaPy `H_matrix` now accepts `q`, `I_total`, `m_total`, and `F_x_Ctotal` instead of `state`.
+- UR RTDE controller-side inverse kinematics is now `IKinRTDE`, contact access is `GetContacts`, and brake release is `BrakeRelease`. The inherited `IKin` uses the RobotBlockSet solver.
+- Renamed `robot_spec.iiwa_spec` to `iiwa14_spec` and `plotucs` keywords from `UCS_*` to lowercase `ucs_*`.
+
 ## v1.3.1
 
 ### Wheels

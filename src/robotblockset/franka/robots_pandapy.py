@@ -106,14 +106,14 @@ class Desk:
         None
             This constructor initializes the Desk client in place.
         """
-        self.hostname = hostname
-        self.Username = username
-        self.password = password
+        self.hostname: str = hostname
+        self.Username: str = username
+        self.password: str = password
         #  activate information log level
         logging.basicConfig(level=logging.INFO)
 
         # define Desk connection
-        self.desk = panda_py.Desk(hostname=self.hostname, username=self.Username, password=self.password)
+        self.desk: Any = panda_py.Desk(hostname=self.hostname, username=self.Username, password=self.password)
 
     def Unlock(self) -> None:
         """Unlock the robot brakes.
@@ -182,10 +182,10 @@ class FrankaCollisionBehaviour(_struct):
 
     def __init__(self) -> None:
         """Initialize collision threshold containers."""
-        self.lower_torque_thresholds = None
-        self.upper_torque_thresholds = None
-        self.lower_force_thresholds = None
-        self.upper_force_thresholds = None
+        self.lower_torque_thresholds: Optional[JointTorqueType] = None
+        self.upper_torque_thresholds: Optional[JointTorqueType] = None
+        self.lower_force_thresholds: Optional[WrenchType] = None
+        self.upper_force_thresholds: Optional[WrenchType] = None
 
 
 class FrankaDefaults(_struct):
@@ -195,15 +195,15 @@ class FrankaDefaults(_struct):
         """Initialize default Franka compliance settings.
 
         Initialize default Franka robot compliance and collision settings."""
-        self.JointStiffness = np.array([600, 600, 600, 600, 250, 150, 50])
-        self.JointDamping = np.array([50, 50, 50, 20, 20, 20, 10])
-        self.JointFilter = 1.0
-        self.CartesianImpedance = np.diag([800, 800, 800, 40, 40, 40]) * 2
-        self.CartesianDampingRatio = 1.0
-        self.CartesianNullspaceStiffness = 0.5
-        self.CartesianFilter = 1.0
-        self.MinSoftnessForMotion = 0.005  # Expected minimal compliance which can allow motion
-        self.CollisionBehavior = FrankaCollisionBehaviour()
+        self.JointStiffness: JointConfigurationType = np.array([600, 600, 600, 600, 250, 150, 50])
+        self.JointDamping: JointConfigurationType = np.array([50, 50, 50, 20, 20, 20, 10])
+        self.JointFilter: float = 1.0
+        self.CartesianImpedance: np.ndarray = np.diag([800, 800, 800, 40, 40, 40]) * 2
+        self.CartesianDampingRatio: float = 1.0
+        self.CartesianNullspaceStiffness: float = 0.5
+        self.CartesianFilter: float = 1.0
+        self.MinSoftnessForMotion: float = 0.005  # Expected minimal compliance which can allow motion
+        self.CollisionBehavior: FrankaCollisionBehaviour = FrankaCollisionBehaviour()
         self.CollisionBehavior.lower_torque_thresholds = np.array([20.0, 20.0, 18.0, 18.0, 16.0, 14.0, 12.0])  # [Nm])
         self.CollisionBehavior.upper_torque_thresholds = np.array([20.0, 20.0, 18.0, 18.0, 16.0, 14.0, 12.0])  # [Nm])
         self.CollisionBehavior.lower_force_thresholds = np.array([20.0, 20.0, 20.0, 25.0, 25.0, 25.0])  # [N, N, N, Nm, Nm, Nm])
@@ -232,12 +232,14 @@ class panda(panda_spec, fr3_spec, robot):
         Robot controller hostname or IP address.
     name : str
         Instance name used for logging and identification.
-    model : Any
-        Active Franka model interface returned by `panda_py`.
+    _model_name : str
+        Selected kinematic model name, either ``"panda"`` or ``"fr3"``.
     panda : panda_py.Panda
         Low-level Panda robot client.
-    robot : Any
+    _robot : Any
         Low-level robot interface returned by `panda_py`.
+    _model : Any
+        Dynamic model interface returned by `panda_py`.
     """
 
     def __init__(self, hostname: str = "192.168.3.100", name: str = "panda", model: str = "panda", control_strategy: str = "JointImpedance", **kwargs: Any) -> None:
@@ -262,10 +264,10 @@ class panda(panda_spec, fr3_spec, robot):
             This constructor initializes the Panda/FR3 robot interface in place.
         """
         # Panda hostname/IP and Desk login information of your robot
-        self.hostname = hostname
-        self.name = name
-        self.model = model
-        self._control_strategy = control_strategy
+        self.hostname: str = hostname
+        self.name: str = name
+        self._model_name: str = model
+        self._control_strategy: str = control_strategy
 
         if model == "panda":
             panda_spec.__init__(self)
@@ -276,19 +278,21 @@ class panda(panda_spec, fr3_spec, robot):
         robot.__init__(self, **kwargs)
 
         # Robot instance from panda_py
-        self.panda = panda_py.Panda(hostname)
-        self.robot = self.panda.get_robot()
-        self.model = self.panda.get_model()
+        self.panda: Any = panda_py.Panda(hostname)
+        self._robot: Any = self.panda.get_robot()
+        self._model: Any = self.panda.get_model()
+        self._state: Any = None
+        self.ctrl: Any = None
 
-        self.tsamp = 0.01  # 100ms default sample time
-        self._active = True
-        self._connected = False
+        self.tsamp: float = 0.01
+        self._active: bool = True
+        self._connected: bool = False
 
         # Initialize franka parameters
-        self._franka_default = FrankaDefaults()
+        self._franka_default: FrankaDefaults = FrankaDefaults()
 
         # Initialize panda specific parameters for controllers
-        self._strategy_controller_mapping = {}
+        self._strategy_controller_mapping: dict[str, Any] = {}
         strategy_controller_specs = (
             ("JointImpedance", "JointPosition"),
             ("CartesianImpedance", "CartesianImpedance"),
@@ -299,13 +303,20 @@ class panda(panda_spec, fr3_spec, robot):
             if controller_cls is not None:
                 self._strategy_controller_mapping[strategy_name] = controller_cls()
 
-        self.joint_stiffness = np.array([600.0, 600.0, 600.0, 600.0, 250.0, 150.0, 50.0])
-        self.joint_damping = np.array([50.0, 50.0, 50.0, 20.0, 20.0, 20.0, 10.0])
-        self.joint_filter = 1.0
-        self.cartesian_impedance = np.diag([800, 800, 800, 40, 40, 40])
-        self.cartesian_damping_ratio = 1.0
-        self.cartesian_nullspace_stiffness = 0.5
-        self.cartesian_filter = 1.0
+        self.joint_stiffness: JointConfigurationType = np.array([600.0, 600.0, 600.0, 600.0, 250.0, 150.0, 50.0])
+        self.joint_damping: JointConfigurationType = np.array([50.0, 50.0, 50.0, 20.0, 20.0, 20.0, 10.0])
+        self.joint_filter: float = 1.0
+        self.cartesian_impedance: np.ndarray = np.diag([800, 800, 800, 40, 40, 40])
+        self.cartesian_damping_ratio: float = 1.0
+        self.cartesian_nullspace_stiffness: float = 0.5
+        self.cartesian_filter: float = 1.0
+
+        # State fields populated by GetState().
+        self.joint_contacts: np.ndarray = np.zeros(7)
+        self.joint_collisions: np.ndarray = np.zeros(7)
+        self.cartesian_contacts: np.ndarray = np.zeros(6)
+        self.cartesian_collisions: np.ndarray = np.zeros(6)
+        self.StiffnessFrame: HomogeneousMatrixType = np.eye(4)
 
         self.Init()
         self.Update_tcp_from_franka_state()
@@ -329,7 +340,7 @@ class panda(panda_spec, fr3_spec, robot):
         frame = libfranka.Frame.kEndEffector
         self.UpdateState()
         state = self._state
-        return np.reshape(self.model.zero_jacobian(frame, state), (6, 7), order="F")
+        return np.reshape(self._model.zero_jacobian(frame, state), (6, 7), order="F")
 
     def Jacobian_matrix(self, frame: Union[str, int] = "EE", state: Optional[Any] = None) -> JacobianType:
         """
@@ -359,7 +370,7 @@ class panda(panda_spec, fr3_spec, robot):
         if state is None:
             self.UpdateState()
             state = self._state
-        return np.reshape(self.model.zero_jacobian(frame, state), (6, 7), order="F")
+        return np.reshape(self._model.zero_jacobian(frame, state), (6, 7), order="F")
 
     @property
     def c(self) -> JointTorqueType:
@@ -373,7 +384,7 @@ class panda(panda_spec, fr3_spec, robot):
         """
         self.UpdateState()
         state = self._state
-        return self.model.coriolis(state)
+        return self._model.coriolis(state)
 
     def Coriolis(self, state: Optional[Any] = None) -> JointTorqueType:
         """
@@ -392,7 +403,7 @@ class panda(panda_spec, fr3_spec, robot):
         if state is None:
             self.UpdateState()
             state = self._state
-        return self.model.coriolis(state)
+        return self._model.coriolis(state)
 
     @property
     def g(self) -> JointTorqueType:
@@ -406,7 +417,7 @@ class panda(panda_spec, fr3_spec, robot):
         """
         self.UpdateState()
         state = self._state
-        return self.model.gravity(state)
+        return self._model.gravity(state)
 
     def Gravity(self, state: Optional[Any] = None) -> JointTorqueType:
         """
@@ -425,7 +436,7 @@ class panda(panda_spec, fr3_spec, robot):
         if state is None:
             self.UpdateState()
             state = self._state
-        return self.model.gravity(state)
+        return self._model.gravity(state)
 
     @property
     def H(self) -> np.ndarray:
@@ -439,26 +450,45 @@ class panda(panda_spec, fr3_spec, robot):
         """
         self.UpdateState()
         state = self._state
-        return np.reshape(self.model.mass(state), (7, 7), order="F")
+        return np.reshape(self._model.mass(state), (7, 7), order="F")
 
-    def H_matrix(self, state: Optional[Any] = None) -> np.ndarray:
+    def H_matrix(self, q: Optional[JointConfigurationType] = None, I_total: Optional[ArrayLike] = None, m_total: Optional[float] = None, F_x_Ctotal: Optional[Vector3DType] = None) -> np.ndarray:
         """
         Inertia matrix H(q) in joint space.
 
         Parameters
         ----------
-        state : Any, optional
-            The robot state. If None, the current state is used, by default None.
+        q : JointConfigurationType, optional
+            Joint positions, shape (7,), in radians. If None, uses
+            ``self._actual.q``.
+        I_total : ArrayLike, optional
+            Combined end-effector and external-load inertia about their
+            center of mass, expressed in the flange frame, in kg m^2.
+            Shape (9,), with the 3-by-3 tensor flattened in column-major
+            order. If None, uses ``self._state.I_total``.
+        m_total : float, optional
+            Combined end-effector and external-load mass in kg. If None,
+            uses ``self._state.m_total``.
+        F_x_Ctotal : Vector3DType, optional
+            Combined center of mass relative to the flange frame,
+            shape (3,), in meters. If None, uses
+            ``self._state.F_x_Ctotal``.
 
         Returns
         -------
         np.ndarray
-            Symmetric inertia matrix in joint space.
+            Symmetric joint-space inertia matrix, shape (7, 7), in kg m^2.
+
+        Notes
+        -----
+        Omitted arguments use cached values independently. This method
+        does not refresh the robot state.
         """
-        if state is None:
-            self.UpdateState()
-            state = self._state
-        return np.reshape(self.model.mass(state), (7, 7), order="F")
+        q = self._actual.q if q is None else q
+        I_total = self._state.I_total if I_total is None else I_total
+        m_total = self._state.m_total if m_total is None else m_total
+        F_x_Ctotal = self._state.F_x_Ctotal if F_x_Ctotal is None else F_x_Ctotal
+        return np.reshape(self._model.mass(q, I_total, m_total, F_x_Ctotal), (7, 7), order="F")
 
     def FK(self, q: Optional[JointConfigurationType] = None, out: str = "x") -> Union[Pose3DType, HomogeneousMatrixType, Vector3DType, RotationMatrixType]:
         """
@@ -519,7 +549,7 @@ class panda(panda_spec, fr3_spec, robot):
     def UpdateState(self) -> None:
         """Updates robot state internal variable"""
         try:
-            self._state = self.robot.read_once()
+            self._state = self._robot.read_once()
         except:
             self._state = self.panda.get_state()
 
@@ -587,7 +617,9 @@ class panda(panda_spec, fr3_spec, robot):
         qdot : JointVelocityType, optional
             desired joint velocities (nj, )
         trq : JointTorqueType, optional
-            additional joint torques (nj, )
+            Additional joint torques (nj,). The current ``panda_py`` joint-position
+            controller does not expose a torque feed-forward input, so this argument
+            is accepted for compatibility with :class:`robot` and is not applied.
         wait : float, optional
             Maximal wait time since last update. Defaults to 0.
         stiffness : JointConfigurationType, optional
@@ -600,12 +632,9 @@ class panda(panda_spec, fr3_spec, robot):
         int
             Status of the move (0 for success, non-zero for error).
         """
-        if qdot is None:
-            qdot = np.zeros(self.nj)
-        else:
-            qdot = vector(qdot, dim=self.nj)
-        if wait is None:
-            wait = self.tsamp
+        q = vector(q, dim=self.nj)
+        qdot = np.zeros(self.nj) if qdot is None else vector(qdot, dim=self.nj)
+        wait = self.tsamp if wait is None else wait
 
         self._synchro_control(wait)
         if stiffness is not None:
@@ -625,71 +654,6 @@ class panda(panda_spec, fr3_spec, robot):
         self.Update()
         return MotionResultCodes.MOTION_SUCCESS.value
 
-    def GoTo_T(self, x: Union[Pose3DType, HomogeneousMatrixType], v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, **kwargs: Any) -> int:
-        """
-        Move the robot to the target pose and velocity in Cartesian space.
-
-        Parameters
-        ----------
-        x : Union[Pose3DType, HomogeneousMatrixType]
-            Target end-effector pose in Cartesian space. Can be in different forms (e.g., Pose, Transformation matrix).
-        v : Velocity3DType, optional
-            Target end-effector velocity in Cartesian space. Default is a zero velocity vector (6,).
-        FT : WrenchType, optional
-            WrenchType, optional, NOT USED!
-            Target force/torque in Cartesian space. Default is a zero wrench vector (6,).
-        wait : float, optional
-            The time to wait after the movement, by default the sample time (`self.tsamp`).
-        **kwargs : dict
-            Additional keyword arguments passed to other methods, including `task_space`.
-
-        Returns
-        -------
-        int
-            The status of the move (0 for success, non-zero for error).
-
-        Raises
-        ------
-        ValueError
-            If the provided task space is not supported.
-
-        Notes
-        -----
-        The method first converts the input `x`, `v`, and `FT` based on the specified task space.
-        The robot will be moved using Cartesian control.
-        """
-        x = x2x(x)
-        if v is None:
-            v = np.zeros(6)
-        else:
-            v = vector(v, dim=6)
-        if wait is None:
-            wait = self.tsamp
-        task_space = kwargs.get("task_space", "World")
-
-        if self._control_strategy in ["JointImpedance", "JointPosition"]:
-            self._command.rx = x
-            self._command.rv = v
-            self._last_status = self.GoTo_TC(x, v=v, **kwargs)
-        elif self._control_strategy in ["CartesianImpedance", "CartesianImpedanceExtended"]:
-            if check_option(task_space, "World"):
-                x = self.WorldToBase(x)
-                v = self.WorldToBase(v, typ="Twist")
-            elif check_option(task_space, "Robot"):
-                pass
-            elif check_option(task_space, "Object"):
-                x = self.ObjectToWorld(x)
-                v = self.ObjectToWorld(v, typ="Twist")
-                x = self.WorldToBase(x)
-                v = self.WorldToBase(v, typ="Twist")
-            else:
-                raise ValueError(f"Task space '{task_space}' not supported")
-            self._last_status = self.GoTo_X(x, v=v, wait=wait, **kwargs)
-        else:
-            raise ValueError(f"Control strategy '{self._control_strategy}' not supported")
-
-        return self._last_status
-
     def GoTo_X(self, x: Union[Pose3DType, HomogeneousMatrixType], v: Optional[Velocity3DType] = None, FT: Optional[WrenchType] = None, wait: Optional[float] = None, impedance: Optional[ArrayLike] = None, damping: Optional[ArrayLike] = None, R: Optional[ArrayLike] = None, **kwargs: Any) -> int:
         """Update task pose and wait
 
@@ -702,8 +666,8 @@ class panda(panda_spec, fr3_spec, robot):
         v : Velocity3DType, optional
             Target end-effector velocity in Cartesian space. Default is a zero velocity vector (6,).
         FT : WrenchType, optional
-            WrenchType, optional, NOT USED!
             Target force/torque in Cartesian space. Default is a zero wrench vector (6,).
+            Used by CartesianImpedanceExtended; ignored by CartesianImpedance.
         wait : float, optional
             The time to wait after the movement, by default the sample time (`self.tsamp`).
         impedance : ArrayLike, optional
@@ -723,8 +687,9 @@ class panda(panda_spec, fr3_spec, robot):
         x = x2x(x)
         p = x[:3]
         Q = q_wxyz2xyzw(x[3:])
-        if wait is None:
-            wait = self.tsamp
+        v = np.zeros(6) if v is None else vector(v, dim=6)
+        FT = np.zeros(6) if FT is None else vector(FT, dim=6)
+        wait = self.tsamp if wait is None else wait
         self._synchro_control(wait)
         if self._control_strategy in ["CartesianImpedance"]:
             if impedance is not None:
@@ -794,7 +759,8 @@ class panda(panda_spec, fr3_spec, robot):
         asynchronous : bool, optional
             If True, executes the movement asynchronously, by default False.
         use_internal : bool, optional
-            If True, uses internal methods for movement execution, by default False.
+            If ``True``, use the blocking motion generator provided by
+            ``panda_py``. If omitted, use ``self._default.UseInternal``.
         **kwargs : dict
             Additional keyword arguments passed to internal methods.
 
@@ -805,47 +771,50 @@ class panda(panda_spec, fr3_spec, robot):
 
         Notes
         -----
-        - If `asynchronous` is set to True, the movement will be executed in a separate thread.
-        - The control strategy should be set to "Joint" for this function to work.
+        With ``use_internal=False``, execution is delegated to
+        :meth:`robotblockset.robots.robot.JMove`, including its asynchronous
+        behavior. The internal ``panda_py`` move is blocking.
         """
-        if use_internal is None:
-            use_internal = self._default.UseInternal
+        use_internal = self._default.UseInternal if use_internal is None else use_internal
 
-        if use_internal:
-            if t is not None:
-                if (not isscalar(t) or t <= self.tsamp):
-                    raise ValueError("Time must be a scalar greater than the sampling time")
-                vel = np.abs(q - self._actual.q) / t
-                vel_fac = np.max(vel / self.qdot_max)
-            elif vel is not None:
-                vel_fac = np.max(vel / self.qdot_max)
-            if vel_fac is None:
-                vel_fac = self._default.VelocityScaling
-            else:
-                vel_fac = np.clip(vel_fac, 0.01, 1)
+        if not use_internal:
+            return robot.JMove(
+                self,
+                q,
+                t=t,
+                vel=vel,
+                vel_fac=vel_fac,
+                wait=wait,
+                traj=traj,
+                added_trq=added_trq,
+                min_joint_dist=min_joint_dist,
+                asynchronous=asynchronous,
+                **kwargs,
+            )
 
-            self.DebugMessage(f"Internal JMove started: {q} with velocity factor {vel_fac:.2f}")
-            _tmperr = self.panda.move_to_joint_position(q, speed_factor=vel_fac if vel_fac is not None else 0.2)
-            self._command.q = q
-            self._command.qdot = np.zeros(7)
-            x, J = self.Kinmodel(q)
-            self._command.x = x
-            self._command.v = np.zeros(6)
-            self.Update()
-            self.Message("Internal JMove finshed", 1)
-            self.SetStrategy(self._control_strategy)
-            return MotionResultCodes.MOTION_FAILURE.value if _tmperr else MotionResultCodes.MOTION_SUCCESS.value
-        elif asynchronous:
-            if not self._control_strategy.startswith("Joint"):
-                self.WarningMessage("Not in joint control mode - JMove not executed")
-                return MotionResultCodes.WRONG_STRATEGY.value
-
-            self.DebugMessage("ASYNC JMove")
-            _th = Thread(target=self._JMove, args=(q,), kwargs={"t": t, "vel": vel, "vel_fac": vel_fac, "wait": wait, "traj": traj, "added_trq": added_trq, "min_joint_dist": min_joint_dist, **kwargs}, daemon=True)
-            _th.start()
-            return _th
+        if t is not None:
+            if not isscalar(t) or t <= self.tsamp:
+                raise ValueError("Time must be a scalar greater than the sampling time")
+            vel = np.abs(q - self._actual.q) / t
+            vel_fac = np.max(vel / self.qdot_max)
+        elif vel is not None:
+            vel_fac = np.max(vel / self.qdot_max)
+        if vel_fac is None:
+            vel_fac = self._default.VelocityScaling
         else:
-            return self._JMove(q, t=t, vel=vel, vel_fac=vel_fac, wait=wait, traj=traj, added_trq=added_trq, min_joint_dist=min_joint_dist, **kwargs)
+            vel_fac = np.clip(vel_fac, 0.01, 1)
+
+        self.DebugMessage(f"Internal JMove started: {q} with velocity factor {vel_fac:.2f}")
+        _tmperr = self.panda.move_to_joint_position(q, speed_factor=vel_fac if vel_fac is not None else 0.2)
+        self._command.q = q
+        self._command.qdot = np.zeros(7)
+        x, _ = self.Kinmodel(q)
+        self._command.x = x
+        self._command.v = np.zeros(6)
+        self.Update()
+        self.Message("Internal JMove finished", 1)
+        self.SetStrategy(self._control_strategy)
+        return MotionResultCodes.MOTION_FAILURE.value if _tmperr else MotionResultCodes.MOTION_SUCCESS.value
 
     def CMove(
         self,
@@ -901,7 +870,8 @@ class panda(panda_spec, fr3_spec, robot):
         asynchronous : bool, optional
             Whether the motion should be performed asynchronously, by default False.
         use_internal : bool, optional
-            If True, uses internal methods for movement execution, by default False.
+            If ``True``, use the blocking motion generator provided by
+            ``panda_py``. If omitted, use ``self._default.UseInternal``.
         **kwargs : dict
             Additional keyword arguments passed to internal methods.
 
@@ -914,78 +884,76 @@ class panda(panda_spec, fr3_spec, robot):
         ------
         ValueError
             If an unsupported task space or parameter shape is provided.
+
+        Notes
+        -----
+        With ``use_internal=False``, execution is delegated to
+        :meth:`robotblockset.robots.robot.CMove`, including its asynchronous
+        behavior. The internal ``panda_py`` move is blocking.
         """
-        if use_internal is None:
-            use_internal = self._default.UseInternal
+        use_internal = self._default.UseInternal if use_internal is None else use_internal
 
-        if use_internal:
-            _x = spatial2x(x)
-            if task_space is None:
-                task_space = self._default.TaskSpace
-            if check_option(task_space, "Tool"):
-                task_space = "Robot"
-                T0 = self.GetPose(out="T", task_space="Robot", kinematics=kwargs.get("kinematics", "Robot"), state=state)
-                _x = t2x(T0 @ x2t(_x))
-
-            if check_option(task_space, "World"):
-                _x = self.WorldToBase(_x)
-            elif check_option(task_space, "Robot"):
-                pass
-            elif check_option(task_space, "Object"):
-                _x = self.ObjectToWorld(_x)
-                _x = self.WorldToBase(_x)
-            else:
-                raise ValueError(f"Task space '{task_space}' not supported")
-
-            if t is not None:
-                if (not isscalar(t) or t <= self.tsamp):
-                    raise ValueError("Time must be a scalar greater than the sampling time")
-                vel = np.abs(xerr(_x, self._actual.x)) / t
-                vel_fac = np.max(vel / self.v_max)
-            elif vel is not None:
-                vel_fac = np.max(vel / self.v_max)
-            if vel_fac is None:
-                vel_fac = self._default.VelocityScaling
-            else:
-                vel_fac = np.clip(vel_fac, 0.01, 1)
-            _p = _x[:3]
-            _Q = q_wxyz2xyzw(_x[3:])
-
-            self.DebugMessage(f"Internal CMove started: {_x} with velocity factor {vel_fac:.2f}")
-            _tmperr = self.panda.move_to_pose(_p, _Q, speed_factor=vel_fac if vel_fac is not None else 0.2)
-            self._command.x = _x
-            self._command.v = np.zeros(6)
-            self._command.q = self._actual.q.copy()
-            self._command.qdot = self._actual.qdot.copy()
-            self.Update()
-            self.Message("Internal CMove finished", 1)
-            self.SetStrategy(self._control_strategy)
-            return MotionResultCodes.MOTION_FAILURE.value if _tmperr else MotionResultCodes.MOTION_SUCCESS.value
-        elif asynchronous:
-            self.DebugMessage("ASYNC CMove")
-            _th = Thread(
-                target=self._CMove,
-                args=(x,),
-                kwargs={
-                    "t": t,
-                    "vel": vel,
-                    "vel_fac": vel_fac,
-                    "traj": traj,
-                    "short": short,
-                    "wait": wait,
-                    "task_space": task_space,
-                    "added_FT": added_FT,
-                    "state": state,
-                    "min_pos_dist": min_pos_dist,
-                    "min_ori_dist": min_ori_dist,
-                    **kwargs,
-                },
-                daemon=True,
+        if not use_internal:
+            return robot.CMove(
+                self,
+                x,
+                t=t,
+                vel=vel,
+                vel_fac=vel_fac,
+                traj=traj,
+                short=short,
+                wait=wait,
+                task_space=task_space,
+                added_FT=added_FT,
+                state=state,
+                min_pos_dist=min_pos_dist,
+                min_ori_dist=min_ori_dist,
+                asynchronous=asynchronous,
+                **kwargs,
             )
-            _th.start()
-            return _th
+
+        _x = spatial2x(x)
+        if task_space is None:
+            task_space = self._default.TaskSpace
+        if check_option(task_space, "Tool"):
+            task_space = "Robot"
+            T0 = self.GetPose(out="T", task_space="Robot", kinematics=kwargs.get("kinematics", "Robot"), state=state)
+            _x = t2x(T0 @ x2t(_x))
+
+        if check_option(task_space, "World"):
+            _x = self.WorldToBase(_x)
+        elif check_option(task_space, "Robot"):
+            pass
+        elif check_option(task_space, "Object"):
+            _x = self.ObjectToWorld(_x)
+            _x = self.WorldToBase(_x)
         else:
-            return self._CMove(x, t=t, vel=vel, vel_fac=vel_fac, traj=traj, short=short, wait=wait, task_space=task_space, added_FT=added_FT, state=state, min_pos_dist=min_pos_dist, min_ori_dist=min_ori_dist, **kwargs)
+            raise ValueError(f"Task space '{task_space}' not supported")
+
+        if t is not None:
+            if not isscalar(t) or t <= self.tsamp:
+                raise ValueError("Time must be a scalar greater than the sampling time")
+            vel = np.abs(xerr(_x, self._actual.x)) / t
+            vel_fac = np.max(vel / self.v_max)
+        elif vel is not None:
+            vel_fac = np.max(vel / self.v_max)
+        if vel_fac is None:
+            vel_fac = self._default.VelocityScaling
+        else:
+            vel_fac = np.clip(vel_fac, 0.01, 1)
+        _p = _x[:3]
+        _Q = q_wxyz2xyzw(_x[3:])
+
+        self.DebugMessage(f"Internal CMove started: {_x} with velocity factor {vel_fac:.2f}")
+        _tmperr = self.panda.move_to_pose(_p, _Q, speed_factor=vel_fac if vel_fac is not None else 0.2)
+        self._command.x = _x
+        self._command.v = np.zeros(6)
+        self._command.q = self._actual.q.copy()
+        self._command.qdot = self._actual.qdot.copy()
+        self.Update()
+        self.Message("Internal CMove finished", 1)
+        self.SetStrategy(self._control_strategy)
+        return MotionResultCodes.MOTION_FAILURE.value if _tmperr else MotionResultCodes.MOTION_SUCCESS.value
 
     # Behaviour and collisions
     def CheckContacts(self) -> bool:
@@ -1083,7 +1051,7 @@ class panda(panda_spec, fr3_spec, robot):
             F_low = np.ones(6) * F_low
         else:
             F_low = vector(F_low, dim=6)
-        self.robot.set_collision_behavior(tq_low, tq, F_low, F)
+        self._robot.set_collision_behavior(tq_low, tq, F_low, F)
 
     # Strategies
     def AvailableStrategies(self) -> List[str]:
@@ -1097,7 +1065,7 @@ class panda(panda_spec, fr3_spec, robot):
         """
         return list(self._strategy_controller_mapping.keys())
 
-    def SetStrategy(self, new_strategy: str) -> None:
+    def SetStrategy(self, new_strategy: str, **kwargs) -> None:
         """
         Switch the active control strategy.
 
@@ -1199,16 +1167,16 @@ class panda(panda_spec, fr3_spec, robot):
         self.DebugMessage("Robot is ending Teach mode.")
 
     # Cartesian compliance
-    def GetCartesianCompliance(self) -> Tuple[np.ndarray, float, float]:
+    def GetCartesianCompliance(self) -> tuple[np.ndarray, float, float]:
         """
         Returns the current Cartesian compliance settings.
 
         Returns
         -------
-        Tuple[np.ndarray, float, float]
-            A tuple containing the Cartesian stiffness, damping ratio, and nullspace damping.
+        tuple[np.ndarray, float, float]
+            Cartesian stiffness copy, damping ratio, and null-space stiffness.
         """
-        return self.cartesian_impedance, self.cartesian_damping_ratio, self.cartesian_nullspace_stiffness
+        return self.cartesian_impedance.copy(), self.cartesian_damping_ratio, self.cartesian_nullspace_stiffness
 
     def SetCartesianCompliance(self, impedance: Optional[ArrayLike] = None, damping_ratio: Optional[float] = None, nullspace_stiffness: Optional[float] = None, hold_pose: bool = True) -> None:
         """
@@ -1241,6 +1209,7 @@ class panda(panda_spec, fr3_spec, robot):
                 pass
             else:
                 raise ValueError("Impedance must be a 6D vector or a 6x6 matrix")
+            impedance = np.asarray(impedance, dtype=float).copy()
             self.cartesian_impedance = impedance
             if cartesian_controller is not None:
                 cartesian_controller.set_impedance(impedance)
@@ -1260,9 +1229,9 @@ class panda(panda_spec, fr3_spec, robot):
         Returns
         -------
         np.ndarray
-            The current Cartesian stiffness settings.
+           The current Cartesian stiffness matrix.
         """
-        return self.cartesian_impedance
+        return self.cartesian_impedance.copy()
 
     def SetCartesianStiffness(self, impedance: Optional[ArrayLike] = None, hold_pose: bool = True) -> None:
         """
@@ -1355,16 +1324,16 @@ class panda(panda_spec, fr3_spec, robot):
         self.SetCartesianStiffness(impedance=self._franka_default.CartesianImpedance * fac, hold_pose=hold_pose)
 
     # Joint compliance
-    def GetJointCompliance(self) -> Tuple[np.ndarray, np.ndarray]:
+    def GetJointCompliance(self) -> tuple[JointConfigurationType, JointConfigurationType]:
         """
         Returns the current joint compliance settings.
 
         Returns
         -------
-        Tuple[np.ndarray, np.ndarray]
-            A tuple containing the current joint stiffness and damping settings.
+        tuple[JointConfigurationType, JointConfigurationType]
+            Current joint stiffness and damping vectors.
         """
-        return self.joint_stiffness, self.joint_damping
+        return self.joint_stiffness.copy(), self.joint_damping.copy()
 
     def SetJointCompliance(self, stiffness: Optional[ArrayLike] = None, damping: Optional[ArrayLike] = None, hold_pose: bool = True) -> None:
         """
@@ -1386,11 +1355,12 @@ class panda(panda_spec, fr3_spec, robot):
         joint_controller = self._strategy_controller_mapping.get("JointImpedance")
         if stiffness is not None:
             if isvector(stiffness, 7):
-                pass
+                stiffness = vector(stiffness, dim=7)
             elif isscalar(stiffness):
                 stiffness = np.ones(7) * stiffness
             else:
                 raise ValueError("Stiffness must be a 7D vector or scalar")
+            stiffness = np.asarray(stiffness, dtype=float).copy()
             self.joint_stiffness = stiffness
             if joint_controller is not None:
                 joint_controller.set_stiffness(stiffness)
@@ -1401,20 +1371,21 @@ class panda(panda_spec, fr3_spec, robot):
                 damping = np.ones(7) * damping
             else:
                 raise ValueError("Damping must be a 7D vector or scalar")
+            damping = np.asarray(damping, dtype=float).copy()
             self.joint_damping = damping
             if joint_controller is not None:
                 joint_controller.set_damping(damping)
 
-    def GetJointStiffness(self) -> np.ndarray:
+    def GetJointStiffness(self) -> JointConfigurationType:
         """
         Returns the current joint stiffness settings.
 
         Returns
         -------
-        np.ndarray
-            The current joint stiffness settings.
+        JointConfigurationType
+            A copy of the current joint stiffness vector.
         """
-        return self.joint_stiffness
+        return self.joint_stiffness.copy()
 
     def SetJointStiffness(self, stiffness: Optional[ArrayLike] = None, hold_pose: bool = True) -> None:
         """
@@ -1438,16 +1409,16 @@ class panda(panda_spec, fr3_spec, robot):
         """
         self.SetJointCompliance(stiffness=stiffness, hold_pose=hold_pose)
 
-    def GetJointDamping(self) -> np.ndarray:
+    def GetJointDamping(self) -> JointConfigurationType:
         """
         Returns the current joint damping settings.
 
         Returns
         -------
-        np.ndarray
-            The current joint damping settings.
+        JointConfigurationType
+            The current joint damping vector.
         """
-        return self.joint_damping
+        return self.joint_damping.copy()
 
     def SetJointDamping(self, damping: Optional[ArrayLike] = None, hold_pose: bool = True) -> None:
         """
@@ -1531,14 +1502,14 @@ class panda(panda_spec, fr3_spec, robot):
             _tcp = spatial2t(tcp)
         else:
             _tcp = np.eye(4)
-        robot.SetTCP(self, tcp=_tcp, frame=frame)
         if check_option(frame, "Gripper"):
             NE_TCP = _tcp
         elif check_option(frame, "Flange"):
             NE_TCP = np.linalg.inv(self.TCPGripper) @ _tcp
         else:
             raise ValueError(f"Frame {frame} not supported")
-        self.SetEEFrame(NE_TCP)
+        if self.SetEEFrame(NE_TCP):
+            robot.SetTCP(self, tcp=_tcp, frame=frame)
 
     def SetEEFrame(self, NE_T_EE: HomogeneousMatrixType) -> None:
         """
@@ -1554,12 +1525,14 @@ class panda(panda_spec, fr3_spec, robot):
         The transformation matrix is sent as a vectorized 4x4 matrix in column-major format.
         """
         _frame = spatial2t(NE_T_EE)
-        if any(_frame[:3, 3] > 0.5):
+        if any(np.abs(_frame[:3, 3]) > 0.5):
             self.WarningMessage("Setting EE frame with translation larger than 0.5m not possible")
+            return False
         else:
             self.panda.stop_controller()
-            self.robot.set_ee(_frame.flatten(order="F"))
+            self._robot.set_ee(_frame.flatten(order="F"))
             self.panda.start_controller(self.ctrl)
+            return True
 
     def SetStiffnessFrame(self, EE_T_K: HomogeneousMatrixType) -> None:
         """
@@ -1581,7 +1554,7 @@ class panda(panda_spec, fr3_spec, robot):
         """
         _frame = spatial2t(EE_T_K)
         self.StiffnessFrame = _frame
-        self.robot.set_k(_frame.flatten(order="F"))
+        self._robot.set_k(_frame.flatten(order="F"))
 
     def GetStiffnessFrame(self) -> HomogeneousMatrixType:
         """
@@ -1634,7 +1607,7 @@ class panda(panda_spec, fr3_spec, robot):
                     raise ValueError("Load inertia must be a 3x3 matrix")
                 self.Load.inertia = inertia
 
-        self.robot.set_load(self.Load.mass, self.Load.COM, self.Load.inertia.flatten(order="F"))
+        self._robot.set_load(self.Load.mass, self.Load.COM, self.Load.inertia.flatten(order="F"))
 
     # Status
     def isConnected(self) -> bool:
@@ -1727,7 +1700,7 @@ class panda(panda_spec, fr3_spec, robot):
         try:
             self.panda.recover()
         except Exception:
-            pass
+            return MotionResultCodes.MOTION_FAILURE.value
         sleep(1)
         self.SetStrategy(self._control_strategy)
         return MotionResultCodes.MOTION_SUCCESS.value
@@ -1764,5 +1737,13 @@ class panda(panda_spec, fr3_spec, robot):
         self._do_capture = False
         self.panda.disable_logging()
 
-    def GetLastCapturedData(self) -> dict:
+    def GetLastCapturedData(self) -> dict[str, Any]:
+        """Return the most recent data recorded by the internal Panda logger.
+
+        Returns
+        -------
+        dict[str, Any]
+            Logged signals returned by :meth:`panda_py.Panda.get_log`. The exact
+            keys depend on the installed ``panda_py`` version and logging setup.
+        """
         return self.panda.get_log()
